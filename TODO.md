@@ -1,0 +1,74 @@
+# Nullnet-Lab: Development Plan
+
+Chronological build order. Each step is meant to produce something runnable/
+testable before moving to the next — later steps depend on the data model and
+build pipeline landing first, since almost everything else templates off them.
+
+## Phase 0 — Foundations
+- [ ] Finalize tech stack decision (orchestrator language/framework, DB) and
+      scaffold the project (repo layout, CI, lint/test baseline).
+
+## Phase 1 — Core persistence & domain model
+- [ ] Implement the data model: `Backend`, `Node`, `Entry`, `Secret`, `Build`
+      — with migrations.
+- [ ] Implement per-Entry secret generation and at-rest encryption (own key
+      class, mirroring `CERT_ENCRYPTION_KEY` in nullnet-server).
+
+## Phase 2 — Build pipeline
+- [ ] Implement the build runner: fetch a git ref (branch/tag/commit), run
+      the dual-toolchain build (stable workspace + nightly `ebpf/`) via
+      `cargo xtask build`, and package the resulting binaries + resources as
+      a build artifact.
+- [ ] *(Optional)* Build artifact cache keyed by `(commit sha, rustc version,
+      target triple)`.
+
+## Phase 3 — Backend abstraction + Proxmox adapter
+- [ ] Define the `Backend` trait: create/destroy node, deploy artifact to
+      node, lifecycle control, revoke node access.
+- [ ] Implement the Proxmox adapter against a manually-prepared placeholder
+      VM template (golden-image automation itself is an open question, not
+      scheduled — see README.md) — clone, boot, cloud-init IP/hostname/SSH
+      key injection.
+
+## Phase 4 — Entry deployment orchestration
+- [ ] Generate/template each node's `.env` (role-specific: server / proxy /
+      client) and the Entry's CA, including sane default port allowlists for
+      known gotchas (e.g. Swarm's `2377,7946,4789`).
+- [ ] Push the build artifact + config + CA to each node, start the
+      corresponding service, and run the post-deploy step (restart dependent
+      containers / `docker service update --force` the Swarm stack).
+
+## Phase 5 — Idempotent redeploy
+- [ ] Add convergence logic: redeploying an existing Entry diffs current vs.
+      target build/config and applies only the necessary changes/restarts,
+      rather than only supporting a first deploy.
+
+## Phase 6 — Status & verification surface
+- [ ] Add health checks per node/Entry: reachability, control-channel TLS
+      handshake result, `/api/graph/{stack}` state — exposed through the API
+      so it can back both the UI and (later) automated assertions.
+
+## Phase 7 — UI
+- [ ] Build the React + Tailwind UI: manage backends/nodes/Entries, trigger
+      deploy/redeploy, view live status from Phase 6.
+
+**— V1 complete —**
+
+## Phase 8 — Topology deployment API (V2)
+- [ ] Add a programmatic API to deploy a full topology (an Entry's nodes +
+      config) in one call and tear it down in one call, built for automated
+      callers.
+- [ ] Provide an example integration-test harness against it: deploy a
+      topology → issue a predefined request → assert the expected result →
+      tear down.
+
+## Phase 9 — AI assistant (V2)
+- [ ] Add an in-UI assistant that can answer questions about the system and
+      help navigate setup/management, with context over the Lab's own state
+      and documentation.
+
+## Standing open items (not phased — revisit when they become blocking)
+- [ ] Golden image build/maintenance strategy.
+- [ ] Exact semantics of "remove access to a node."
+- [ ] Backends beyond Proxmox.
+- [ ] Multi-Entry network isolation on a shared backend.

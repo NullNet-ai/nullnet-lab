@@ -1,0 +1,103 @@
+# Nullnet-Lab: Project Overview
+
+## Why this exists
+
+Every change to nullnet must be verified end-to-end on a real, multi-node Linux
+deployment before it can ship (see `nullnet/AGENTS.md`, Gate 3). Today that
+verification is entirely manual: rebuild each binary, copy `.env` files and
+`ca-cert.pem` by hand, restart the right systemd units, remember to
+`docker service update --force` the Swarm stack, remember to allowlist
+`2377,7946,4789` or the worker goes `Down`. It's slow, error-prone, and it
+discourages testing multi-node topologies precisely when they matter most.
+
+**Nullnet-Lab** automates all of that: build, deploy, configure, and tear down
+a nullnet topology on demand, on infrastructure the team already uses.
+
+## What it is
+
+A locally-run (single service, can run in Docker) system that:
+- Talks to infrastructure backends (Proxmox first) to create/destroy nodes and
+  run software on them.
+- Builds nullnet from any git ref (branch, tag, or commit), including the
+  dual-toolchain build (stable workspace + nightly `ebpf/`).
+- Remembers backends, nodes, and **Entries** (a named set of nodes running a
+  specific nullnet build, wired together as a working deployment) across
+  sessions.
+- Provides a UI to drive all of the above.
+
+## Core concepts
+
+- **Backend** — an infrastructure provider capable of hosting nodes (e.g. a
+  Proxmox cluster). Nullnet-Lab talks to it through a common interface so more
+  backends can be added later without changing the rest of the system.
+- **Node** — a single VM (or, later, other compute unit) provisioned on a
+  backend, running one nullnet role (server / proxy / client) and capable of
+  running Docker containers.
+- **Entry** — a named, persisted nullnet deployment: a specific build, a
+  specific set of nodes, and its own generated secrets (`JWT_SIGNING_KEY`,
+  `MFA_ENCRYPTION_KEY`, `CERT_ENCRYPTION_KEY`, CA cert/key) — never shared
+  across Entries, mirroring how SETUP.md treats these key classes today.
+
+## Feature list
+
+### V1
+
+- **Backend integration (Proxmox)**
+  - Node creation / teardown
+  - Deploying built software onto a node
+  - Managing a node's software lifecycle (start/stop/restart the nullnet
+    service; restart dependent Docker containers / `docker service update
+    --force` a Swarm stack after a nullnet restart, per AGENTS.md Gate 3)
+  - Nodes run Docker containers
+  - Revoking/removing a node's access (decommission a node and invalidate its
+    credentials — exact scope to be nailed down, see "Open questions" below)
+- **Building nullnet** — dual-toolchain build (stable + nightly, via
+  `cargo xtask build`) from a chosen git branch/tag/commit, producing binaries
+  + all necessary resources.
+  - *Optional:* build artifact cache keyed by `(commit sha, rustc version,
+    target triple)`.
+- **Persistent state** — backends, nodes, and Entries survive restarts; an
+  Entry's own secrets/CA are generated once and persisted with it.
+- **Entry deployment** — generate/template each node's `.env` and push it
+  along with the built binaries and the Entry's CA cert, start the right
+  services, and perform the post-deploy container/Swarm restart step.
+- **Idempotent redeploy** — redeploying an existing Entry converges it to the
+  target build/config (restarting only what actually changed) instead of only
+  supporting a first-time deploy.
+- **Status surface** — node reachability, control-channel TLS handshake state,
+  and `/api/graph/{stack}` are surfaced back through the API/UI — this is the
+  same evidence AGENTS.md Gate 3 asks a human to collect manually today.
+- **UI** — React + Tailwind; manage backends/nodes/Entries, trigger
+  deploy/redeploy, see live status.
+
+### V2
+
+- **AI assistant** — answers questions about the system and helps navigate
+  setup/management from within the UI.
+- **Topology deployment API** — a programmatic API to stand up a full
+  topology (an Entry's nodes + config) in one call and tear it down in one
+  call, built for automated use rather than the interactive UI flow. Intended
+  use case: an integration test deploys a topology, fires a predefined
+  request through it, asserts the expected result, then tears the topology
+  down — making Nullnet-Lab usable as a CI primitive, not just a dev tool.
+
+### Open questions (to discuss later, not scheduled into V1 or V2)
+
+- **Golden image maintenance** — how the base VM template (OS, kernel
+  version, Docker, prerequisite packages) is built and kept current as
+  nullnet's own requirements move (e.g. the TCX attach kernel floor).
+- Exact semantics of "remove access to a node" (decommission vs. credential
+  revocation vs. both).
+- Support for backends beyond Proxmox.
+- Network/bridge isolation strategy for running multiple Entries
+  concurrently on one backend without net-id/IP collisions.
+
+## Tech stack (starting point, open to revision)
+
+- Backend/orchestrator: to be finalized — lightweight and flexible; a Rust
+  service (matching the rest of the codebase's idioms — `axum`, `diesel`,
+  SQLite) is the leading candidate.
+- UI: React + Tailwind.
+- First backend integration: Proxmox (entire dev team already uses it).
+- V1 runs locally, optionally in Docker, so it can run on a developer's own
+  setup.
