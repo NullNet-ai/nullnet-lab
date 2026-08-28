@@ -1,13 +1,15 @@
-use axum::extract::State;
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use super::error::to_response;
-use crate::db;
+use crate::backend::{self, BackendStatus};
+use crate::{crypto, db};
 
 /// Public view of a `Backend` row. Deliberately excludes `credential_enc`
-/// — that's an encrypted secret and must never leave the process, even
-/// read-only and even encrypted.
+/// and the raw `config` string — that's an encrypted secret and must never
+/// leave the process, even read-only and even encrypted.
 #[derive(Serialize)]
 pub(crate) struct BackendView {
     id: String,
@@ -16,10 +18,13 @@ pub(crate) struct BackendView {
     api_url: String,
     created_at: i64,
     updated_at: i64,
+    /// Checked live on every request (not trusted from a stored column) —
+    /// same convention as `/api/capability`.
+    status: BackendStatus,
 }
 
-impl From<db::models::Backend> for BackendView {
-    fn from(b: db::models::Backend) -> Self {
+impl BackendView {
+    fn new(b: db::models::Backend, status: BackendStatus) -> Self {
         Self {
             id: b.id,
             name: b.name,
@@ -27,15 +32,201 @@ impl From<db::models::Backend> for BackendView {
             api_url: b.api_url,
             created_at: b.created_at,
             updated_at: b.updated_at,
+            status,
         }
     }
 }
 
 pub(crate) async fn list_backends(State(db): State<db::Db>) -> impl IntoResponse {
-    to_response(
-        db.backends()
-            .list()
-            .await
-            .map(|rows| rows.into_iter().map(BackendView::from).collect::<Vec<_>>()),
-    )
+    let rows = match db.backends().list().await {
+        Ok(rows) => rows,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    let mut views = Vec::with_capacity(rows.len());
+    for row in rows {
+        let status = live_status(&row).await;
+        views.push(BackendView::new(row, status));
+    }
+    Json(views).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CreateBackendRequest {
+    name: String,
+    kind: String,
+    api_url: String,
+    /// Kind-specific secret (Proxmox's `user@realm!tokenid=secret` API
+    /// token) — encrypted before it ever touches the DB, never returned.
+    credential: String,
+    /// Kind-specific non-secret settings (Proxmox's `{"node": "..."}`) as a
+    /// raw JSON value, so a new backend kind never needs an API/schema
+    /// change here — only `backend::from_kind` needs to learn its shape.
+    #[serde(default)]
+    config: serde_json::Value,
+}
+
+/// Registers a backend. Validates by actually constructing the adapter and
+/// checking connectivity before persisting anything — same "reject the
+/// pick, don't just report it" pattern as `builder_config::set_builder_config`
+/// — so a bad host/token/config never silently ends up in the DB. Also
+/// rejects registering the same real target twice under a different name
+/// (see `backend::target_key`) — `api_url` alone isn't a reliable enough
+/// check (e.g. a trailing slash would defeat a plain string compare), and a
+/// per-name uniqueness constraint doesn't catch it at all.
+pub(crate) async fn create_backend(
+    State(db): State<db::Db>,
+    Json(body): Json<CreateBackendRequest>,
+) -> impl IntoResponse {
+    // Normalized once here (not just inside `target_key`) so the stored
+    // `api_url` itself stays consistent across however the operator typed it.
+    let api_url = body.api_url.trim().trim_end_matches('/').to_string();
+    let config = body.config.to_string();
+
+    let new_key = match backend::target_key(&body.kind, &api_url, &config) {
+        Ok(k) => k,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let existing = match db.backends().list().await {
+        Ok(rows) => rows,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    for row in &existing {
+        if backend::target_key(&row.kind, &row.api_url, &row.config)
+            .ok()
+            .as_deref()
+            == Some(&new_key)
+        {
+            return (
+                StatusCode::CONFLICT,
+                format!(
+                    "a '{}' backend already points at this target: '{}'",
+                    row.kind, row.name
+                ),
+            )
+                .into_response();
+        }
+    }
+
+    let adapter = match backend::from_kind(&body.kind, &api_url, &body.credential, &config) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+
+    let status = match adapter.status().await {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("could not verify backend: {e}"),
+            )
+                .into_response();
+        }
+    };
+    if status.state != backend::BackendState::Online {
+        let reason = status.error.unwrap_or_else(|| "not reachable".to_string());
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("backend did not come back online: {reason}"),
+        )
+            .into_response();
+    }
+
+    match db
+        .backends()
+        .create(&body.name, &body.kind, &api_url, &body.credential, &config)
+        .await
+    {
+        Ok(row) => (StatusCode::CREATED, Json(BackendView::new(row, status))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// Deletes a backend — but refuses while any node still exists on it
+/// (`nodes.backend_id` is `ON DELETE CASCADE`, so without this check the
+/// delete would silently take every node record on this backend down with
+/// it, rather than making the operator deal with them first).
+pub(crate) async fn delete_backend(
+    State(db): State<db::Db>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match db.backends().get(&id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+
+    let node_count = match db.nodes().count_by_backend(&id).await {
+        Ok(n) => n,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if let Err(message) = check_deletable(node_count) {
+        return (StatusCode::CONFLICT, message).into_response();
+    }
+
+    match db.backends().delete(&id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// Pulled out of `delete_backend` so the rule itself ("no nodes may still
+/// reference this backend") is unit-testable without spinning up a DB/router.
+fn check_deletable(node_count: i64) -> Result<(), String> {
+    if node_count > 0 {
+        let (noun, verb) = if node_count == 1 {
+            ("node", "exists")
+        } else {
+            ("nodes", "exist")
+        };
+        Err(format!(
+            "cannot delete: {node_count} {noun} still {verb} on this backend"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Best-effort live status for one backend row — construction/connectivity
+/// failures become a non-`Online` status carrying the failure reason, never
+/// a 500: one broken backend must not break the whole listing.
+async fn live_status(row: &db::models::Backend) -> BackendStatus {
+    let credential = match crypto::cipher().decrypt(&row.credential_enc) {
+        Ok(c) => c,
+        Err(e) => {
+            return BackendStatus::not_online(
+                backend::BackendState::Error,
+                format!("could not decrypt stored credential: {e}"),
+            );
+        }
+    };
+
+    match backend::from_kind(&row.kind, &row.api_url, &credential, &row.config) {
+        Ok(adapter) => adapter.status().await.unwrap_or_else(|e| {
+            BackendStatus::not_online(backend::BackendState::Error, e.to_string())
+        }),
+        Err(e) => BackendStatus::not_online(backend::BackendState::Error, e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_to_delete_a_backend_with_nodes_on_it() {
+        let err = check_deletable(2).unwrap_err();
+        assert!(err.contains("2 nodes"));
+    }
+
+    #[test]
+    fn allows_deleting_a_backend_with_no_nodes() {
+        assert!(check_deletable(0).is_ok());
+    }
+
+    #[test]
+    fn singular_node_reads_naturally() {
+        let err = check_deletable(1).unwrap_err();
+        assert!(err.contains("1 node "));
+    }
 }

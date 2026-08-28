@@ -26,6 +26,25 @@ export type Capability = {
   software: SoftwareGate | null
 }
 
+export type BackendState =
+  | 'online'
+  | 'offline'
+  | 'authorization_rejected'
+  | 'misconfigured'
+  | 'unreachable'
+  | 'error'
+
+export type BackendStatus = {
+  state: BackendState
+  error: string | null
+  cpu: number | null
+  mem_used_bytes: number | null
+  mem_total_bytes: number | null
+  disk_used_bytes: number | null
+  disk_total_bytes: number | null
+  uptime_secs: number | null
+}
+
 export type Backend = {
   id: string
   name: string
@@ -33,6 +52,19 @@ export type Backend = {
   api_url: string
   created_at: number
   updated_at: number
+  status: BackendStatus
+}
+
+/** Body for `POST /api/backends`. `config` is kind-specific (Proxmox wants
+ * `{ node: string }`) — left untyped here for the same reason the backend
+ * doesn't fix its shape either: a new backend kind shouldn't need a type
+ * change here. */
+export type CreateBackendRequest = {
+  name: string
+  kind: string
+  api_url: string
+  credential: string
+  config: Record<string, unknown>
 }
 
 export type Entry = {

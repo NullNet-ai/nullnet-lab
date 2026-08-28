@@ -12,6 +12,7 @@ pub(crate) struct Backend {
     pub(crate) kind: String,
     pub(crate) api_url: String,
     pub(crate) credential_enc: String,
+    pub(crate) config: String,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
 }
@@ -25,6 +26,7 @@ pub(crate) struct NewBackend<'a> {
     pub(crate) kind: &'a str,
     pub(crate) api_url: &'a str,
     pub(crate) credential_enc: &'a str,
+    pub(crate) config: &'a str,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
 }

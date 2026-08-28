@@ -8,6 +8,7 @@ diesel::table! {
         kind -> Text,
         api_url -> Text,
         credential_enc -> Text,
+        config -> Text,
         created_at -> BigInt,
         updated_at -> BigInt,
     }

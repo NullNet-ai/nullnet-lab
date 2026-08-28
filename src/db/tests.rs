@@ -40,6 +40,7 @@ async fn backend_credential_is_encrypted_at_rest() {
             "proxmox",
             "https://pve.local:8006",
             "super-secret-token",
+            r#"{"node":"pve"}"#,
         )
         .await
         .unwrap();
@@ -66,7 +67,7 @@ async fn entry_build_and_node_relationships() {
 
     let backend = db
         .backends()
-        .create("pve", "proxmox", "https://pve.local", "tok")
+        .create("pve", "proxmox", "https://pve.local", "tok", "{}")
         .await
         .unwrap();
     let entry = db.entries().create("dev-topology").await.unwrap();
@@ -112,6 +113,48 @@ async fn entry_build_and_node_relationships() {
     // ON DELETE CASCADE: deleting the entry removes its nodes.
     db.entries().delete(&entry.id).await.unwrap();
     assert!(db.nodes().get(&node.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn backend_node_count_reflects_reality_for_delete_guard() {
+    // `api::backends::delete_backend` refuses to delete a backend with
+    // nodes still on it — this proves the DB-level count it relies on
+    // actually tracks reality (creation, a second unrelated backend,
+    // deletion), not just that the guard's own arithmetic is right (that
+    // part's covered by `api::backends::tests::check_deletable`).
+    let db = temp_db().await;
+    let backend = db
+        .backends()
+        .create("pve", "proxmox", "https://pve.local", "tok", "{}")
+        .await
+        .unwrap();
+    let entry = db.entries().create("dev-topology").await.unwrap();
+
+    assert_eq!(db.nodes().count_by_backend(&backend.id).await.unwrap(), 0);
+
+    let node = db
+        .nodes()
+        .create(&backend.id, &entry.id, "server-1", NodeRole::Server)
+        .await
+        .unwrap();
+    assert_eq!(db.nodes().count_by_backend(&backend.id).await.unwrap(), 1);
+
+    // A second, unrelated backend's count isn't affected by the first's node.
+    let other_backend = db
+        .backends()
+        .create("pve-2", "proxmox", "https://pve2.local", "tok", "{}")
+        .await
+        .unwrap();
+    assert_eq!(
+        db.nodes()
+            .count_by_backend(&other_backend.id)
+            .await
+            .unwrap(),
+        0
+    );
+
+    db.nodes().delete(&node.id).await.unwrap();
+    assert_eq!(db.nodes().count_by_backend(&backend.id).await.unwrap(), 0);
 }
 
 #[tokio::test]

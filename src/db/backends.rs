@@ -21,13 +21,16 @@ impl BackendRepository {
     }
 
     /// Creates a backend, encrypting `credential` (e.g. a Proxmox API
-    /// token) at rest.
+    /// token) at rest. `config` is plaintext, kind-specific *non-secret*
+    /// settings (e.g. Proxmox's node name) as a JSON string — never a place
+    /// for anything sensitive, that's what `credential` is for.
     pub(crate) async fn create(
         &self,
         name: &str,
         kind: &str,
         api_url: &str,
         credential: &str,
+        config: &str,
     ) -> anyhow::Result<Backend> {
         let id = Uuid::new_v4().to_string();
         let credential_enc = crypto::cipher().encrypt(credential)?;
@@ -38,6 +41,7 @@ impl BackendRepository {
             kind,
             api_url,
             credential_enc: &credential_enc,
+            config,
             created_at: ts,
             updated_at: ts,
         };

@@ -1,5 +1,6 @@
-// Covers every BuildStatus/NodeStatus variant from src/db/enums.rs — an
-// unrecognized value (there shouldn't be one) still renders, just uncolored.
+// Covers every BuildStatus/NodeStatus variant from src/db/enums.rs, plus
+// every BackendState from src/backend/mod.rs — an unrecognized value (there
+// shouldn't be one) still renders, just uncolored.
 const COLORS: Record<string, string> = {
   pending: 'text-slate-400',
   building: 'text-amber-400',
@@ -10,6 +11,11 @@ const COLORS: Record<string, string> = {
   failed: 'text-red-400',
   error: 'text-red-400',
   destroyed: 'text-slate-600',
+  online: 'text-emerald-400',
+  offline: 'text-slate-400',
+  authorization_rejected: 'text-red-400',
+  misconfigured: 'text-amber-400',
+  unreachable: 'text-red-400',
 }
 
 export function StatusBadge({ status }: { status: string }) {
