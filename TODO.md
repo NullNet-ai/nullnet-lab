@@ -4,6 +4,10 @@ Chronological build order. Each step is meant to produce something runnable/
 testable before moving to the next — later steps depend on the data model and
 build pipeline landing first, since almost everything else templates off them.
 
+**Adjusted 2026-08-28**: pulled a minimal UI forward (ahead of the Backend
+abstraction work) so there's something to look at sooner, and added a new
+machine capability gate — see Phase 3/4 below.
+
 ## Phase 0 — Foundations
 - [x] Finalize tech stack decision (orchestrator language/framework, DB) and
       scaffold the project (repo layout, CI, lint/test baseline). Matches
@@ -36,7 +40,38 @@ build pipeline landing first, since almost everything else templates off them.
       triple)` — implemented rather than deferred, since it directly serves
       the project's own reason for existing (fast re-deployment).
 
-## Phase 3 — Backend abstraction + Proxmox adapter
+## Phase 3 — Machine capability gate
+Since builds run on this machine for now (no remote build workers yet), the
+system should check whether it's actually fit to do that *before* anything
+else runs, not fail confusingly partway through a build.
+
+- [ ] **Hard gate — resource check.** Collect basic host stats (RAM, free
+      disk space, CPU core count) and refuse outright below sane minimums,
+      printing a plain "this machine is too small to run Nullnet-Lab"-style
+      message (thresholds TBD once we have a feel for real build resource
+      usage — the Phase 2 real-build verification is a starting data point).
+- [ ] **Soft gate — prerequisite check.** Broaden Phase 2's build-time-only
+      preflight check (protoc, nightly+rust-src, bpf-linker, node/npm) into
+      an always-run-first system check that also covers `git` and `cargo`
+      themselves, reporting exactly what's missing and how to install it —
+      "soft" because, unlike the hardware gate, every item here is something
+      the operator can go install.
+- [ ] Run both gates at Nullnet-Lab startup (not just before a build), and
+      surface the result in the UI (Phase 4) so it's the first thing an
+      operator sees, not something buried in a log line.
+
+## Phase 4 — Minimal UI
+A read-only window into what Nullnet-Lab already knows, ahead of the
+Backend/Proxmox abstraction work — replaces the placeholder health-check
+page with real data before adding any management actions.
+
+- [ ] A small read-only JSON API over what already exists: backends,
+      Entries, builds, nodes (empty lists are fine — there's no Proxmox
+      adapter yet to populate them) and the Phase 3 capability-gate result.
+- [ ] A real page (React + Tailwind) rendering that — no create/edit/deploy
+      actions yet, those need Phase 5+ underneath them first.
+
+## Phase 5 — Backend abstraction + Proxmox adapter
 - [ ] Define the `Backend` trait: create/destroy node, deploy artifact to
       node, lifecycle control, revoke node access.
 - [ ] Implement the Proxmox adapter against a manually-prepared placeholder
@@ -44,7 +79,7 @@ build pipeline landing first, since almost everything else templates off them.
       scheduled — see README.md) — clone, boot, cloud-init IP/hostname/SSH
       key injection.
 
-## Phase 4 — Entry deployment orchestration
+## Phase 6 — Entry deployment orchestration
 - [ ] Generate/template each node's `.env` (role-specific: server / proxy /
       client) and the Entry's CA, including sane default port allowlists for
       known gotchas (e.g. Swarm's `2377,7946,4789`).
@@ -52,23 +87,24 @@ build pipeline landing first, since almost everything else templates off them.
       corresponding service, and run the post-deploy step (restart dependent
       containers / `docker service update --force` the Swarm stack).
 
-## Phase 5 — Idempotent redeploy
+## Phase 7 — Idempotent redeploy
 - [ ] Add convergence logic: redeploying an existing Entry diffs current vs.
       target build/config and applies only the necessary changes/restarts,
       rather than only supporting a first deploy.
 
-## Phase 6 — Status & verification surface
+## Phase 8 — Status & verification surface
 - [ ] Add health checks per node/Entry: reachability, control-channel TLS
       handshake result, `/api/graph/{stack}` state — exposed through the API
       so it can back both the UI and (later) automated assertions.
 
-## Phase 7 — UI
-- [ ] Build the React + Tailwind UI: manage backends/nodes/Entries, trigger
-      deploy/redeploy, view live status from Phase 6.
+## Phase 9 — Full UI
+- [ ] Extend Phase 4's read-only UI into full management: create/edit
+      backends/nodes/Entries, trigger deploy/redeploy, view live status from
+      Phase 8.
 
 **— V1 complete —**
 
-## Phase 8 — Topology deployment API (V2)
+## Phase 10 — Topology deployment API (V2)
 - [ ] Add a programmatic API to deploy a full topology (an Entry's nodes +
       config) in one call and tear it down in one call, built for automated
       callers.
@@ -76,7 +112,7 @@ build pipeline landing first, since almost everything else templates off them.
       topology → issue a predefined request → assert the expected result →
       tear down.
 
-## Phase 9 — AI assistant (V2)
+## Phase 11 — AI assistant (V2)
 - [ ] Add an in-UI assistant that can answer questions about the system and
       help navigate setup/management, with context over the Lab's own state
       and documentation.

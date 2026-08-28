@@ -56,6 +56,13 @@ A locally-run (single service, can run in Docker) system that:
   + all necessary resources.
   - *Optional:* build artifact cache keyed by `(commit sha, rustc version,
     target triple)`.
+- **Machine capability gate** — since builds run on this machine for now (no
+  remote build workers yet), a hard resource check (RAM, disk space, CPU
+  cores) refuses outright on a host too small to run Nullnet-Lab, and a
+  separate soft check reports exactly which prerequisites (`git`, `cargo`,
+  `protoc`, a `nightly` toolchain with `rust-src`, `bpf-linker`, `node`/`npm`)
+  are missing and how to install them — both run at startup, before anything
+  else, and surface in the UI.
 - **Persistent state** — backends, nodes, and Entries survive restarts; an
   Entry's own secrets/CA are generated once and persisted with it.
 - **Entry deployment** — generate/template each node's `.env` and push it
@@ -67,8 +74,11 @@ A locally-run (single service, can run in Docker) system that:
 - **Status surface** — node reachability, control-channel TLS handshake state,
   and `/api/graph/{stack}` are surfaced back through the API/UI — this is the
   same evidence AGENTS.md Gate 3 asks a human to collect manually today.
-- **UI** — React + Tailwind; manage backends/nodes/Entries, trigger
-  deploy/redeploy, see live status.
+- **UI** — React + Tailwind. Ships incrementally: a read-only view of current
+  state (backends/Entries/builds/nodes, plus the capability-gate result)
+  lands early, ahead of the Backend/Proxmox abstraction work; management
+  actions (create/edit, trigger deploy/redeploy, live status) come once
+  there's something underneath them to act on.
 
 ### V2
 
