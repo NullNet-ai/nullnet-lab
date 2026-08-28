@@ -41,19 +41,100 @@ struct SetBuilderConfigRequest {
 }
 
 /// Saves the operator's one-time builder choice. Validates `kind` against
-/// [`builder::from_kind`] before persisting, so a bad value never gets
-/// written and only surfaces as a 400 here, not a confusing failure later.
+/// [`builder::from_kind`], then this machine against *that* builder's own
+/// [`capability::check`] — both before persisting, so neither a bad kind nor
+/// a machine too small for it ever gets written. The latter matters because
+/// the hard gate otherwise only re-runs at the next startup: picking a
+/// builder this machine can't meet would only fail then, by which point
+/// Nullnet-Lab refuses to start at all — including the UI's own "change"
+/// control — so there'd be no way back short of editing the database by
+/// hand. Rejecting it here instead keeps that mistake impossible to make.
 async fn set_builder_config(
     State(db): State<db::Db>,
     Json(body): Json<SetBuilderConfigRequest>,
 ) -> impl IntoResponse {
-    if let Err(e) = builder::from_kind(&body.kind) {
-        return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    let new_builder = match builder::from_kind(&body.kind) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+
+    let report = capability::check(&new_builder.hardware_minimums());
+    if !report.ok {
+        let message = format!(
+            "this machine does not meet the '{}' builder's minimum requirements: {}",
+            body.kind,
+            report.reasons.join("; ")
+        );
+        return (StatusCode::BAD_REQUEST, message).into_response();
     }
+
     match db.builder_config().set(&body.kind).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+#[derive(serde::Serialize)]
+struct HardwareReportResponse {
+    total_ram_gb: f64,
+    free_disk_gb: f64,
+    cpu_cores: usize,
+    ok: bool,
+    reasons: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+struct SoftwareGateResponse {
+    builder: String,
+    ok: bool,
+    missing: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+struct CapabilityResponse {
+    hardware: HardwareReportResponse,
+    /// `None` when no builder is configured yet — there's nothing to run a
+    /// software gate against (the hardware gate still applies, scaled to
+    /// [`capability::BASELINE`] in that case).
+    software: Option<SoftwareGateResponse>,
+}
+
+/// Live capability check — recomputed on every request (not cached from
+/// startup), same as the startup gate: RAM/disk/CPU can be worth re-checking
+/// without a restart, and `preflight()` reflects whatever's on `PATH` right
+/// now.
+async fn get_capability(State(db): State<db::Db>) -> impl IntoResponse {
+    let configured_builder = match builder::from_db(&db).await {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    let minimums = configured_builder
+        .as_ref()
+        .map(|b| b.hardware_minimums())
+        .unwrap_or(capability::BASELINE);
+    let report = capability::check(&minimums);
+
+    let software = configured_builder.as_ref().map(|b| {
+        let missing = b.preflight();
+        SoftwareGateResponse {
+            builder: b.kind().to_string(),
+            ok: missing.is_empty(),
+            missing,
+        }
+    });
+
+    Json(CapabilityResponse {
+        hardware: HardwareReportResponse {
+            total_ram_gb: report.stats.total_ram_gb,
+            free_disk_gb: report.stats.free_disk_gb,
+            cpu_cores: report.stats.cpu_cores,
+            ok: report.ok,
+            reasons: report.reasons,
+        },
+        software,
+    })
+    .into_response()
 }
 
 #[tokio::main]
@@ -101,6 +182,7 @@ async fn main() -> anyhow::Result<()> {
             "/api/builder-config",
             get(get_builder_config).post(set_builder_config),
         )
+        .route("/api/capability", get(get_capability))
         .fallback(static_handler)
         .with_state(db);
 

@@ -80,9 +80,16 @@ else runs, not fail confusingly partway through a build.
       corrected below — that check is entirely local-build-specific, never
       a generic Nullnet-Lab concern, so it now lives in
       `builder::local::preflight` instead.)*
-- [x] Surface the result in the UI (Phase 4) — done as part of Phase 4's
-      builder-kind picker below, since which gate to run depends on which
-      builder (if any) is configured.
+- [x] **Surface the result in the UI** (2026-08-27, corrected — previously
+      checked off on the mistaken assumption that Phase 4's builder-kind
+      picker already covered this; it didn't, the gate was only ever
+      `println!`'d to startup logs). Added `GET /api/capability` (live,
+      recomputed per request: hardware `Report` + the configured builder's
+      `preflight()`, `null` before one is chosen) and a status panel in the
+      UI showing both. Verified for real against all three states: no
+      builder configured (`software: null`), `local` configured on a machine
+      with the full toolchain (`ok: true`), and `local` configured on one
+      without it (`ok: false` + the real missing-prerequisite list).
 - [x] **Revised 2026-08-28**: the gate is now scaled to the *configured*
       builder rather than one fixed threshold. `Builder` gained
       `hardware_minimums()`/`preflight()`; `LocalBuilder`'s are the numbers
@@ -98,6 +105,26 @@ else runs, not fail confusingly partway through a build.
       preflight, so it belongs where the rest of the local-build-specific
       code already lives. `capability` (hardware measurement + `BASELINE`)
       is the only piece that's genuinely builder-agnostic.
+- [x] **Reject the pick, not just report it** (2026-08-27): `POST
+      /api/builder-config` now runs `capability::check` against the chosen
+      builder's own `hardware_minimums()` before persisting, rejecting with
+      400 + the real reasons if this machine doesn't meet them. Previously
+      only `kind` itself was validated — an underpowered machine could still
+      persist "local", and the hard gate wouldn't catch it until the *next*
+      restart, by which point Nullnet-Lab refuses to start at all (no way
+      back to the UI's "change" control short of editing the database by
+      hand). UI's error message now shows the real rejection text instead of
+      a bare status code.
+- [ ] **Verify on a real resource-constrained VM** that the hardware hard
+      gate actually catches an insufficient machine. Tried to reproduce this
+      in a memory-limited Docker container (`--memory=300m`) and couldn't:
+      `sysinfo` reads `/proc/meminfo`, which Docker doesn't rewrite to
+      reflect a cgroup memory limit by default, so the check saw the host's
+      real total RAM regardless of the container's cap. Needs a real VM (or
+      another way to actually constrain visible RAM) to confirm the gate —
+      and the new pick-time rejection above — behave correctly against
+      genuinely insufficient hardware, not just low-threshold `evaluate()`
+      unit tests against fake `Stats`.
 
 ## Phase 4 — Minimal UI
 Its first real content ended up being interactive, not read-only: the

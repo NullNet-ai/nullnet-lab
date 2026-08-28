@@ -5,8 +5,28 @@ type BuilderConfig = {
   known_kinds: string[]
 }
 
+type HardwareReport = {
+  total_ram_gb: number
+  free_disk_gb: number
+  cpu_cores: number
+  ok: boolean
+  reasons: string[]
+}
+
+type SoftwareGate = {
+  builder: string
+  ok: boolean
+  missing: string[]
+}
+
+type Capability = {
+  hardware: HardwareReport
+  software: SoftwareGate | null
+}
+
 export default function App() {
   const [config, setConfig] = useState<BuilderConfig | null>(null)
+  const [capability, setCapability] = useState<Capability | null>(null)
   const [selected, setSelected] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -20,6 +40,13 @@ export default function App() {
         setSelected(data.kind ?? data.known_kinds[0] ?? '')
       })
       .catch(() => setError('could not reach the backend'))
+
+    // Live each time, not cached from the first load — which builder is
+    // configured (and so which gate applies) can change via `save` below.
+    fetch('/api/capability')
+      .then((res) => res.json())
+      .then((data: Capability) => setCapability(data))
+      .catch(() => {})
   }
 
   useEffect(load, [])
@@ -32,8 +59,8 @@ export default function App() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ kind: selected }),
     })
-      .then((res) => {
-        if (!res.ok) throw new Error(`save failed (${res.status})`)
+      .then(async (res) => {
+        if (!res.ok) throw new Error(await res.text())
         setEditing(false)
         load()
       })
@@ -109,6 +136,44 @@ export default function App() {
               change
             </button>
           </p>
+        )}
+
+        {capability && (
+          <div className="mt-6 space-y-1 border-t border-slate-800 pt-4 text-sm">
+            <p className={capability.hardware.ok ? 'text-emerald-400' : 'text-red-400'}>
+              hardware: {capability.hardware.ok ? 'ok' : 'FAILED'}{' '}
+              <span className="text-slate-500">
+                ({capability.hardware.total_ram_gb.toFixed(1)} GB RAM,{' '}
+                {capability.hardware.free_disk_gb.toFixed(1)} GB free disk,{' '}
+                {capability.hardware.cpu_cores} CPU core(s))
+              </span>
+            </p>
+            {!capability.hardware.ok && (
+              <ul className="list-disc pl-5 text-red-400">
+                {capability.hardware.reasons.map((reason) => (
+                  <li key={reason}>{reason}</li>
+                ))}
+              </ul>
+            )}
+
+            {capability.software ? (
+              <>
+                <p className={capability.software.ok ? 'text-emerald-400' : 'text-amber-400'}>
+                  software ({capability.software.builder}):{' '}
+                  {capability.software.ok ? 'ok' : 'LOCKED'}
+                </p>
+                {!capability.software.ok && (
+                  <ul className="list-disc pl-5 text-amber-400">
+                    {capability.software.missing.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                )}
+              </>
+            ) : (
+              <p className="text-slate-500">software: no builder configured yet</p>
+            )}
+          </div>
         )}
 
         {error && <p className="mt-4 text-red-400">{error}</p>}
