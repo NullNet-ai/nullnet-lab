@@ -22,6 +22,7 @@ diesel::table! {
         artifact_path -> Nullable<Text>,
         created_at -> BigInt,
         updated_at -> BigInt,
+        error_message -> Nullable<Text>,
     }
 }
 

@@ -85,6 +85,7 @@ async fn entry_build_and_node_relationships() {
             BuildStatus::Success,
             Some("abc123"),
             Some("/tmp/artifact"),
+            None,
         )
         .await
         .unwrap();

@@ -108,6 +108,26 @@ its own, never shared with anything nullnet-server encrypts. `cargo run`
 opens/migrates the SQLite database (bundled, no system SQLite needed) and
 serves the UI + API on `http://127.0.0.1:8085`.
 
+Building nullnet itself (the build runner) reads three more, all optional:
+
+```
+NULLNET_REPO_URL=https://github.com/NullNet-ai/nullnet.git   # default shown
+NULLNET_WORKSPACE_DIR=workspace/nullnet                       # default shown
+NULLNET_ARTIFACTS_DIR=artifacts                                # default shown
+```
+
+A build clones/fetches `NULLNET_REPO_URL` into `NULLNET_WORKSPACE_DIR` (one
+shared checkout, reused and re-checked-out per build — untracked files like
+`target/` are left alone between builds, so incremental compilation carries
+over), resolves the requested branch/tag/commit, and runs the same commands
+nullnet's own CI/setup scripts do: `cargo xtask build --release` (client +
+ebpf) then `cargo build -p nullnet-server --release` and `-p nullnet-proxy
+--release`. A build needing `protoc`, a `nightly` toolchain with `rust-src`,
+`bpf-linker`, or `node`/`npm` and not finding one fails fast with exactly
+what's missing, before spending any time cloning or compiling. A prior
+successful build for the same `(commit, rustc version, target triple)` is
+reused from `NULLNET_ARTIFACTS_DIR` instead of rebuilding.
+
 ## Tech stack (starting point, open to revision)
 
 - Backend/orchestrator: to be finalized — lightweight and flexible; a Rust

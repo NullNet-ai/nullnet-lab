@@ -23,12 +23,18 @@ build pipeline landing first, since almost everything else templates off them.
       contains the plaintext and round-trips back through decryption.
 
 ## Phase 2 — Build pipeline
-- [ ] Implement the build runner: fetch a git ref (branch/tag/commit), run
+- [x] Implement the build runner: fetch a git ref (branch/tag/commit), run
       the dual-toolchain build (stable workspace + nightly `ebpf/`) via
       `cargo xtask build`, and package the resulting binaries + resources as
-      a build artifact.
-- [ ] *(Optional)* Build artifact cache keyed by `(commit sha, rustc version,
-      target triple)`.
+      a build artifact. Reuses nullnet's own CI/setup-script commands
+      verbatim (`cargo xtask build --release`, `cargo build -p nullnet-server
+      --release`, `-p nullnet-proxy --release`) rather than reimplementing
+      any build step; a preflight check (protoc, nightly+rust-src,
+      bpf-linker, node/npm) fails fast with what's missing before cloning or
+      compiling anything.
+- [x] Build artifact cache keyed by `(commit sha, rustc version, target
+      triple)` — implemented rather than deferred, since it directly serves
+      the project's own reason for existing (fast re-deployment).
 
 ## Phase 3 — Backend abstraction + Proxmox adapter
 - [ ] Define the `Backend` trait: create/destroy node, deploy artifact to

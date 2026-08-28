@@ -70,12 +70,14 @@ impl BuildRepository {
         status: BuildStatus,
         commit_sha: Option<&str>,
         artifact_path: Option<&str>,
+        error_message: Option<&str>,
     ) -> anyhow::Result<()> {
         let update = BuildUpdate {
             commit_sha,
             status: Some(status.as_str()),
             artifact_path,
             updated_at: Some(now()),
+            error_message,
         };
         let mut conn = self.conn.lock().await;
         diesel::update(dsl::builds.filter(dsl::id.eq(id)))

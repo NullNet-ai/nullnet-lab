@@ -1,3 +1,4 @@
+mod builder;
 mod crypto;
 mod db;
 mod static_files;

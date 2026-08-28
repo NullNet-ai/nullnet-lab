@@ -41,6 +41,7 @@ pub(crate) struct Build {
     pub(crate) artifact_path: Option<String>,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
+    pub(crate) error_message: Option<String>,
 }
 
 #[derive(Insertable, Debug, Clone)]
@@ -64,6 +65,7 @@ pub(crate) struct BuildUpdate<'a> {
     pub(crate) status: Option<&'a str>,
     pub(crate) artifact_path: Option<&'a str>,
     pub(crate) updated_at: Option<i64>,
+    pub(crate) error_message: Option<&'a str>,
 }
 
 #[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
