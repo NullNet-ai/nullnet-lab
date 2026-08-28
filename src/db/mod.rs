@@ -1,0 +1,101 @@
+// This module is Phase 1's data layer, built ahead of the orchestration
+// code (Phases 3/4/6/7) that will actually call most of it; until then it's
+// exercised by `db/tests.rs` only. Re-check before removing this once real
+// callers land.
+#![allow(dead_code)]
+
+mod backends;
+mod builds;
+mod entries;
+pub(crate) mod enums;
+pub(crate) mod models;
+mod nodes;
+mod schema;
+mod secrets;
+#[cfg(test)]
+mod tests;
+
+use diesel::Connection;
+use diesel::sqlite::SqliteConnection;
+use diesel_async::sync_connection_wrapper::SyncConnectionWrapper;
+use diesel_async::{AsyncConnection, RunQueryDsl};
+use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+const MIGRATIONS: EmbeddedMigrations = embed_migrations!("src/db/migrations");
+
+type AsyncSqlite = SyncConnectionWrapper<SqliteConnection>;
+
+/// A single shared async SQLite connection, serialized behind a mutex —
+/// mirrors nullnet-server's own `Db`, which uses the same "no pool, one
+/// writer at a time" shape rather than a connection pool.
+#[derive(Clone)]
+pub(crate) struct Db {
+    conn: Arc<Mutex<AsyncSqlite>>,
+}
+
+impl Db {
+    pub(crate) async fn open(database_url: &str) -> anyhow::Result<Self> {
+        if let Some(parent) = std::path::Path::new(database_url).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        // Migrations run through a plain synchronous connection:
+        // diesel_migrations' `MigrationHarness` is only implemented for
+        // synchronous `diesel::Connection`s.
+        let url = database_url.to_owned();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut conn = SqliteConnection::establish(&url)?;
+            conn.run_pending_migrations(MIGRATIONS)
+                .map_err(|e| anyhow::anyhow!("running migrations: {e}"))?;
+            Ok(())
+        })
+        .await??;
+
+        let mut conn = AsyncSqlite::establish(database_url).await?;
+        // one writer at a time (serialized by the mutex above) + concurrent readers
+        diesel::sql_query("PRAGMA journal_mode = WAL;")
+            .execute(&mut conn)
+            .await?;
+        // SQLite ignores FK constraints per-connection unless told otherwise;
+        // nodes'/secrets' ON DELETE CASCADE depends on this being set.
+        diesel::sql_query("PRAGMA foreign_keys = ON;")
+            .execute(&mut conn)
+            .await?;
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub(crate) fn backends(&self) -> backends::BackendRepository {
+        backends::BackendRepository::new(self.conn.clone())
+    }
+
+    pub(crate) fn builds(&self) -> builds::BuildRepository {
+        builds::BuildRepository::new(self.conn.clone())
+    }
+
+    pub(crate) fn entries(&self) -> entries::EntryRepository {
+        entries::EntryRepository::new(self.conn.clone())
+    }
+
+    pub(crate) fn nodes(&self) -> nodes::NodeRepository {
+        nodes::NodeRepository::new(self.conn.clone())
+    }
+
+    pub(crate) fn secrets(&self) -> secrets::SecretRepository {
+        secrets::SecretRepository::new(self.conn.clone())
+    }
+}
+
+/// Unix seconds, for `created_at`/`updated_at` columns.
+pub(crate) fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

@@ -1,0 +1,68 @@
+// Mirrors src/db/migrations — regenerate by hand whenever a migration
+// changes these tables (same convention as nullnet-server's schema.rs).
+
+diesel::table! {
+    backends (id) {
+        id -> Text,
+        name -> Text,
+        kind -> Text,
+        api_url -> Text,
+        credential_enc -> Text,
+        created_at -> BigInt,
+        updated_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    builds (id) {
+        id -> Text,
+        git_ref -> Text,
+        commit_sha -> Nullable<Text>,
+        status -> Text,
+        artifact_path -> Nullable<Text>,
+        created_at -> BigInt,
+        updated_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    entries (id) {
+        id -> Text,
+        name -> Text,
+        current_build_id -> Nullable<Text>,
+        created_at -> BigInt,
+        updated_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    nodes (id) {
+        id -> Text,
+        backend_id -> Text,
+        entry_id -> Text,
+        name -> Text,
+        role -> Text,
+        status -> Text,
+        remote_ref -> Nullable<Text>,
+        ip -> Nullable<Text>,
+        created_at -> BigInt,
+        updated_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    secrets (entry_id) {
+        entry_id -> Text,
+        jwt_signing_key_enc -> Text,
+        mfa_encryption_key_enc -> Text,
+        cert_encryption_key_enc -> Text,
+        created_at -> BigInt,
+    }
+}
+
+diesel::joinable!(entries -> builds (current_build_id));
+diesel::joinable!(nodes -> backends (backend_id));
+diesel::joinable!(nodes -> entries (entry_id));
+diesel::joinable!(secrets -> entries (entry_id));
+
+diesel::allow_tables_to_appear_in_same_query!(backends, builds, entries, nodes, secrets,);

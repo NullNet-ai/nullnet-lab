@@ -5,9 +5,19 @@ edition = "2024"
 
 [dependencies]
 axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs"] }
 rust-embed = { version = "8.12", features = ["axum"] }
 mime_guess = "2.0"
+anyhow = "1"
+uuid = { version = "1", features = ["v4"] }
+rand = "0.9"
+base64 = "0.23"
+aes-gcm = { version = "0.11", features = ["rand_core"] }
+diesel = { version = "2.3", features = ["sqlite", "returning_clauses_for_sqlite_3_35"] }
+diesel-async = { version = "0.9", features = ["sync-connection-wrapper", "tokio"] }
+diesel_migrations = { version = "2.3", features = ["sqlite"] }
+# statically-linked SQLite, no system libsqlite3-dev needed
+libsqlite3-sys = { version = "0.38", features = ["bundled"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

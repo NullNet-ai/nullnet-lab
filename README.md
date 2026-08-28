@@ -92,6 +92,22 @@ A locally-run (single service, can run in Docker) system that:
 - Network/bridge isolation strategy for running multiple Entries
   concurrently on one backend without net-id/IP collisions.
 
+## Running locally
+
+Two env vars matter today:
+
+```
+LAB_ENCRYPTION_KEY=<32 raw bytes or 64 hex chars>   # required — refuses to start without it
+DATABASE_URL=nullnet-lab.db                         # optional, defaults to ./nullnet-lab.db
+```
+
+`LAB_ENCRYPTION_KEY` encrypts Entry secrets (and backend credentials) at
+rest — generate one with `openssl rand -hex 32`, and keep it stable, since
+rotating it makes existing encrypted rows undecryptable. It's a key class of
+its own, never shared with anything nullnet-server encrypts. `cargo run`
+opens/migrates the SQLite database (bundled, no system SQLite needed) and
+serves the UI + API on `http://127.0.0.1:8085`.
+
 ## Tech stack (starting point, open to revision)
 
 - Backend/orchestrator: to be finalized — lightweight and flexible; a Rust

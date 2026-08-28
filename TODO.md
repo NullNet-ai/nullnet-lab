@@ -12,10 +12,15 @@ build pipeline landing first, since almost everything else templates off them.
       Diesel + SQLite deferred to Phase 1, where the data model lands.
 
 ## Phase 1 — Core persistence & domain model
-- [ ] Implement the data model: `Backend`, `Node`, `Entry`, `Secret`, `Build`
-      — with migrations.
-- [ ] Implement per-Entry secret generation and at-rest encryption (own key
-      class, mirroring `CERT_ENCRYPTION_KEY` in nullnet-server).
+- [x] Implement the data model: `Backend`, `Node`, `Entry`, `Secret`, `Build`
+      — with migrations. Diesel + bundled SQLite, one shared async
+      connection (mirrors nullnet-server's `Db`, no pool), 5 tables with FKs
+      + `ON DELETE CASCADE` (verified: deleting an Entry cascades its Nodes).
+- [x] Implement per-Entry secret generation and at-rest encryption (own key
+      class, mirroring `CERT_ENCRYPTION_KEY` in nullnet-server). `secrets`
+      generates fresh JWT/MFA/cert keys per Entry, AES-256-GCM encrypted
+      under `LAB_ENCRYPTION_KEY`; verified the stored ciphertext never
+      contains the plaintext and round-trips back through decryption.
 
 ## Phase 2 — Build pipeline
 - [ ] Implement the build runner: fetch a git ref (branch/tag/commit), run

@@ -1,0 +1,153 @@
+use diesel::prelude::*;
+
+use super::schema::{backends, builds, entries, nodes, secrets};
+
+#[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
+#[diesel(table_name = backends)]
+#[diesel(primary_key(id))]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct Backend {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) api_url: String,
+    pub(crate) credential_enc: String,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+#[derive(Insertable, Debug, Clone)]
+#[diesel(table_name = backends)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct NewBackend<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) kind: &'a str,
+    pub(crate) api_url: &'a str,
+    pub(crate) credential_enc: &'a str,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+#[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
+#[diesel(table_name = builds)]
+#[diesel(primary_key(id))]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct Build {
+    pub(crate) id: String,
+    pub(crate) git_ref: String,
+    pub(crate) commit_sha: Option<String>,
+    pub(crate) status: String,
+    pub(crate) artifact_path: Option<String>,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+#[derive(Insertable, Debug, Clone)]
+#[diesel(table_name = builds)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct NewBuild<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) git_ref: &'a str,
+    pub(crate) status: &'a str,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+/// Partial update: every field is `Option`, and diesel's `AsChangeset` skips
+/// any column whose field is `None` — callers only pass what changed.
+#[derive(AsChangeset, Debug, Clone, Default)]
+#[diesel(table_name = builds)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct BuildUpdate<'a> {
+    pub(crate) commit_sha: Option<&'a str>,
+    pub(crate) status: Option<&'a str>,
+    pub(crate) artifact_path: Option<&'a str>,
+    pub(crate) updated_at: Option<i64>,
+}
+
+#[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
+#[diesel(table_name = entries)]
+#[diesel(primary_key(id))]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct Entry {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) current_build_id: Option<String>,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+#[derive(Insertable, Debug, Clone)]
+#[diesel(table_name = entries)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct NewEntry<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+#[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
+#[diesel(table_name = nodes)]
+#[diesel(primary_key(id))]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct Node {
+    pub(crate) id: String,
+    pub(crate) backend_id: String,
+    pub(crate) entry_id: String,
+    pub(crate) name: String,
+    pub(crate) role: String,
+    pub(crate) status: String,
+    pub(crate) remote_ref: Option<String>,
+    pub(crate) ip: Option<String>,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+#[derive(Insertable, Debug, Clone)]
+#[diesel(table_name = nodes)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct NewNode<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) backend_id: &'a str,
+    pub(crate) entry_id: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) role: &'a str,
+    pub(crate) status: &'a str,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+#[derive(AsChangeset, Debug, Clone, Default)]
+#[diesel(table_name = nodes)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct NodeUpdate<'a> {
+    pub(crate) status: Option<&'a str>,
+    pub(crate) remote_ref: Option<&'a str>,
+    pub(crate) ip: Option<&'a str>,
+    pub(crate) updated_at: Option<i64>,
+}
+
+#[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
+#[diesel(table_name = secrets)]
+#[diesel(primary_key(entry_id))]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct Secret {
+    pub(crate) entry_id: String,
+    pub(crate) jwt_signing_key_enc: String,
+    pub(crate) mfa_encryption_key_enc: String,
+    pub(crate) cert_encryption_key_enc: String,
+    pub(crate) created_at: i64,
+}
+
+#[derive(Insertable, Debug, Clone)]
+#[diesel(table_name = secrets)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct NewSecret<'a> {
+    pub(crate) entry_id: &'a str,
+    pub(crate) jwt_signing_key_enc: &'a str,
+    pub(crate) mfa_encryption_key_enc: &'a str,
+    pub(crate) cert_encryption_key_enc: &'a str,
+    pub(crate) created_at: i64,
+}

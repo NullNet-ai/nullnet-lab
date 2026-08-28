@@ -1,0 +1,137 @@
+use uuid::Uuid;
+
+use super::Db;
+use super::enums::{BuildStatus, NodeRole, NodeStatus};
+use crate::crypto;
+
+fn ensure_cipher_initialized() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // SAFETY: test-only, run exactly once via `Once` before any test
+        // touches the shared cipher.
+        unsafe { std::env::set_var("LAB_ENCRYPTION_KEY", "a".repeat(64)) };
+        crypto::init_from_env().expect("init cipher for tests");
+    });
+}
+
+async fn temp_db() -> Db {
+    ensure_cipher_initialized();
+    let path = std::env::temp_dir().join(format!("nullnet-lab-test-{}.db", Uuid::new_v4()));
+    Db::open(path.to_str().unwrap())
+        .await
+        .expect("open temp db")
+}
+
+#[tokio::test]
+async fn opens_and_migrates_clean() {
+    let db = temp_db().await;
+    assert!(db.backends().list().await.unwrap().is_empty());
+    assert!(db.entries().list().await.unwrap().is_empty());
+    assert!(db.builds().list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn backend_credential_is_encrypted_at_rest() {
+    let db = temp_db().await;
+    let backend = db
+        .backends()
+        .create(
+            "proxmox-1",
+            "proxmox",
+            "https://pve.local:8006",
+            "super-secret-token",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(backend.name, "proxmox-1");
+    assert_ne!(backend.credential_enc, "super-secret-token");
+    assert!(!backend.credential_enc.contains("super-secret-token"));
+
+    let decrypted = db
+        .backends()
+        .credential(&backend.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decrypted, "super-secret-token");
+
+    let fetched = db.backends().get(&backend.id).await.unwrap().unwrap();
+    assert_eq!(fetched.id, backend.id);
+}
+
+#[tokio::test]
+async fn entry_build_and_node_relationships() {
+    let db = temp_db().await;
+
+    let backend = db
+        .backends()
+        .create("pve", "proxmox", "https://pve.local", "tok")
+        .await
+        .unwrap();
+    let entry = db.entries().create("dev-topology").await.unwrap();
+    let build = db.builds().create("main").await.unwrap();
+
+    db.entries()
+        .set_current_build(&entry.id, &build.id)
+        .await
+        .unwrap();
+    let entry = db.entries().get(&entry.id).await.unwrap().unwrap();
+    assert_eq!(entry.current_build_id.as_deref(), Some(build.id.as_str()));
+
+    db.builds()
+        .set_status(
+            &build.id,
+            BuildStatus::Success,
+            Some("abc123"),
+            Some("/tmp/artifact"),
+        )
+        .await
+        .unwrap();
+    let build = db.builds().get(&build.id).await.unwrap().unwrap();
+    assert_eq!(build.status, "success");
+    assert_eq!(build.commit_sha.as_deref(), Some("abc123"));
+
+    let node = db
+        .nodes()
+        .create(&backend.id, &entry.id, "server-1", NodeRole::Server)
+        .await
+        .unwrap();
+    assert_eq!(node.status, "pending");
+
+    db.nodes()
+        .set_status(&node.id, NodeStatus::Running, Some("103"), Some("10.0.0.5"))
+        .await
+        .unwrap();
+    let nodes = db.nodes().list_by_entry(&entry.id).await.unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].status, "running");
+    assert_eq!(nodes[0].ip.as_deref(), Some("10.0.0.5"));
+
+    // ON DELETE CASCADE: deleting the entry removes its nodes.
+    db.entries().delete(&entry.id).await.unwrap();
+    assert!(db.nodes().get(&node.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn entry_secrets_are_generated_encrypted_and_recoverable() {
+    let db = temp_db().await;
+    let entry = db.entries().create("secure-topology").await.unwrap();
+
+    let generated = db.secrets().generate_for_entry(&entry.id).await.unwrap();
+    assert_eq!(generated.jwt_signing_key.len(), 64);
+    assert_eq!(generated.mfa_encryption_key.len(), 64);
+    assert_eq!(generated.cert_encryption_key.len(), 64);
+    assert_ne!(generated.jwt_signing_key, generated.mfa_encryption_key);
+    assert_ne!(generated.mfa_encryption_key, generated.cert_encryption_key);
+
+    let fetched = db
+        .secrets()
+        .get_for_entry(&entry.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.jwt_signing_key, generated.jwt_signing_key);
+    assert_eq!(fetched.mfa_encryption_key, generated.mfa_encryption_key);
+    assert_eq!(fetched.cert_encryption_key, generated.cert_encryption_key);
+}

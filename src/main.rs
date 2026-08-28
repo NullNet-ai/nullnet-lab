@@ -1,24 +1,42 @@
+mod crypto;
+mod db;
 mod static_files;
 
+use anyhow::Context;
 use axum::Router;
 use axum::routing::get;
 use static_files::static_handler;
+
+const DEFAULT_DATABASE_URL: &str = "nullnet-lab.db";
 
 async fn health() -> &'static str {
     "ok"
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> anyhow::Result<()> {
+    crypto::init_from_env().context("LAB_ENCRYPTION_KEY")?;
+
+    let database_url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_DATABASE_URL.to_string());
+    let db = db::Db::open(&database_url).await?;
+    let entries = db.entries().list().await?;
+    println!(
+        "nullnet-lab: database ready at {database_url} ({} entr{} known)",
+        entries.len(),
+        if entries.len() == 1 { "y" } else { "ies" }
+    );
+
     let app = Router::new()
         .route("/api/health", get(health))
         .fallback(static_handler);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8085")
         .await
-        .expect("failed to bind 127.0.0.1:8085");
+        .context("failed to bind 127.0.0.1:8085")?;
     println!("nullnet-lab listening on http://127.0.0.1:8085");
-    axum::serve(listener, app).await.expect("server error");
+    axum::serve(listener, app).await?;
+    Ok(())
 }
 
 #[cfg(test)]
