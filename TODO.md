@@ -252,12 +252,17 @@ just no longer the opening screen.
       (`user-data`/`meta-data`/`network-config`, built with `genisoimage`,
       now bundled in both Dockerfiles) is uploaded as a plain ISO and
       attached as a second cdrom; cloud-init finds it there the same way.
-      DHCP does not work for guest VMs on the lab's bridge (confirmed: no
-      lease, no route — the physical host's own static IP proves nothing
-      about guest reachability), so `ProxmoxConfig` gained an optional
-      `golden_template: {ip_cidr, gateway, dns?}` — provisioning fails
-      immediately with a clear reason if it's missing, rather than
-      defaulting to DHCP. Success/failure is determined by one signal (see
+      The provisioning VM defaults to plain DHCP (same as Proxmox's own
+      cloud-init behavior when `ipconfig0` is omitted — confirmed against
+      community docs, not assumed); `ProxmoxConfig` gained an optional
+      `golden_template: {ip_cidr, gateway, dns?}` override for a backend
+      whose network doesn't actually support DHCP (this lab's bridge is one
+      such case — see the open issue below). *(Corrected 2026-08-28: this
+      was originally a hard-required field with no DHCP fallback at all —
+      research into how the wider Proxmox community builds these templates
+      turned up that DHCP-by-default is the actual norm, so the mandatory
+      static IP was backwards from standard practice and has been loosened
+      back to an override.)* Success/failure is determined by one signal (see
       the module's doc comment): the cidata script starts with `set -e` and
       ends with `poweroff`, so a failing step (most likely the network issue
       below) leaves the VM running until the job's own ~20-minute timeout
@@ -270,14 +275,60 @@ just no longer the opening screen.
       **Known open issue, blocking a real full-success run**: on the lab
       box, a provisioned VM's outbound TCP connections hang indefinitely
       (`0% [Connecting to deb.debian.org]`, confirmed live via the QEMU
-      serial socket) even with a working static IP/gateway/DNS — the
-      Proxmox host itself reaches the internet fine, so this looks like
-      MAC- or client-based filtering upstream (router/AP "client isolation"
-      or a device allowlist), not a nullnet-lab/cloud-init/code bug. Every
-      other step (image import, custom cidata ISO, static networking, VM
+      serial socket) even with a working static IP/gateway/DNS. Every other
+      step (image import, custom cidata ISO, static networking, VM
       create/boot/template-conversion API calls) is verified live; only the
       in-VM package-install step has never completed successfully end-to-end
-      because of this.
+      because of this. **Root cause found 2026-08-28 (supersedes the earlier
+      "MAC/client-isolation filtering upstream" guess below — that was
+      wrong)**: `vmbr0` on the lab box has zero bridge ports. NetworkManager
+      is installed alongside Proxmox's usual ifupdown2 networking with
+      `[ifupdown] managed=true` in `NetworkManager.conf`, so it auto-created
+      and activated its own DHCP profile directly on `enp3s0` (the bridge's
+      only physical port) — pulling `enp3s0` out of `vmbr0` entirely
+      (`brctl show vmbr0` lists no interfaces; `vmbr0` itself sits
+      `DOWN`/`NO-CARRIER`). The Proxmox host still has full internet access
+      only because `enp3s0` holds its own NM-DHCP'd address directly,
+      bypassing the broken bridge — which is exactly why every *host-side*
+      API call (image download, task polling, ...) has always worked while
+      anything inside a guest VM attached to `vmbr0` has nowhere to send a
+      packet. Fix in progress: unmanage `enp3s0` in NetworkManager
+      (`/etc/NetworkManager/conf.d/99-unmanage-enp3s0.conf`) and reapply
+      networking (`ifreload -a`) so `vmbr0` re-acquires `enp3s0` as a real
+      port. **Attempting this took the lab box off the network entirely**
+      (predictable in hindsight: telling NetworkManager to stop managing
+      `enp3s0` made it drop the interface's address immediately, before
+      `ifreload -a` ever ran to hand it back to `vmbr0`) — it needs a local
+      console (`ifreload -a`, or the manual `ip`/`route` fallback) to
+      recover, not remote SSH/API access. Paused here per the user's call to
+      set this aside for now; the NM config file is already in place on the
+      box, so finishing the fix is just: get local access, run
+      `ifreload -a`, confirm `bridge link show` lists `enp3s0` under
+      `vmbr0`, then retry a real golden-template run.
+- [x] **Validated the approach against the wider Proxmox community**
+      (2026-08-28) — researched official docs, forum threads, and other
+      real projects (`libersoft/proxmox-init`, Terraform's `bpg/proxmox`
+      provider) for how people build VMs/templates via the Proxmox API.
+      Confirmed independently (not just our own live testing) that: the
+      REST API genuinely has no snippet-upload endpoint — `bpg/proxmox`
+      itself falls back to SSH/SFTP specifically for snippets and backups
+      for this exact reason — so our hand-built NoCloud `cidata` ISO
+      uploaded as a plain `content=iso` file is the standard workaround, not
+      a one-off hack; `import-from` is the current recommended one-step
+      disk-import method (matches ours); and neither Debian's nor Ubuntu's
+      cloud images ship `qemu-guest-agent` pre-installed, so switching the
+      golden template's base distro would not unlock earlier agent-based
+      success detection — the `set -e`/`poweroff`-as-signal design is
+      necessary regardless of distro choice. Found and fixed one real gap:
+      our code required a static IP/gateway unconditionally, but Proxmox's
+      own cloud-init defaults to DHCP whenever `ipconfig0` is omitted — the
+      mandatory field was backwards from community norm, so
+      `golden_template` is optional again (DHCP unless overridden). Also
+      found and guarded against a documented gotcha: Proxmox scans an
+      attached cloud-init ISO's filename for the substring "cloudinit" and
+      tries to regenerate it on boot, discarding custom data — added a test
+      asserting our filename (`nullnet-lab-golden-cidata-<vmid>.iso`) never
+      contains that substring, so this stays true on purpose.
 
 ## Phase 6 — Entry deployment orchestration
 - [ ] Generate/template each node's `.env` (role-specific: server / proxy /

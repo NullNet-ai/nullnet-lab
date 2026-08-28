@@ -23,10 +23,11 @@ type Props = {
  * second backend kind actually exists.
  *
  * The golden-template IP/gateway fields are optional here: leaving them
- * blank still registers the backend fine, it just means the automatic
- * golden-template job (see `GoldenTemplateStatusCell`) fails immediately
- * with a clear reason instead of guessing at DHCP — confirmed live that
- * DHCP isn't a safe default for a bridged Proxmox network (see TODO.md).
+ * blank just means the automatic golden-template job (see
+ * `GoldenTemplateStatusCell`) boots the provisioning VM with plain DHCP —
+ * same as Proxmox's own cloud-init default. Only fill these in if DHCP
+ * doesn't actually work on this backend's network (this lab's own bridge is
+ * one such case — see TODO.md).
  */
 export function AddBackendForm({ saving, error, onCancel, onSave }: Props) {
   const [name, setName] = useState('')
@@ -87,8 +88,8 @@ export function AddBackendForm({ saving, error, onCancel, onSave }: Props) {
 
       <p className="pt-1 text-sm text-slate-400">
         A one-time golden template gets built automatically in the background once this
-        backend is added — it needs a free static IP on this network (DHCP doesn't work
-        reliably for a bridged Proxmox VM). Leave blank to skip this step for now.
+        backend is added — it boots with plain DHCP by default. Only set a static IP/gateway
+        here if DHCP doesn't actually work on this network.
       </p>
       <Field label="golden template IP (CIDR)">
         <input

@@ -17,11 +17,14 @@
 //!   with `genisoimage` and upload *that* as a plain ISO — cloud-init finds
 //!   it on the CD-ROM the same way it would a Proxmox-managed cloud-init
 //!   drive.
-//! - DHCP does not work for guest VMs on the lab's bridge (confirmed: no
+//! - The provisioning VM defaults to plain DHCP — same as Proxmox's own
+//!   cloud-init behavior when `ipconfig0` is omitted (confirmed against the
+//!   community docs, not assumed). A backend only needs
+//!   [`GoldenTemplateNetwork`] configured when DHCP doesn't actually work on
+//!   its network, which is true of this lab's bridge (confirmed live: no
 //!   lease, no route, even though the Proxmox host itself has full
-//!   connectivity on the same physical network) — so the provisioning VM's
-//!   network must be static, supplied by the operator per backend
-//!   ([`GoldenTemplateNetwork`]), not assumed.
+//!   connectivity on the same physical network) but isn't assumed to be
+//!   true elsewhere.
 //!
 //! Success/failure is determined by one signal: does the VM power itself
 //! off within [`PROVISION_TIMEOUT`]? [`USER_DATA`]'s script starts with
@@ -80,7 +83,7 @@ pub(super) async fn provision(
     backend: &ProxmoxBackend,
     db: &Db,
     template_id: &str,
-    network: &GoldenTemplateNetwork,
+    network: Option<&GoldenTemplateNetwork>,
 ) -> anyhow::Result<()> {
     db.golden_templates()
         .set_status(template_id, GoldenTemplateStatus::Provisioning, None)
@@ -118,14 +121,17 @@ pub(super) async fn provision(
     import_disk(backend, vmid).await?;
     grow_disk(backend, vmid).await?;
 
-    log(
-        db,
-        template_id,
-        "building this backend's cloud-init boot media",
-    )
-    .await;
-    let network = network.clone();
-    let iso_bytes = tokio::task::spawn_blocking(move || build_cidata_iso(&network)).await??;
+    let network_desc = match network {
+        Some(n) => format!(
+            "building this backend's cloud-init boot media (static IP {})",
+            n.ip_cidr
+        ),
+        None => "building this backend's cloud-init boot media (DHCP)".to_string(),
+    };
+    log(db, template_id, &network_desc).await;
+    let network = network.cloned();
+    let iso_bytes =
+        tokio::task::spawn_blocking(move || build_cidata_iso(network.as_ref())).await??;
 
     log(db, template_id, "uploading the boot media to Proxmox").await;
     let cidata_filename = upload_cidata(backend, vmid, iso_bytes).await?;
@@ -611,27 +617,34 @@ fn render_meta_data() -> String {
 
 /// Shells out to `genisoimage` (bundled in nullnet-lab's Docker images) to
 /// build the NoCloud `cidata` ISO cloud-init reads user-data/meta-data/
-/// network-config from — see this module's doc comment for why a plain ISO
-/// instead of Proxmox's own cloud-init drive. Blocking; call via
-/// `spawn_blocking`.
-fn build_cidata_iso(network: &GoldenTemplateNetwork) -> anyhow::Result<Vec<u8>> {
+/// (optionally) network-config from — see this module's doc comment for why
+/// a plain ISO instead of Proxmox's own cloud-init drive. `network` is only
+/// `Some` when the operator configured a static override; leaving out
+/// `network-config` entirely (rather than writing one that says "use DHCP")
+/// is deliberate — that's exactly what makes cloud-init's own NoCloud
+/// default (DHCP on every present NIC) apply, same as Proxmox's own
+/// `ipconfig0`-omitted default. Blocking; call via `spawn_blocking`.
+fn build_cidata_iso(network: Option<&GoldenTemplateNetwork>) -> anyhow::Result<Vec<u8>> {
     let dir = std::env::temp_dir().join(format!("nullnet-lab-golden-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir)?;
     let user_data_path = dir.join("user-data");
     let meta_data_path = dir.join("meta-data");
-    let network_config_path = dir.join("network-config");
     std::fs::write(&user_data_path, USER_DATA)?;
     std::fs::write(&meta_data_path, render_meta_data())?;
-    std::fs::write(&network_config_path, render_network_config(network))?;
+
+    let mut files = vec![user_data_path.clone(), meta_data_path.clone()];
+    if let Some(network) = network {
+        let network_config_path = dir.join("network-config");
+        std::fs::write(&network_config_path, render_network_config(network))?;
+        files.push(network_config_path);
+    }
 
     let iso_path = dir.join("cidata.iso");
     let status = std::process::Command::new("genisoimage")
         .arg("-output")
         .arg(&iso_path)
         .args(["-volid", "cidata", "-joliet", "-rock"])
-        .arg(&user_data_path)
-        .arg(&meta_data_path)
-        .arg(&network_config_path)
+        .args(&files)
         .status()
         .map_err(|e| anyhow::anyhow!("failed to run genisoimage: {e}"))?;
     anyhow::ensure!(status.success(), "genisoimage exited with {status}");
@@ -672,6 +685,22 @@ mod tests {
             "each provisioning attempt must look like a new instance to cloud-init"
         );
         assert!(a.contains("local-hostname: nullnet-lab-golden"));
+    }
+
+    #[test]
+    fn cidata_filename_never_contains_the_string_cloudinit() {
+        // Proxmox scans an attached ISO's filename for the substring
+        // "cloudinit" and, if found, tries to regenerate it on VM start —
+        // silently discarding our custom user-data/network-config (a real,
+        // documented gotcha: https://forum.proxmox.com/threads/configuring-cloud-init-via-api.162588/).
+        // We're safe today because `CIDATA_PREFIX` says "cidata", not
+        // "cloudinit" — this test makes that safety margin an explicit,
+        // enforced property instead of an accident of naming.
+        let filename = format!("{CIDATA_PREFIX}-101.iso");
+        assert!(
+            !filename.contains("cloudinit"),
+            "filename {filename:?} would trigger Proxmox's cloud-init auto-regeneration"
+        );
     }
 
     #[test]

@@ -19,9 +19,11 @@ struct ProxmoxConfig {
     /// have several; nullnet-lab's `Backend` row is scoped to one).
     node: String,
     /// Static network the one-off golden-template provisioning VM boots
-    /// with. `None` until the operator supplies it (the golden-template job
-    /// fails with a clear reason rather than guessing at DHCP — see
-    /// [`GoldenTemplateNetwork`]).
+    /// with. `None` (the default) means the provisioning VM boots with plain
+    /// DHCP, same as Proxmox's own cloud-init default when `ipconfig0` is
+    /// omitted — set this only for a network where DHCP doesn't actually
+    /// work (this lab's bridge is one such case — see [`GoldenTemplateNetwork`]
+    /// and TODO.md).
     #[serde(default)]
     golden_template: Option<GoldenTemplateNetwork>,
     /// Storage holding the downloaded cloud image + our cidata ISO.
@@ -48,15 +50,16 @@ fn default_bridge() -> String {
     "vmbr0".to_string()
 }
 
-/// Static network for the one-off VM the golden-template job boots to
-/// install software (see `golden_template::provision`) — never used for
+/// Static network override for the one-off VM the golden-template job boots
+/// to install software (see `golden_template::provision`) — never used for
 /// real nodes cloned from the finished template, only this bootstrap VM.
-/// DHCP is deliberately not an option: confirmed live against a real
-/// Proxmox box that guest VMs on a bridged network can get no DHCP lease at
-/// all even when the Proxmox host itself has full connectivity (see
-/// TODO.md's Phase 5 golden-template entry), so there's no safe default to
-/// fall back to — the operator must supply a real, free address on this
-/// backend's own network.
+/// Only needed when DHCP doesn't actually work on this backend's network;
+/// Proxmox's own cloud-init defaults to DHCP whenever `ipconfig0` is
+/// omitted, and that's what the provisioning VM does too unless this is
+/// set. Confirmed live that this lab's own bridge is one such case (no
+/// DHCP lease at all for a guest VM, even though the Proxmox host itself
+/// has full connectivity — see TODO.md's Phase 5 golden-template entry);
+/// nothing about that is assumed to be true elsewhere.
 #[derive(Deserialize, Clone)]
 pub(crate) struct GoldenTemplateNetwork {
     /// e.g. `10.88.111.50/24` — must be free; nothing checks that.
@@ -209,15 +212,8 @@ impl Backend for ProxmoxBackend {
     }
 
     async fn provision_golden_template(&self, db: &Db, template_id: &str) -> anyhow::Result<()> {
-        let network = self.golden_template_network.clone().ok_or_else(|| {
-            anyhow::anyhow!(
-                "no golden_template network configured — add \
-                 `golden_template: {{\"ip_cidr\": \"<ip>/<prefix>\", \"gateway\": \"<ip>\"}}` \
-                 to this backend's config (DHCP is not supported for the \
-                 provisioning VM — see TODO.md)"
-            )
-        })?;
-        golden_template::provision(self, db, template_id, &network).await
+        golden_template::provision(self, db, template_id, self.golden_template_network.as_ref())
+            .await
     }
 }
 
