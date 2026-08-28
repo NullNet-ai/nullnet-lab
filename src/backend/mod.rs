@@ -1,0 +1,139 @@
+// `status` has a real caller (api::backends, both list and create). `kind`
+// doesn't yet — nothing reads it back off a live `Box<dyn Backend>` in
+// production code today (only the DB row's own `kind` column, read
+// separately, is used for display/dispatch). Node lifecycle
+// (create/destroy/deploy/revoke) is a deliberately deferred next slice.
+// Re-check before removing this once `kind()` and lifecycle methods get
+// real callers.
+#![allow(dead_code)]
+
+mod proxmox;
+
+pub(crate) use proxmox::ProxmoxBackend;
+
+use async_trait::async_trait;
+use serde::Serialize;
+
+/// Abstraction over "a place nullnet-lab can deploy nodes onto." Today only
+/// [`ProxmoxBackend`] exists, and even that only proves connectivity
+/// (`status`) — a future backend kind (a second Proxmox cluster, some other
+/// hypervisor, ...) is a new struct implementing this same trait in its own
+/// submodule, added as a new arm in [`from_kind`].
+#[async_trait]
+pub(crate) trait Backend: Send + Sync {
+    /// Short, human-readable identifier (for logging/status/persistence),
+    /// e.g. "proxmox".
+    fn kind(&self) -> &'static str;
+
+    /// Checks connectivity and pulls whatever live stats the backend
+    /// exposes. Never errors just because the remote side is unreachable, a
+    /// credential was rejected, or the configured resource doesn't exist —
+    /// those are all legitimate non-`Online` [`BackendState`]s, not
+    /// application errors. `Err` is reserved for this call itself being
+    /// impossible to make (e.g. malformed internal state).
+    async fn status(&self) -> anyhow::Result<BackendStatus>;
+}
+
+/// The distinguishable ways a backend health check can come back — kept as
+/// separate states (not just online/offline) because each points the
+/// operator at a different fix: a rejected token needs re-issuing, a
+/// misconfigured node name needs correcting, a genuinely unreachable host
+/// needs a network check, and so on.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BackendState {
+    /// Reachable, authenticated, and the backend reports itself up.
+    Online,
+    /// Reachable, authenticated, but the backend itself reports the
+    /// configured resource (e.g. a Proxmox node) as not up.
+    Offline,
+    /// Got a response, but the credential was rejected (401/403) — likely
+    /// revoked, expired, or missing the needed privilege.
+    AuthorizationRejected,
+    /// Got a valid, authenticated response, but the configured resource
+    /// (e.g. a node name) doesn't exist on this backend.
+    Misconfigured,
+    /// Couldn't complete a request at all — DNS/connection/TLS/timeout
+    /// failure, before any response was ever received.
+    Unreachable,
+    /// Got a response, but it was neither a recognized error above nor a
+    /// well-formed success — an unexpected API shape or server-side error.
+    Error,
+}
+
+/// Live connectivity/health snapshot for one backend. `error` carries the
+/// human-readable reason whenever `state` isn't `Online`.
+#[derive(Serialize, Debug, Clone)]
+pub(crate) struct BackendStatus {
+    pub(crate) state: BackendState,
+    pub(crate) error: Option<String>,
+    pub(crate) cpu: Option<f64>,
+    pub(crate) mem_used_bytes: Option<u64>,
+    pub(crate) mem_total_bytes: Option<u64>,
+    pub(crate) disk_used_bytes: Option<u64>,
+    pub(crate) disk_total_bytes: Option<u64>,
+    pub(crate) uptime_secs: Option<u64>,
+}
+
+impl BackendStatus {
+    /// A backend that isn't `Online`, with `reason` as the human-readable
+    /// cause and every stat unknown (we didn't get far enough to have any).
+    pub(crate) fn not_online(state: BackendState, reason: impl Into<String>) -> Self {
+        debug_assert_ne!(
+            state,
+            BackendState::Online,
+            "use a real stats-bearing value for Online"
+        );
+        Self {
+            state,
+            error: Some(reason.into()),
+            cpu: None,
+            mem_used_bytes: None,
+            mem_total_bytes: None,
+            disk_used_bytes: None,
+            disk_total_bytes: None,
+            uptime_secs: None,
+        }
+    }
+}
+
+/// All backend kinds known today. Kept next to `from_kind` so the two can't
+/// drift apart.
+pub(crate) const KNOWN_KINDS: &[&str] = &["proxmox"];
+
+/// Constructs a `Backend` from a DB row's `kind`/`api_url`/decrypted
+/// `credential`/`config` (the latter two are the `Backend` row's own
+/// `credential_enc` decrypted, and `config` verbatim — see
+/// `db::backends::BackendRepository::create`).
+pub(crate) fn from_kind(
+    kind: &str,
+    api_url: &str,
+    credential: &str,
+    config: &str,
+) -> anyhow::Result<Box<dyn Backend>> {
+    match kind {
+        "proxmox" => Ok(Box::new(ProxmoxBackend::new(api_url, credential, config)?)),
+        other => anyhow::bail!("unknown backend kind '{other}' (known: {KNOWN_KINDS:?})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_kind_accepts_proxmox_and_rejects_unknown() {
+        assert_eq!(
+            from_kind(
+                "proxmox",
+                "https://pve.local:8006",
+                "tok",
+                r#"{"node":"pve"}"#
+            )
+            .unwrap()
+            .kind(),
+            "proxmox"
+        );
+        assert!(from_kind("vsphere", "https://x", "tok", "{}").is_err());
+    }
+}

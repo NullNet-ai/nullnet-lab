@@ -1,7 +1,8 @@
 //! HTTP surface: one module per resource (mirrors `db`'s per-table layout),
 //! assembled into a single router here. Everything today is read-only except
-//! the builder-config picker — Phase 5+ is what earns the rest of the CRUD
-//! surface (create/edit backends & Entries, trigger deploys, ...).
+//! the builder-config picker and registering a backend — the rest of the
+//! CRUD surface (edit backends, create/edit Entries, trigger deploys, ...)
+//! is still Phase 9's to earn.
 
 mod backends;
 mod builder_config;
@@ -26,7 +27,10 @@ pub(crate) fn router(db: db::Db) -> Router {
             get(builder_config::get_builder_config).post(builder_config::set_builder_config),
         )
         .route("/api/capability", get(capability::get_capability))
-        .route("/api/backends", get(backends::list_backends))
+        .route(
+            "/api/backends",
+            get(backends::list_backends).post(backends::create_backend),
+        )
         .route("/api/entries", get(entries::list_entries))
         .route("/api/builds", get(builds::list_builds))
         .route("/api/nodes", get(nodes::list_nodes))

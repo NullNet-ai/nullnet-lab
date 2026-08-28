@@ -40,6 +40,7 @@ async fn backend_credential_is_encrypted_at_rest() {
             "proxmox",
             "https://pve.local:8006",
             "super-secret-token",
+            r#"{"node":"pve"}"#,
         )
         .await
         .unwrap();
@@ -66,7 +67,7 @@ async fn entry_build_and_node_relationships() {
 
     let backend = db
         .backends()
-        .create("pve", "proxmox", "https://pve.local", "tok")
+        .create("pve", "proxmox", "https://pve.local", "tok", "{}")
         .await
         .unwrap();
     let entry = db.entries().create("dev-topology").await.unwrap();

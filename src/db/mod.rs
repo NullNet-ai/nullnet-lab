@@ -1,11 +1,12 @@
 // This data layer was built ahead of the orchestration code that will call
 // most of it. `builder_config`, `entries().list()`, `backends().list()`,
-// `builds().list()` and `nodes().list()` already have real callers
-// (main.rs's startup gate, the read-only overview API); the rest —
-// `create`/`get`/`delete`/per-row mutation on every repository, and all of
-// `secrets` — is still only exercised by `db/tests.rs`, pending Phase 5+'s
-// orchestration code. Re-check before removing this once those get real
-// callers too.
+// `backends().create()`, `builds().list()` and `nodes().list()` already
+// have real callers (main.rs's startup gate, the read-only overview API,
+// `api::backends::create_backend`); the rest — `get`/`delete`/`credential`
+// on `backends`, `create`/`get`/`delete`/per-row mutation on every other
+// repository, and all of `secrets` — is still only exercised by
+// `db/tests.rs`, pending Phase 5+'s node-lifecycle work. Re-check before
+// removing this once those get real callers too.
 #![allow(dead_code)]
 
 mod backends;

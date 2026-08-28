@@ -168,12 +168,44 @@ just no longer the opening screen.
       Nodes empty-state copy).
 
 ## Phase 5 — Backend abstraction + Proxmox adapter
-- [ ] Define the `Backend` trait: create/destroy node, deploy artifact to
-      node, lifecycle control, revoke node access.
-- [ ] Implement the Proxmox adapter against a manually-prepared placeholder
-      VM template (golden-image automation itself is an open question, not
-      scheduled — see README.md) — clone, boot, cloud-init IP/hostname/SSH
-      key injection.
+- [x] **`Backend` trait + Proxmox connectivity/status** (2026-08-28).
+      Deliberately scoped down from the original plan: node lifecycle
+      (create/destroy/deploy/revoke, clone-from-template) is still not
+      implemented — no golden VM template exists yet, and that's explicitly
+      a later step. This slice only proves a `Backend` row is a real,
+      reachable thing. `Backend` trait (`kind`, `status`) in `src/backend/`;
+      `ProxmoxBackend` (`src/backend/proxmox/`) authenticates via a
+      Proxmox API token (`user@realm!tokenid=secret`, sent as an
+      `Authorization: PVEAPIToken=...` header — no ticket/cookie/CSRF flow)
+      and reports one of `BackendState::{Online, Offline,
+      AuthorizationRejected, Misconfigured, Unreachable, Error}` plus live
+      stats (cpu/mem/disk/uptime), not just a bool — each state points at a
+      different real-world fix. `Backend.credential_enc` now holds the
+      encrypted token; a new `Backend.config` column holds non-secret
+      kind-specific settings (Proxmox's node name) as plain JSON, so a
+      future backend kind's config never has to be smuggled into the
+      encrypted field. `POST /api/backends` (new — pulled forward from
+      Phase 9) validates by actually calling `.status()` before persisting,
+      same "reject the pick, don't just report it" pattern as the
+      builder-config picker; `GET /api/backends` recomputes status live per
+      request (same convention as `/api/capability`) rather than trusting a
+      stored column. UI: `AddBackendForm` + a status cell (badge + real
+      error text) on the existing Backends table. Verified for real against
+      a live Proxmox VE 8 box (not mocked) — registering with a real token
+      returns `online` with real stats; a revoked token, wrong node name,
+      and an unreachable host each correctly reject with 400 and the real
+      reason, and none of the three ever got persisted; the served UI
+      bundle (fetched over HTTP) contains the new form's real strings. See
+      `tests/proxmox-backend-scenarios.md` for the full scenario list and
+      open items (TLS verification is unconditionally disabled for this
+      self-signed box; no connection/ticket reuse yet; never tried against
+      a multi-node cluster).
+- [ ] Node lifecycle: create/destroy node, deploy artifact to node,
+      lifecycle control, revoke node access.
+- [ ] Implement the Proxmox side of the above against a manually-prepared
+      placeholder VM template (golden-image automation itself is an open
+      question, not scheduled — see README.md) — clone, boot, cloud-init
+      IP/hostname/SSH key injection.
 
 ## Phase 6 — Entry deployment orchestration
 - [ ] Generate/template each node's `.env` (role-specific: server / proxy /
