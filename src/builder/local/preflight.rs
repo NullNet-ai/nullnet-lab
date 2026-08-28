@@ -1,10 +1,15 @@
+//! `LocalBuilder`'s software prerequisites — specific to building nullnet
+//! on *this* machine, not a Nullnet-Lab-wide concern, which is why it lives
+//! here rather than in the top-level `capability` module (a remote builder
+//! would have an entirely different, and likely much shorter, list).
+
 use std::process::Command;
 
-/// Checks every external prerequisite a complete nullnet build needs.
+/// Checks every external prerequisite a complete local nullnet build needs.
 /// Returns a human-readable list of what's missing — empty means go ahead.
-/// "Soft" because, unlike the hardware gate, every item here is something
-/// the operator can go install; nothing here blocks Nullnet-Lab itself from
-/// starting, only building nullnet.
+/// This *is* `LocalBuilder::preflight`; unlike the hardware gate, every item
+/// here is something the operator can go install, and nothing here blocks
+/// Nullnet-Lab itself from starting.
 pub(crate) fn check() -> Vec<String> {
     let mut missing = Vec::new();
 

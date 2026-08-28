@@ -1,6 +1,6 @@
 use diesel::prelude::*;
 
-use super::schema::{backends, builds, entries, nodes, secrets};
+use super::schema::{backends, builder_config, builds, entries, nodes, secrets};
 
 #[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
 #[diesel(table_name = backends)]
@@ -152,4 +152,25 @@ pub(crate) struct NewSecret<'a> {
     pub(crate) mfa_encryption_key_enc: &'a str,
     pub(crate) cert_encryption_key_enc: &'a str,
     pub(crate) created_at: i64,
+}
+
+#[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
+#[diesel(table_name = builder_config)]
+#[diesel(primary_key(id))]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct BuilderConfigRow {
+    pub(crate) id: i32,
+    pub(crate) kind: String,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+#[derive(Insertable, Debug, Clone)]
+#[diesel(table_name = builder_config)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct NewBuilderConfigRow<'a> {
+    pub(crate) id: i32,
+    pub(crate) kind: &'a str,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
 }

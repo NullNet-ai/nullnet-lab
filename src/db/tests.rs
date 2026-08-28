@@ -136,3 +136,23 @@ async fn entry_secrets_are_generated_encrypted_and_recoverable() {
     assert_eq!(fetched.mfa_encryption_key, generated.mfa_encryption_key);
     assert_eq!(fetched.cert_encryption_key, generated.cert_encryption_key);
 }
+
+#[tokio::test]
+async fn builder_config_is_unset_then_settable_then_replaceable() {
+    let db = temp_db().await;
+
+    assert_eq!(db.builder_config().get().await.unwrap(), None);
+
+    db.builder_config().set("local").await.unwrap();
+    assert_eq!(
+        db.builder_config().get().await.unwrap().as_deref(),
+        Some("local")
+    );
+
+    // Re-choosing (delete-then-insert) must not error or leave two rows.
+    db.builder_config().set("local").await.unwrap();
+    assert_eq!(
+        db.builder_config().get().await.unwrap().as_deref(),
+        Some("local")
+    );
+}

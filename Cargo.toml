@@ -19,6 +19,8 @@ diesel_migrations = { version = "2.3", features = ["sqlite"] }
 # statically-linked SQLite, no system libsqlite3-dev needed
 libsqlite3-sys = { version = "0.38", features = ["bundled"] }
 sysinfo = { version = "0.39.6", default-features = false, features = ["system", "disk"] }
+async-trait = "0.1.92"
+serde = { version = "1.0.229", features = ["derive"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

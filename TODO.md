@@ -39,6 +39,13 @@ machine capability gate — see Phase 3/4 below.
 - [x] Build artifact cache keyed by `(commit sha, rustc version, target
       triple)` — implemented rather than deferred, since it directly serves
       the project's own reason for existing (fast re-deployment).
+- [x] **Refactored behind a `Builder` trait** (2026-08-28) so builds aren't
+      hardwired to running on this machine: `LocalBuilder` (the above, now
+      under `builder/local/`) is the only implementation today, but a future
+      remote builder (SSH to a build host, a build farm, ...) is just a new
+      struct implementing the same trait in its own submodule. Selection
+      moved from an env var to a persisted DB choice the same day — see
+      Phase 4's builder-kind picker below.
 
 ## Phase 3 — Machine capability gate
 Since builds run on this machine for now (no remote build workers yet), the
@@ -55,21 +62,55 @@ else runs, not fail confusingly partway through a build.
       have rejected a machine already proven capable.
 - [x] **Soft gate — prerequisite check.** Broadened Phase 2's build-time-only
       preflight check (protoc, nightly+rust-src, bpf-linker, node/npm) to
-      also cover `git`/`cargo`, moved to a shared `capability::software`
-      module the build runner now calls too (no duplicated logic), and runs
-      at startup, not just before a build — reports exactly what's missing
-      and how to install it. Verified for real: this dev machine passes the
-      hardware gate (7.4 GB > 6 GB floor) but the software gate correctly
-      reports the build capability locked (no nightly toolchain, no
-      bpf-linker here), and Nullnet-Lab still starts and serves normally —
-      "soft" lock, not a refusal to run.
-- [ ] Surface the result in the UI (Phase 4) — printed at startup for now.
+      also cover `git`/`cargo`, and runs at startup, not just before a build
+      — reports exactly what's missing and how to install it. Verified for
+      real: this dev machine passes the hardware gate (7.4 GB > 6 GB floor)
+      but the software gate correctly reports the build capability locked
+      (no nightly toolchain, no bpf-linker here), and Nullnet-Lab still
+      starts and serves normally — "soft" lock, not a refusal to run.
+      *(Originally landed as a shared `capability::software` module;
+      corrected below — that check is entirely local-build-specific, never
+      a generic Nullnet-Lab concern, so it now lives in
+      `builder::local::preflight` instead.)*
+- [x] Surface the result in the UI (Phase 4) — done as part of Phase 4's
+      builder-kind picker below, since which gate to run depends on which
+      builder (if any) is configured.
+- [x] **Revised 2026-08-28**: the gate is now scaled to the *configured*
+      builder rather than one fixed threshold. `Builder` gained
+      `hardware_minimums()`/`preflight()`; `LocalBuilder`'s are the numbers
+      above, a future remote builder declares its own (no 6 GB RAM needed to
+      run a small management server that just dispatches builds elsewhere).
+      Before a builder is chosen, a lenient `capability::BASELINE` applies
+      instead — first run isn't held to local-build requirements before
+      it's even known that's what's wanted.
+- [x] **Further refactored** (2026-08-28, same day): `capability::software`
+      moved to `builder::local::preflight` and `capability::hardware`
+      collapsed into a single `capability.rs` — the "software" half was
+      never a generic capability check, only ever `LocalBuilder`'s own
+      preflight, so it belongs where the rest of the local-build-specific
+      code already lives. `capability` (hardware measurement + `BASELINE`)
+      is the only piece that's genuinely builder-agnostic.
 
 ## Phase 4 — Minimal UI
-A read-only window into what Nullnet-Lab already knows, ahead of the
-Backend/Proxmox abstraction work — replaces the placeholder health-check
-page with real data before adding any management actions.
+Its first real content ended up being interactive, not read-only: the
+operator's one-time builder-kind choice (below) needed a place to be made,
+and that's a more useful "first thing to see" than an empty table dump —
+the read-only state view (backends/Entries/builds/nodes) is still coming,
+just no longer the opening screen.
 
+- [x] **Builder-kind picker + persistence** (2026-08-28, pulled forward
+      alongside the capability-gate revision above — no env var for this,
+      per feedback that env vars hurt setup/adoption). New singleton
+      `builder_config` DB table (`Db::builder_config()`); `GET`/`POST
+      /api/builder-config` (validates against `builder::from_kind` before
+      persisting); a real React page — radio choice from the backend's own
+      `known_kinds` list (so a future second kind needs no frontend change)
+      with a disabled "remote (coming soon)" placeholder, replaced by a
+      status line once chosen. Verified end-to-end: fresh start shows no
+      builder + baseline gate; choosing "local" via the API persists it;
+      restarting re-resolves it from the DB and the gate switches to
+      `LocalBuilder`'s real (stricter) thresholds — confirmed against the
+      actual served HTML/JS bundle, not just the API.
 - [ ] A small read-only JSON API over what already exists: backends,
       Entries, builds, nodes (empty lists are fine — there's no Proxmox
       adapter yet to populate them) and the Phase 3 capability-gate result.

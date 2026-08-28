@@ -1,23 +1,94 @@
 import { useEffect, useState } from 'react'
 
-type Status = 'checking' | 'ok' | 'error'
+type BuilderConfig = {
+  kind: string | null
+  known_kinds: string[]
+}
 
 export default function App() {
-  const [status, setStatus] = useState<Status>('checking')
+  const [config, setConfig] = useState<BuilderConfig | null>(null)
+  const [selected, setSelected] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
 
-  useEffect(() => {
-    fetch('/api/health')
-      .then((res) => setStatus(res.ok ? 'ok' : 'error'))
-      .catch(() => setStatus('error'))
-  }, [])
+  const load = () => {
+    fetch('/api/builder-config')
+      .then((res) => res.json())
+      .then((data: BuilderConfig) => {
+        setConfig(data)
+        setSelected(data.kind ?? data.known_kinds[0] ?? '')
+      })
+      .catch(() => setError('could not reach the backend'))
+  }
+
+  useEffect(load, [])
+
+  const save = () => {
+    setSaving(true)
+    setError(null)
+    fetch('/api/builder-config', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: selected }),
+    })
+      .then((res) => {
+        if (!res.ok) throw new Error(`save failed (${res.status})`)
+        load()
+      })
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+      .finally(() => setSaving(false))
+  }
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-slate-950 text-slate-100">
-      <div className="text-center">
-        <h1 className="text-3xl font-bold">nullnet-lab</h1>
-        <p className="mt-2 text-slate-400">
-          backend: <span className="font-mono">{status}</span>
-        </p>
+      <div className="w-full max-w-md rounded-xl border border-slate-800 bg-slate-900 p-8 shadow-xl">
+        <h1 className="text-2xl font-bold">nullnet-lab</h1>
+
+        {config === null ? (
+          <p className="mt-4 text-slate-400">loading…</p>
+        ) : config.kind === null ? (
+          <>
+            <p className="mt-4 text-slate-300">
+              Choose how nullnet gets built. This is a one-time setup choice
+              — you can change it later.
+            </p>
+            <div className="mt-4 space-y-2">
+              {config.known_kinds.map((kind) => (
+                <label
+                  key={kind}
+                  className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-700 p-3 hover:border-slate-500"
+                >
+                  <input
+                    type="radio"
+                    name="builder-kind"
+                    value={kind}
+                    checked={selected === kind}
+                    onChange={() => setSelected(kind)}
+                  />
+                  <span className="font-mono capitalize">{kind}</span>
+                </label>
+              ))}
+              <label className="flex items-center gap-2 rounded-lg border border-slate-800 p-3 text-slate-600">
+                <input type="radio" disabled />
+                <span className="font-mono">remote (coming soon)</span>
+              </label>
+            </div>
+            <button
+              onClick={save}
+              disabled={saving || !selected}
+              className="mt-4 w-full rounded-lg bg-blue-600 px-4 py-2 font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+            >
+              {saving ? 'saving…' : 'save'}
+            </button>
+          </>
+        ) : (
+          <p className="mt-4 text-slate-300">
+            Builder:{' '}
+            <span className="font-mono text-emerald-400">{config.kind}</span>
+          </p>
+        )}
+
+        {error && <p className="mt-4 text-red-400">{error}</p>}
       </div>
     </div>
   )

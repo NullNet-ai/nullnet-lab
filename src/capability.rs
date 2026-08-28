@@ -1,18 +1,35 @@
+//! Machine hardware capability check. Deliberately has no knowledge of the
+//! `builder` module: `check` takes whatever [`Minimums`] the caller
+//! (main.rs, informed by whichever `Builder` is configured, or
+//! [`BASELINE`] if none is yet) decides apply. There used to be a sibling
+//! "software" capability check here (git/cargo/protoc/nightly/bpf-linker/
+//! node+npm) — that moved to `builder::local::preflight`, since every item
+//! on that list was specific to building nullnet *locally*, never a
+//! Nullnet-Lab-wide concern the way "does this machine have enough RAM to
+//! run at all" is.
+
 use std::path::Path;
 
 use sysinfo::{Disks, System};
 
-// Initial estimates — revisit as we get more real build resource-usage
-// data. nullnet's own workspace `Cargo.toml` sets `lto = true` on the
-// release profile, which makes linking a full nullnet-server/nullnet-proxy/
-// nullnet-client build (diesel, aws-sdk-route53, pingora, rustls, ...)
-// especially memory- and disk-hungry. RAM floor is set from an actual data
-// point, not a guess: Phase 2's real end-to-end build (`nullnet-server` +
-// `nullnet-proxy`, release, LTO on) completed successfully on a 7.4 GB
-// machine, so 8 GB would have rejected a machine already proven capable.
-const MIN_RAM_GB: f64 = 6.0;
-const MIN_DISK_GB: f64 = 20.0;
-const MIN_CPU_CORES: usize = 2;
+/// The resource floor a specific `Builder` needs to actually operate — a
+/// local builder needs to be able to compile nullnet itself; a remote
+/// builder just needs this process to run. Each `Builder` impl supplies its
+/// own via `Builder::hardware_minimums`.
+pub(crate) struct Minimums {
+    pub(crate) ram_gb: f64,
+    pub(crate) disk_gb: f64,
+    pub(crate) cpu_cores: usize,
+}
+
+/// Enough to run Nullnet-Lab's own small server — used before the operator
+/// has chosen a builder yet, so first-run doesn't get held to a local
+/// build's much higher requirements before it's even known that's wanted.
+pub(crate) const BASELINE: Minimums = Minimums {
+    ram_gb: 1.0,
+    disk_gb: 2.0,
+    cpu_cores: 1,
+};
 
 pub(crate) struct Stats {
     pub(crate) total_ram_gb: f64,
@@ -26,11 +43,11 @@ pub(crate) struct Report {
     pub(crate) reasons: Vec<String>,
 }
 
-/// The hard gate: below these thresholds, Nullnet-Lab refuses to start at
-/// all (unlike the software gate, there's nothing to "just go install").
-pub(crate) fn check() -> Report {
+/// The hard gate: below `minimums`, Nullnet-Lab refuses to start at all
+/// (unlike the software gate, there's nothing to "just go install").
+pub(crate) fn check(minimums: &Minimums) -> Report {
     let stats = collect(Path::new("."));
-    let (ok, reasons) = evaluate(&stats);
+    let (ok, reasons) = evaluate(&stats, minimums);
     Report { stats, ok, reasons }
 }
 
@@ -69,25 +86,25 @@ fn bytes_to_gb(bytes: u64) -> f64 {
     bytes as f64 / 1024.0 / 1024.0 / 1024.0
 }
 
-fn evaluate(stats: &Stats) -> (bool, Vec<String>) {
+fn evaluate(stats: &Stats, minimums: &Minimums) -> (bool, Vec<String>) {
     let mut reasons = Vec::new();
 
-    if stats.total_ram_gb < MIN_RAM_GB {
+    if stats.total_ram_gb < minimums.ram_gb {
         reasons.push(format!(
-            "only {:.1} GB RAM (need at least {MIN_RAM_GB:.0} GB — nullnet's release builds use LTO and are memory-hungry)",
-            stats.total_ram_gb
+            "only {:.1} GB RAM (need at least {:.0} GB)",
+            stats.total_ram_gb, minimums.ram_gb
         ));
     }
-    if stats.free_disk_gb < MIN_DISK_GB {
+    if stats.free_disk_gb < minimums.disk_gb {
         reasons.push(format!(
-            "only {:.1} GB free disk space (need at least {MIN_DISK_GB:.0} GB for the workspace checkout + build artifacts)",
-            stats.free_disk_gb
+            "only {:.1} GB free disk space (need at least {:.0} GB)",
+            stats.free_disk_gb, minimums.disk_gb
         ));
     }
-    if stats.cpu_cores < MIN_CPU_CORES {
+    if stats.cpu_cores < minimums.cpu_cores {
         reasons.push(format!(
-            "only {} CPU core(s) (need at least {MIN_CPU_CORES})",
-            stats.cpu_cores
+            "only {} CPU core(s) (need at least {})",
+            stats.cpu_cores, minimums.cpu_cores
         ));
     }
 
@@ -98,6 +115,12 @@ fn evaluate(stats: &Stats) -> (bool, Vec<String>) {
 mod tests {
     use super::*;
 
+    const TEST_MINIMUMS: Minimums = Minimums {
+        ram_gb: 6.0,
+        disk_gb: 20.0,
+        cpu_cores: 2,
+    };
+
     #[test]
     fn evaluate_passes_above_thresholds() {
         let stats = Stats {
@@ -105,7 +128,7 @@ mod tests {
             free_disk_gb: 50.0,
             cpu_cores: 4,
         };
-        let (ok, reasons) = evaluate(&stats);
+        let (ok, reasons) = evaluate(&stats, &TEST_MINIMUMS);
         assert!(ok);
         assert!(reasons.is_empty());
     }
@@ -117,7 +140,7 @@ mod tests {
             free_disk_gb: 5.0,
             cpu_cores: 1,
         };
-        let (ok, reasons) = evaluate(&stats);
+        let (ok, reasons) = evaluate(&stats, &TEST_MINIMUMS);
         assert!(!ok);
         assert_eq!(reasons.len(), 3);
     }
@@ -129,7 +152,7 @@ mod tests {
             free_disk_gb: 1.0,
             cpu_cores: 4,
         };
-        let (ok, reasons) = evaluate(&stats);
+        let (ok, reasons) = evaluate(&stats, &TEST_MINIMUMS);
         assert!(!ok);
         assert_eq!(reasons.len(), 1);
         assert!(reasons[0].contains("disk"));

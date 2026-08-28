@@ -56,13 +56,21 @@ A locally-run (single service, can run in Docker) system that:
   + all necessary resources.
   - *Optional:* build artifact cache keyed by `(commit sha, rustc version,
     target triple)`.
-- **Machine capability gate** — since builds run on this machine for now (no
-  remote build workers yet), a hard resource check (RAM, disk space, CPU
-  cores) refuses outright on a host too small to run Nullnet-Lab, and a
-  separate soft check reports exactly which prerequisites (`git`, `cargo`,
-  `protoc`, a `nightly` toolchain with `rust-src`, `bpf-linker`, `node`/`npm`)
-  are missing and how to install them — both run at startup, before anything
-  else, and surface in the UI.
+  - Runs behind a `Builder` trait, not hardwired to this machine: today's
+    only implementation builds locally, but a future remote builder (a build
+    farm, an SSH'd-to host) is a new implementation of the same trait. Which
+    one is active is a one-time choice made through the UI and persisted in
+    the database — not an env var, so there's nothing extra to configure to
+    get started.
+- **Machine capability gate** — a hard resource check (RAM, disk space, CPU
+  cores) refuses outright on a host too small for the *configured* builder,
+  and a separate soft check reports exactly which prerequisites that builder
+  needs (for the local builder: `git`, `cargo`, `protoc`, a `nightly`
+  toolchain with `rust-src`, `bpf-linker`, `node`/`npm`) and how to install
+  them. Both run at startup. Before a builder is chosen, only a lenient
+  baseline applies — enough to run Nullnet-Lab's own small server, not to
+  compile nullnet — so first run isn't blocked before the operator has even
+  picked one.
 - **Persistent state** — backends, nodes, and Entries survive restarts; an
   Entry's own secrets/CA are generated once and persisted with it.
 - **Entry deployment** — generate/template each node's `.env` and push it
@@ -74,9 +82,10 @@ A locally-run (single service, can run in Docker) system that:
 - **Status surface** — node reachability, control-channel TLS handshake state,
   and `/api/graph/{stack}` are surfaced back through the API/UI — this is the
   same evidence AGENTS.md Gate 3 asks a human to collect manually today.
-- **UI** — React + Tailwind. Ships incrementally: a read-only view of current
-  state (backends/Entries/builds/nodes, plus the capability-gate result)
-  lands early, ahead of the Backend/Proxmox abstraction work; management
+- **UI** — React + Tailwind. Ships incrementally: its first real screen is
+  the one-time builder-kind picker above, ahead of the Backend/Proxmox
+  abstraction work; a read-only view of current state
+  (backends/Entries/builds/nodes) comes next, then management
   actions (create/edit, trigger deploy/redeploy, live status) come once
   there's something underneath them to act on.
 

@@ -1,10 +1,12 @@
-// This module is Phase 1's data layer, built ahead of the orchestration
-// code (Phases 3/4/6/7) that will actually call most of it; until then it's
-// exercised by `db/tests.rs` only. Re-check before removing this once real
-// callers land.
+// This data layer was built ahead of the orchestration code that will call
+// most of it. `builder_config` and `entries` already have real callers
+// (main.rs's startup gate); `backends`/`nodes`/`secrets` are still only
+// exercised by `db/tests.rs`. Re-check before removing this once those get
+// real callers too.
 #![allow(dead_code)]
 
 mod backends;
+mod builder_config;
 mod builds;
 mod entries;
 pub(crate) mod enums;
@@ -73,6 +75,10 @@ impl Db {
 
     pub(crate) fn backends(&self) -> backends::BackendRepository {
         backends::BackendRepository::new(self.conn.clone())
+    }
+
+    pub(crate) fn builder_config(&self) -> builder_config::BuilderConfigRepository {
+        builder_config::BuilderConfigRepository::new(self.conn.clone())
     }
 
     pub(crate) fn builds(&self) -> builds::BuildRepository {

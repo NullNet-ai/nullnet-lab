@@ -61,9 +61,27 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    // Singleton: exactly one row, id fixed at 1 (enforced by a CHECK in the
+    // migration) — the operator's persisted choice of Builder kind.
+    builder_config (id) {
+        id -> Integer,
+        kind -> Text,
+        created_at -> BigInt,
+        updated_at -> BigInt,
+    }
+}
+
 diesel::joinable!(entries -> builds (current_build_id));
 diesel::joinable!(nodes -> backends (backend_id));
 diesel::joinable!(nodes -> entries (entry_id));
 diesel::joinable!(secrets -> entries (entry_id));
 
-diesel::allow_tables_to_appear_in_same_query!(backends, builds, entries, nodes, secrets,);
+diesel::allow_tables_to_appear_in_same_query!(
+    backends,
+    builds,
+    entries,
+    nodes,
+    secrets,
+    builder_config,
+);
