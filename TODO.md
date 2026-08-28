@@ -200,6 +200,28 @@ just no longer the opening screen.
       open items (TLS verification is unconditionally disabled for this
       self-signed box; no connection/ticket reuse yet; never tried against
       a multi-node cluster).
+- [x] **Duplicate-target rejection + delete** (2026-08-28, found by manual
+      testing). The user caught two real bugs by hand: (1) the same
+      Proxmox box could be registered twice under a different name (a
+      trailing-slash `api_url` variant defeated the DB's `name`-only
+      uniqueness); (2) a backend registered with an under-privileged token
+      showed `online` with silently blank memory/uptime. Both fixed:
+      `backend::target_key` gives each kind a canonical "what real thing
+      does this point at" identity (for Proxmox: normalized host + node),
+      checked against every existing row before persisting — same
+      duplicate registration now gets `409` and never gets written;
+      `api_url` is also normalized (trailing slash trimmed) before storage.
+      Root-caused the blank-stats case for real (not guessed): Proxmox
+      silently omits cpu/mem/disk/uptime for a token lacking `Sys.Audit`,
+      confirmed by querying the real box with a deliberately unprivileged
+      token — `ProxmoxBackend` now surfaces this as a hint on an otherwise
+      genuinely-`Online` status instead of an unexplained blank row. Also
+      added `DELETE /api/backends/{id}` (per the user's request), refusing
+      with `409` while any node still exists on that backend (`ON DELETE
+      CASCADE` would otherwise silently take them down too) — verified
+      live by inserting a real node row directly and confirming the delete
+      is refused, then succeeds once the node is removed. See
+      `tests/proxmox-backend-scenarios.md` §3–5.
 - [ ] Node lifecycle: create/destroy node, deploy artifact to node,
       lifecycle control, revoke node access.
 - [ ] Implement the Proxmox side of the above against a manually-prepared

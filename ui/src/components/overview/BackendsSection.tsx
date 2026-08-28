@@ -4,6 +4,7 @@ import type { Backend } from '../../api/types'
 import { useFetch } from '../../hooks/useFetch'
 import { AddBackendForm } from '../backends/AddBackendForm'
 import { BackendStatusCell } from '../backends/BackendStatusCell'
+import { DeleteBackendButton } from '../backends/DeleteBackendButton'
 import { Card } from '../layout/Card'
 import { Section } from '../layout/Section'
 import { formatGb, formatTimestamp, formatUptime } from '../../lib/format'
@@ -91,6 +92,10 @@ export function BackendsSection() {
                 render: (b) => (b.status.uptime_secs != null ? formatUptime(b.status.uptime_secs) : '—'),
               },
               { header: 'created', render: (b) => formatTimestamp(b.created_at) },
+              {
+                header: '',
+                render: (b) => <DeleteBackendButton backendId={b.id} onDeleted={reload} />,
+              },
             ]}
           />
         )}

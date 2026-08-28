@@ -47,31 +47,98 @@ Related code: `src/backend/mod.rs`, `src/backend/proxmox/mod.rs`,
   `Connect a Proxmox`, `Generate an API token` — all present, i.e. this
   isn't just a build-log claim.
 
-## 3. Not yet covered / open
+## 3. Duplicate-target rejection (`POST /api/backends`, added 2026-08-28)
 
-- **3.1 Node lifecycle.** Create/destroy/clone-from-template/cloud-init are
+Found by the user manually: registering the same real Proxmox box twice
+(once as `proxmox-lab` at `https://10.88.111.10:8006`, once as
+`ProxmoxHome` at `https://10.88.111.10:8006/` — trailing slash, different
+name) both succeeded, producing two unrelated-looking rows for one physical
+target. `name` alone is `UNIQUE` in the DB, which doesn't catch this.
+
+- **3.1 Same host+node under a different name/trailing-slash → 409, does
+  not persist.** Fixed via `backend::target_key` (per-kind canonical
+  identity — for Proxmox: lowercased, trailing-slash-trimmed URL + node
+  name) checked against every existing row before persisting. Verified for
+  real: registered the real box, then re-registered it as `ProxmoxHome`
+  with a trailing slash on the same real token → `409 a 'proxmox' backend
+  already points at this target: 'proxmox-lab'`, and `GET /api/backends`
+  confirmed only one row exists.
+- **3.2 Stored `api_url` is now normalized (trailing slash trimmed) before
+  persisting**, so the DB itself doesn't accumulate cosmetically-different
+  values for the same host either.
+
+## 4. Missing memory/uptime on an otherwise-`online` backend (found by the
+   user manually, root-caused 2026-08-28)
+
+The user's second (duplicate, see §3) registration showed `state: "online"`
+but every stat (`cpu`/`mem_*`/`disk_*`/`uptime_secs`) as `null`. Root-caused
+for real, not guessed: created a deliberately unprivileged Proxmox API
+token (`privsep=1`, no ACL granted) on the real box and queried
+`GET /api2/json/nodes` with it directly — the response came back
+`{"status":"online","id":"node/proxmox","node":"proxmox","type":"node","level":"","ssl_fingerprint":"..."}`,
+i.e. Proxmox silently omits `cpu`/`mem`/`maxmem`/`disk`/`maxdisk`/`uptime`
+entirely for a token lacking `Sys.Audit` on the node, rather than erroring
+or reporting it non-online. (The full-access bootstrapped token used
+elsewhere in these tests doesn't hit this.)
+
+- **4.1 `parse_status` now surfaces this as a hint, not a silent blank
+  row.** When `state == Online` but every stat field is `None`, `error` is
+  set to a message naming the likely cause (needs `Sys.Audit`) — state
+  stays `Online` (it genuinely is; we got a real authenticated response
+  naming this exact node). Covered by a unit test using the real captured
+  unprivileged-token fixture.
+- Not fixed: nullnet-lab has no way to *request* a specific permission
+  scope when the operator generates their own token outside the app — this
+  can only ever detect and explain the gap after the fact, not prevent it.
+
+## 5. Delete (`DELETE /api/backends/{id}`, added 2026-08-28)
+
+Per the user's request: a backend must not be deletable while nodes still
+exist on it (`nodes.backend_id` is `ON DELETE CASCADE`, so without a guard
+the delete would silently take every node record down with it).
+
+- **5.1 Delete refused while a node exists.** Inserted a real `entries` +
+  `nodes` row against a live-registered backend directly at the DB layer
+  (no node-create endpoint exists yet), then `DELETE
+  /api/backends/{id}` → `409 cannot delete: 1 node still exists on this
+  backend`; backend still present in a following `GET /api/backends`.
+- **5.2 Delete succeeds once the node is gone.** Removed the node row,
+  retried the same `DELETE` → `204`, and the backend no longer appears in
+  `GET /api/backends`.
+- **5.3 Deleting an unknown id → 404**, not a silent no-op.
+- Covered by unit tests (`api::backends::tests::check_deletable`,
+  including the singular/plural wording) and a DB-level test
+  (`db::tests::backend_node_count_reflects_reality_for_delete_guard`)
+  proving the underlying node count is accurate, not just the arithmetic
+  around it.
+
+## 6. Not yet covered / open
+
+- **6.1 Node lifecycle.** Create/destroy/clone-from-template/cloud-init are
   explicitly out of scope for this slice (per the user, deferred until a
   golden VM template exists — see TODO.md's standing "golden image"
   item). `Backend` the trait only has `status` today.
-- **3.2 TLS verification is unconditionally disabled.**
+- **6.2 TLS verification is unconditionally disabled.**
   `ProxmoxBackend::new` always sets `danger_accept_invalid_certs(true)` —
   correct for this self-signed homelab box, but means a *compromised*
   Proxmox host (or a MITM on the LAN) with a self-signed cert is
   indistinguishable from the real one. No per-backend "verify TLS" toggle
   exists yet. Acceptable for a homelab today; revisit if a backend ever
   points at something on a less-trusted network.
-- **3.3 No ticket/connection reuse.** Every `status()` call does a fresh
+- **6.3 No ticket/connection reuse.** Every `status()` call does a fresh
   HTTP request (no persistent connection pooling beyond whatever
   `reqwest::Client` does internally) — fine at today's call volume (a
   handful of backends, checked on page load), but would need attention if
   status checks become frequent/scheduled (e.g. a background poller).
-- **3.4 Multi-node Proxmox clusters.** `config.node` picks one node out of
+- **6.4 Multi-node Proxmox clusters.** `config.node` picks one node out of
   whatever `GET /nodes` returns; a `Backend` row is implicitly scoped to
   exactly one node. Never tested against an actual multi-node cluster
   (this box is single-node) — the `find` logic should still work, but
   hasn't been proven against one.
-- **3.5 Real API-token privilege scoping.** The bootstrapped test token used
+- **6.5 Real API-token privilege scoping.** The bootstrapped test token used
   `privsep=0` (inherits the creating user's full permissions — here,
   `root@pam`). A token scoped down to only what node-status/lifecycle
   operations actually need hasn't been tried; worth revisiting once node
-  lifecycle (3.1) defines the real permission set needed.
+  lifecycle (6.1) defines the real permission set needed. §4 shows exactly
+  what happens if it's under-scoped (stats go missing, now at least
+  surfaced with a reason).

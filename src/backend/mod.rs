@@ -62,7 +62,9 @@ pub(crate) enum BackendState {
 }
 
 /// Live connectivity/health snapshot for one backend. `error` carries the
-/// human-readable reason whenever `state` isn't `Online`.
+/// human-readable reason whenever `state` isn't `Online` — and, rarely, a
+/// non-fatal note even when it is (e.g. Proxmox reporting a node online but
+/// omitting its stats for an under-privileged token).
 #[derive(Serialize, Debug, Clone)]
 pub(crate) struct BackendStatus {
     pub(crate) state: BackendState,
@@ -115,6 +117,19 @@ pub(crate) fn from_kind(
         "proxmox" => Ok(Box::new(ProxmoxBackend::new(api_url, credential, config)?)),
         other => anyhow::bail!("unknown backend kind '{other}' (known: {KNOWN_KINDS:?})"),
     }
+}
+
+/// A canonical identity string for "the real thing this `(kind, api_url,
+/// config)` points at" — same physical target under two different names
+/// (or two different tokens) still collides here. Used by
+/// `api::backends::create_backend` to reject a registration that duplicates
+/// an existing one, before it ever gets a confusingly separate row.
+pub(crate) fn target_key(kind: &str, api_url: &str, config: &str) -> anyhow::Result<String> {
+    match kind {
+        "proxmox" => proxmox::target_key(api_url, config),
+        other => anyhow::bail!("unknown backend kind '{other}' (known: {KNOWN_KINDS:?})"),
+    }
+    .map(|key| format!("{kind}:{key}"))
 }
 
 #[cfg(test)]

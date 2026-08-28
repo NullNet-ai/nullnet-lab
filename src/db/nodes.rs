@@ -85,6 +85,20 @@ impl NodeRepository {
             .map_err(Into::into)
     }
 
+    /// How many nodes currently exist on `backend_id` — used to refuse
+    /// deleting a backend that's still in use (see
+    /// `api::backends::delete_backend`) rather than relying on
+    /// `ON DELETE CASCADE` to silently take the nodes down with it.
+    pub(crate) async fn count_by_backend(&self, backend_id: &str) -> anyhow::Result<i64> {
+        let mut conn = self.conn.lock().await;
+        dsl::nodes
+            .filter(dsl::backend_id.eq(backend_id))
+            .count()
+            .get_result(&mut *conn)
+            .await
+            .map_err(Into::into)
+    }
+
     pub(crate) async fn set_status(
         &self,
         id: &str,

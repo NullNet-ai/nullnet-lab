@@ -27,6 +27,17 @@ pub(crate) struct ProxmoxBackend {
     auth_header: String,
 }
 
+/// Canonical identity for "which real Proxmox node this points at" — same
+/// host + same node name is the same target, regardless of what name or
+/// token the operator registered it under. Used to catch a duplicate
+/// registration before it happens (see `backend::target_key`).
+pub(crate) fn target_key(api_url: &str, config: &str) -> anyhow::Result<String> {
+    let ProxmoxConfig { node } =
+        serde_json::from_str(config).map_err(|e| anyhow::anyhow!("invalid proxmox config: {e}"))?;
+    let normalized_url = api_url.trim().trim_end_matches('/').to_lowercase();
+    Ok(format!("{normalized_url}::{node}"))
+}
+
 impl ProxmoxBackend {
     pub(crate) fn new(api_url: &str, credential: &str, config: &str) -> anyhow::Result<Self> {
         let ProxmoxConfig { node } = serde_json::from_str(config)
@@ -152,9 +163,25 @@ fn parse_status(body: &str, node: &str) -> BackendStatus {
         );
     }
 
+    // Proxmox's `/nodes` list silently omits cpu/mem/disk/uptime (rather
+    // than erroring) for a token that lacks `Sys.Audit` on the node —
+    // confirmed for real against a deliberately unprivileged token, which
+    // got back only `status`/`id`/`node`/`type`. Still genuinely online (we
+    // got a real authenticated response naming this exact node), so the
+    // state stays `Online` — but a blank stats row would otherwise look
+    // like a bug rather than a fixable permission gap, so name it.
+    let all_stats_missing = entry.cpu.is_none()
+        && entry.mem.is_none()
+        && entry.maxmem.is_none()
+        && entry.disk.is_none()
+        && entry.maxdisk.is_none()
+        && entry.uptime.is_none();
+
     BackendStatus {
         state: BackendState::Online,
-        error: None,
+        error: all_stats_missing.then(|| {
+            "online, but the token has no stats visibility — grant it Sys.Audit on this node to see cpu/mem/disk/uptime".to_string()
+        }),
         cpu: entry.cpu,
         mem_used_bytes: entry.mem,
         mem_total_bytes: entry.maxmem,
@@ -210,5 +237,33 @@ mod tests {
     #[test]
     fn rejects_empty_credential() {
         assert!(ProxmoxBackend::new("https://pve.local:8006", "", r#"{"node":"pve"}"#).is_err());
+    }
+
+    // Captured verbatim from the same box, queried with a deliberately
+    // unprivileged (`privsep=1`, no ACL) token — confirmed live that
+    // Proxmox omits cpu/mem/disk/uptime entirely rather than erroring or
+    // reporting the node non-online.
+    const REAL_UNPRIVILEGED_RESPONSE: &str = r#"{"data":[{"status":"online","id":"node/proxmox","level":"","ssl_fingerprint":"F1:EA:7E:A9:8E:31:F4:13:23:48:23:08:AF:72:DE:B1:25:0E:90:91:8F:14:53:80:F2:1E:EA:C7:10:99:3D:1A","type":"node","node":"proxmox"}]}"#;
+
+    #[test]
+    fn stays_online_but_flags_missing_stats_for_an_unprivileged_token() {
+        let status = parse_status(REAL_UNPRIVILEGED_RESPONSE, "proxmox");
+        assert_eq!(status.state, BackendState::Online);
+        assert!(status.mem_total_bytes.is_none());
+        assert!(status.error.unwrap().contains("Sys.Audit"));
+    }
+
+    #[test]
+    fn target_key_ignores_trailing_slash_and_case() {
+        let a = target_key("https://10.0.0.5:8006", r#"{"node":"pve"}"#).unwrap();
+        let b = target_key("HTTPS://10.0.0.5:8006/", r#"{"node":"pve"}"#).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn target_key_differs_by_node() {
+        let a = target_key("https://10.0.0.5:8006", r#"{"node":"pve1"}"#).unwrap();
+        let b = target_key("https://10.0.0.5:8006", r#"{"node":"pve2"}"#).unwrap();
+        assert_ne!(a, b);
     }
 }
