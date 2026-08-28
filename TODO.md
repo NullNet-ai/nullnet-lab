@@ -14,6 +14,14 @@ machine capability gate — see Phase 3/4 below.
       nullnet-server: axum + rust-embed-served React/TS/Vite UI (+ Tailwind)
       in one binary, `build.rs` builds the UI as part of `cargo build`.
       Diesel + SQLite deferred to Phase 1, where the data model lands.
+- [x] **Docker images** (2026-08-27): `Dockerfile` (default — bundles the
+      full `LocalBuilder` toolchain: git, cargo + nightly/rust-src, protoc,
+      node/npm, bpf-linker) and `Dockerfile.lts` (light — just nullnet-lab
+      itself, no build toolchain). Verified end-to-end: both serve
+      `/api/health` over a mapped port, and the default image's software
+      gate actually unlocks once `local` is configured as the builder.
+- [ ] CI: build both Docker images (`Dockerfile` and `Dockerfile.lts`) and
+      push each, tagged, to the GitHub Container Registry.
 
 ## Phase 1 — Core persistence & domain model
 - [x] Implement the data model: `Backend`, `Node`, `Entry`, `Secret`, `Build`
