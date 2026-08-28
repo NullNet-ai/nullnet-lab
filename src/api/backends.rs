@@ -132,14 +132,75 @@ pub(crate) async fn create_backend(
             .into_response();
     }
 
-    match db
+    let row = match db
         .backends()
         .create(&body.name, &body.kind, &api_url, &body.credential, &config)
         .await
     {
-        Ok(row) => (StatusCode::CREATED, Json(BackendView::new(row, status))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    }
+        Ok(row) => row,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    spawn_golden_template_job(
+        db,
+        row.id.clone(),
+        body.kind,
+        api_url,
+        body.credential,
+        config,
+    );
+
+    (StatusCode::CREATED, Json(BackendView::new(row, status))).into_response()
+}
+
+/// Kicks off golden-template provisioning in the background right after a
+/// backend is added — never on the request that adds it, since a real run
+/// (image download + a full package-install boot) can take many minutes.
+/// The `golden_templates` row this creates is what `GET
+/// /api/backends/{id}/golden-template` polls; failing to even create that
+/// row is logged (via the returned error, swallowed here) rather than
+/// failing backend creation itself — the backend is real and usable either
+/// way, this is a follow-on convenience.
+fn spawn_golden_template_job(
+    db: db::Db,
+    backend_id: String,
+    kind: String,
+    api_url: String,
+    credential: String,
+    config: String,
+) {
+    tokio::spawn(async move {
+        let template = match db.golden_templates().create(&backend_id).await {
+            Ok(t) => t,
+            Err(_) => return, // no row to report against; nothing more we can do
+        };
+
+        let adapter = match backend::from_kind(&kind, &api_url, &credential, &config) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = db
+                    .golden_templates()
+                    .set_status(
+                        &template.id,
+                        db::enums::GoldenTemplateStatus::Failed,
+                        Some(&e.to_string()),
+                    )
+                    .await;
+                return;
+            }
+        };
+
+        if let Err(e) = adapter.provision_golden_template(&db, &template.id).await {
+            let _ = db
+                .golden_templates()
+                .set_status(
+                    &template.id,
+                    db::enums::GoldenTemplateStatus::Failed,
+                    Some(&e.to_string()),
+                )
+                .await;
+        }
+    });
 }
 
 /// Deletes a backend — but refuses while any node still exists on it
@@ -166,6 +227,44 @@ pub(crate) async fn delete_backend(
 
     match db.backends().delete(&id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// Public view of a `golden_templates` row — status, step log, and (only
+/// once failed) the reason, polled by the UI while a backend's template is
+/// being provisioned.
+#[derive(Serialize)]
+pub(crate) struct GoldenTemplateView {
+    status: String,
+    vmid: Option<i64>,
+    log: String,
+    error_message: Option<String>,
+    updated_at: i64,
+}
+
+impl From<db::models::GoldenTemplate> for GoldenTemplateView {
+    fn from(t: db::models::GoldenTemplate) -> Self {
+        Self {
+            status: t.status,
+            vmid: t.vmid,
+            log: t.log,
+            error_message: t.error_message,
+            updated_at: t.updated_at,
+        }
+    }
+}
+
+/// `404` means no golden-template job was ever started for this backend
+/// (e.g. it predates this feature) — distinct from a job that exists and is
+/// simply still `pending`/`provisioning`.
+pub(crate) async fn get_golden_template(
+    State(db): State<db::Db>,
+    Path(backend_id): Path<String>,
+) -> impl IntoResponse {
+    match db.golden_templates().get_by_backend(&backend_id).await {
+        Ok(Some(row)) => Json(GoldenTemplateView::from(row)).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

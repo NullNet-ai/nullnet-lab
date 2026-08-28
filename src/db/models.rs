@@ -1,6 +1,6 @@
 use diesel::prelude::*;
 
-use super::schema::{backends, builder_config, builds, entries, nodes, secrets};
+use super::schema::{backends, builder_config, builds, entries, golden_templates, nodes, secrets};
 
 #[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
 #[diesel(table_name = backends)]
@@ -175,4 +175,43 @@ pub(crate) struct NewBuilderConfigRow<'a> {
     pub(crate) kind: &'a str,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
+}
+
+#[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
+#[diesel(table_name = golden_templates)]
+#[diesel(primary_key(id))]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct GoldenTemplate {
+    pub(crate) id: String,
+    pub(crate) backend_id: String,
+    pub(crate) status: String,
+    pub(crate) vmid: Option<i64>,
+    pub(crate) log: String,
+    pub(crate) error_message: Option<String>,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+#[derive(Insertable, Debug, Clone)]
+#[diesel(table_name = golden_templates)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct NewGoldenTemplate<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) backend_id: &'a str,
+    pub(crate) status: &'a str,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+/// Partial update: every field is `Option`, and diesel's `AsChangeset` skips
+/// any column whose field is `None` — callers only pass what changed.
+#[derive(AsChangeset, Debug, Clone, Default)]
+#[diesel(table_name = golden_templates)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct GoldenTemplateUpdate<'a> {
+    pub(crate) status: Option<&'a str>,
+    pub(crate) vmid: Option<i64>,
+    pub(crate) log: Option<&'a str>,
+    pub(crate) error_message: Option<&'a str>,
+    pub(crate) updated_at: Option<i64>,
 }

@@ -5,7 +5,14 @@ type Props = {
   saving: boolean
   error: string | null
   onCancel: () => void
-  onSave: (fields: { name: string; apiUrl: string; node: string; token: string }) => void
+  onSave: (fields: {
+    name: string
+    apiUrl: string
+    node: string
+    token: string
+    goldenIpCidr: string
+    goldenGateway: string
+  }) => void
 }
 
 /**
@@ -14,12 +21,20 @@ type Props = {
  * than a generic kind-picker — revisit (a kind selector switching which
  * fields show, the way `BuilderPicker` switches on `known_kinds`) once a
  * second backend kind actually exists.
+ *
+ * The golden-template IP/gateway fields are optional here: leaving them
+ * blank still registers the backend fine, it just means the automatic
+ * golden-template job (see `GoldenTemplateStatusCell`) fails immediately
+ * with a clear reason instead of guessing at DHCP — confirmed live that
+ * DHCP isn't a safe default for a bridged Proxmox network (see TODO.md).
  */
 export function AddBackendForm({ saving, error, onCancel, onSave }: Props) {
   const [name, setName] = useState('')
   const [apiUrl, setApiUrl] = useState('')
   const [node, setNode] = useState('')
   const [token, setToken] = useState('')
+  const [goldenIpCidr, setGoldenIpCidr] = useState('')
+  const [goldenGateway, setGoldenGateway] = useState('')
 
   const canSave = name.trim() && apiUrl.trim() && node.trim() && token.trim() && !saving
 
@@ -28,7 +43,7 @@ export function AddBackendForm({ saving, error, onCancel, onSave }: Props) {
       className="space-y-3"
       onSubmit={(e) => {
         e.preventDefault()
-        if (canSave) onSave({ name, apiUrl, node, token })
+        if (canSave) onSave({ name, apiUrl, node, token, goldenIpCidr, goldenGateway })
       }}
     >
       <p className="text-slate-300">
@@ -66,6 +81,28 @@ export function AddBackendForm({ saving, error, onCancel, onSave }: Props) {
           value={token}
           onChange={(e) => setToken(e.target.value)}
           placeholder="root@pam!nullnetlab=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+          className={`${inputClass} font-mono`}
+        />
+      </Field>
+
+      <p className="pt-1 text-sm text-slate-400">
+        A one-time golden template gets built automatically in the background once this
+        backend is added — it needs a free static IP on this network (DHCP doesn't work
+        reliably for a bridged Proxmox VM). Leave blank to skip this step for now.
+      </p>
+      <Field label="golden template IP (CIDR)">
+        <input
+          value={goldenIpCidr}
+          onChange={(e) => setGoldenIpCidr(e.target.value)}
+          placeholder="10.0.0.50/24"
+          className={`${inputClass} font-mono`}
+        />
+      </Field>
+      <Field label="golden template gateway">
+        <input
+          value={goldenGateway}
+          onChange={(e) => setGoldenGateway(e.target.value)}
+          placeholder="10.0.0.1"
           className={`${inputClass} font-mono`}
         />
       </Field>

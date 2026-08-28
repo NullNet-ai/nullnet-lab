@@ -67,6 +67,19 @@ export type CreateBackendRequest = {
   config: Record<string, unknown>
 }
 
+/** `golden_templates` row status — see `db::enums::GoldenTemplateStatus`. */
+export type GoldenTemplateStatusValue = 'pending' | 'provisioning' | 'ready' | 'failed'
+
+/** `GET /api/backends/{id}/golden-template` — polled while a backend's
+ * golden template is being provisioned in the background. */
+export type GoldenTemplate = {
+  status: GoldenTemplateStatusValue
+  vmid: number | null
+  log: string
+  error_message: string | null
+  updated_at: number
+}
+
 export type Entry = {
   id: string
   name: string

@@ -1,9 +1,11 @@
 // This data layer was built ahead of the orchestration code that will call
 // most of it. `builder_config`, `entries().list()`, `backends().list()`,
-// `backends().create()`, `builds().list()` and `nodes().list()` already
-// have real callers (main.rs's startup gate, the read-only overview API,
-// `api::backends::create_backend`); the rest — `get`/`delete`/`credential`
-// on `backends`, `create`/`get`/`delete`/per-row mutation on every other
+// `backends().create()`, `backends().delete()`, `builds().list()`,
+// `nodes().list()`, `nodes().count_by_backend()` and all of
+// `golden_templates()` already have real callers (main.rs's startup gate,
+// the read-only overview API, `api::backends`'s create/delete/
+// golden-template-job handlers); the rest — `get`/`credential` on
+// `backends`, `create`/`get`/`delete`/per-row mutation on every other
 // repository, and all of `secrets` — is still only exercised by
 // `db/tests.rs`, pending Phase 5+'s node-lifecycle work. Re-check before
 // removing this once those get real callers too.
@@ -14,6 +16,7 @@ mod builder_config;
 mod builds;
 mod entries;
 pub(crate) mod enums;
+mod golden_templates;
 pub(crate) mod models;
 mod nodes;
 mod schema;
@@ -91,6 +94,10 @@ impl Db {
 
     pub(crate) fn entries(&self) -> entries::EntryRepository {
         entries::EntryRepository::new(self.conn.clone())
+    }
+
+    pub(crate) fn golden_templates(&self) -> golden_templates::GoldenTemplateRepository {
+        golden_templates::GoldenTemplateRepository::new(self.conn.clone())
     }
 
     pub(crate) fn nodes(&self) -> nodes::NodeRepository {

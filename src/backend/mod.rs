@@ -1,10 +1,10 @@
-// `status` has a real caller (api::backends, both list and create). `kind`
-// doesn't yet — nothing reads it back off a live `Box<dyn Backend>` in
-// production code today (only the DB row's own `kind` column, read
+// `status` and `provision_golden_template` both have real callers now
+// (api::backends, both list/create and the background golden-template job).
+// `kind` doesn't yet — nothing reads it back off a live `Box<dyn Backend>`
+// in production code today (only the DB row's own `kind` column, read
 // separately, is used for display/dispatch). Node lifecycle
 // (create/destroy/deploy/revoke) is a deliberately deferred next slice.
-// Re-check before removing this once `kind()` and lifecycle methods get
-// real callers.
+// Re-check before removing this once `kind()` gets a real caller.
 #![allow(dead_code)]
 
 mod proxmox;
@@ -13,6 +13,8 @@ pub(crate) use proxmox::ProxmoxBackend;
 
 use async_trait::async_trait;
 use serde::Serialize;
+
+use crate::db::Db;
 
 /// Abstraction over "a place nullnet-lab can deploy nodes onto." Today only
 /// [`ProxmoxBackend`] exists, and even that only proves connectivity
@@ -32,6 +34,15 @@ pub(crate) trait Backend: Send + Sync {
     /// application errors. `Err` is reserved for this call itself being
     /// impossible to make (e.g. malformed internal state).
     async fn status(&self) -> anyhow::Result<BackendStatus>;
+
+    /// Provisions a golden VM template on this backend — the base image
+    /// future nodes get cloned from — updating `template_id`'s
+    /// `golden_templates` row in `db` as it progresses (status +
+    /// step-by-step log), same convention as `Builder::build`. Unlike
+    /// `status`, a real failure (network unreachable mid-job, a step the
+    /// backend can't do) is reported as `Err` — the caller is responsible
+    /// for recording it as the row's `error_message`, not this method.
+    async fn provision_golden_template(&self, db: &Db, template_id: &str) -> anyhow::Result<()>;
 }
 
 /// The distinguishable ways a backend health check can come back — kept as

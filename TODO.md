@@ -224,10 +224,60 @@ just no longer the opening screen.
       `tests/proxmox-backend-scenarios.md` §3–5.
 - [ ] Node lifecycle: create/destroy node, deploy artifact to node,
       lifecycle control, revoke node access.
-- [ ] Implement the Proxmox side of the above against a manually-prepared
-      placeholder VM template (golden-image automation itself is an open
-      question, not scheduled — see README.md) — clone, boot, cloud-init
-      IP/hostname/SSH key injection.
+- [ ] Implement the Proxmox side of the above — clone from the golden
+      template below, boot, cloud-init IP/hostname/SSH key injection.
+- [x] **Golden template automation — implemented** (2026-08-28), pending one
+      real end-to-end run (see the open network issue below). New
+      `golden_templates` table (one row per backend: `status` — pending/
+      provisioning/ready/failed — `vmid`, an append-only step `log`,
+      `error_message`); `api::backends::create_backend` spawns the
+      provisioning job in the background right after a backend is added,
+      never blocking the add-backend request itself. `GET
+      /api/backends/{id}/golden-template` (new) is what the UI polls —
+      `GoldenTemplateStatusCell` shows the live status badge, step log, and
+      failure reason, `AddBackendForm` gained the static IP/gateway fields
+      the job needs (see below).
+      `Backend` gained `provision_golden_template(&self, db, template_id)`,
+      mirroring `Builder::build`'s "update the DB row as you go" shape.
+      `backend::proxmox::golden_template` implements it entirely through
+      the Proxmox REST API (no SSH to the Proxmox host needed, so this
+      works the same for a real customer's box as it did against the lab's)
+      — verified live, piece by piece, against the real box: `download-url`
+      fetches the Debian 12 `genericcloud` cloud image (the plain `generic`
+      flavor lacks `qemu-guest-agent` — confirmed by mounting it read-only
+      with `qemu-nbd`), `import-from` attaches it as the new VM's disk.
+      Proxmox's `upload` endpoint only accepts `content=import|iso|vztmpl`
+      — no way to upload a custom cloud-init snippet — so instead of
+      Proxmox's native cloud-init drive, a hand-built NoCloud `cidata` ISO
+      (`user-data`/`meta-data`/`network-config`, built with `genisoimage`,
+      now bundled in both Dockerfiles) is uploaded as a plain ISO and
+      attached as a second cdrom; cloud-init finds it there the same way.
+      DHCP does not work for guest VMs on the lab's bridge (confirmed: no
+      lease, no route — the physical host's own static IP proves nothing
+      about guest reachability), so `ProxmoxConfig` gained an optional
+      `golden_template: {ip_cidr, gateway, dns?}` — provisioning fails
+      immediately with a clear reason if it's missing, rather than
+      defaulting to DHCP. Success/failure is determined by one signal (see
+      the module's doc comment): the cidata script starts with `set -e` and
+      ends with `poweroff`, so a failing step (most likely the network issue
+      below) leaves the VM running until the job's own ~20-minute timeout
+      force-stops it and reports failure — there's no in-band way to read a
+      partial error out of a VM with no SSH key and no guest agent yet.
+      Before templating, the one-off cidata drive is detached and replaced
+      with a blank Proxmox-managed cloud-init drive (and `ipconfig0`
+      cleared) so future clones set their own IP/hostname/key the normal
+      way instead of inheriting this job's throwaway address.
+      **Known open issue, blocking a real full-success run**: on the lab
+      box, a provisioned VM's outbound TCP connections hang indefinitely
+      (`0% [Connecting to deb.debian.org]`, confirmed live via the QEMU
+      serial socket) even with a working static IP/gateway/DNS — the
+      Proxmox host itself reaches the internet fine, so this looks like
+      MAC- or client-based filtering upstream (router/AP "client isolation"
+      or a device allowlist), not a nullnet-lab/cloud-init/code bug. Every
+      other step (image import, custom cidata ISO, static networking, VM
+      create/boot/template-conversion API calls) is verified live; only the
+      in-VM package-install step has never completed successfully end-to-end
+      because of this.
 
 ## Phase 6 — Entry deployment orchestration
 - [ ] Generate/template each node's `.env` (role-specific: server / proxy /

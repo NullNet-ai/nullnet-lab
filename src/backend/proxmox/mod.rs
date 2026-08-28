@@ -3,10 +3,13 @@
 //! `Authorization: PVEAPIToken=...` header. No ticket/cookie/CSRF flow, since
 //! token auth doesn't need one.
 
+mod golden_template;
+
 use async_trait::async_trait;
 use serde::Deserialize;
 
 use super::{Backend, BackendState, BackendStatus};
+use crate::db::Db;
 
 /// Non-secret Proxmox-specific settings — the `Backend` row's plain `config`
 /// JSON (see `db::backends::BackendRepository::create`).
@@ -15,6 +18,56 @@ struct ProxmoxConfig {
     /// The Proxmox node name this backend targets (a Proxmox cluster can
     /// have several; nullnet-lab's `Backend` row is scoped to one).
     node: String,
+    /// Static network the one-off golden-template provisioning VM boots
+    /// with. `None` until the operator supplies it (the golden-template job
+    /// fails with a clear reason rather than guessing at DHCP — see
+    /// [`GoldenTemplateNetwork`]).
+    #[serde(default)]
+    golden_template: Option<GoldenTemplateNetwork>,
+    /// Storage holding the downloaded cloud image + our cidata ISO.
+    #[serde(default = "default_image_storage")]
+    image_storage: String,
+    /// Storage the golden template's own disk is created on.
+    #[serde(default = "default_disk_storage")]
+    disk_storage: String,
+    /// Network bridge the golden template's (and future nodes') NIC
+    /// attaches to.
+    #[serde(default = "default_bridge")]
+    bridge: String,
+}
+
+fn default_image_storage() -> String {
+    "local".to_string()
+}
+
+fn default_disk_storage() -> String {
+    "local-lvm".to_string()
+}
+
+fn default_bridge() -> String {
+    "vmbr0".to_string()
+}
+
+/// Static network for the one-off VM the golden-template job boots to
+/// install software (see `golden_template::provision`) — never used for
+/// real nodes cloned from the finished template, only this bootstrap VM.
+/// DHCP is deliberately not an option: confirmed live against a real
+/// Proxmox box that guest VMs on a bridged network can get no DHCP lease at
+/// all even when the Proxmox host itself has full connectivity (see
+/// TODO.md's Phase 5 golden-template entry), so there's no safe default to
+/// fall back to — the operator must supply a real, free address on this
+/// backend's own network.
+#[derive(Deserialize, Clone)]
+pub(crate) struct GoldenTemplateNetwork {
+    /// e.g. `10.88.111.50/24` — must be free; nothing checks that.
+    pub(crate) ip_cidr: String,
+    pub(crate) gateway: String,
+    #[serde(default = "default_dns")]
+    pub(crate) dns: Vec<String>,
+}
+
+fn default_dns() -> Vec<String> {
+    vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()]
 }
 
 pub(crate) struct ProxmoxBackend {
@@ -25,6 +78,10 @@ pub(crate) struct ProxmoxBackend {
     /// Full `Authorization` header value, e.g.
     /// `PVEAPIToken=root@pam!nullnetlab=<secret>`.
     auth_header: String,
+    golden_template_network: Option<GoldenTemplateNetwork>,
+    image_storage: String,
+    disk_storage: String,
+    bridge: String,
 }
 
 /// Canonical identity for "which real Proxmox node this points at" — same
@@ -32,7 +89,7 @@ pub(crate) struct ProxmoxBackend {
 /// token the operator registered it under. Used to catch a duplicate
 /// registration before it happens (see `backend::target_key`).
 pub(crate) fn target_key(api_url: &str, config: &str) -> anyhow::Result<String> {
-    let ProxmoxConfig { node } =
+    let ProxmoxConfig { node, .. } =
         serde_json::from_str(config).map_err(|e| anyhow::anyhow!("invalid proxmox config: {e}"))?;
     let normalized_url = api_url.trim().trim_end_matches('/').to_lowercase();
     Ok(format!("{normalized_url}::{node}"))
@@ -40,7 +97,13 @@ pub(crate) fn target_key(api_url: &str, config: &str) -> anyhow::Result<String> 
 
 impl ProxmoxBackend {
     pub(crate) fn new(api_url: &str, credential: &str, config: &str) -> anyhow::Result<Self> {
-        let ProxmoxConfig { node } = serde_json::from_str(config)
+        let ProxmoxConfig {
+            node,
+            golden_template,
+            image_storage,
+            disk_storage,
+            bridge,
+        } = serde_json::from_str(config)
             .map_err(|e| anyhow::anyhow!("invalid proxmox config: {e}"))?;
         anyhow::ensure!(
             !credential.trim().is_empty(),
@@ -53,6 +116,12 @@ impl ProxmoxBackend {
             // one — accepting that is the whole point of this adapter
             // working against a real box rather than only ever a mock.
             .danger_accept_invalid_certs(true)
+            // Golden-template provisioning polls long-running Proxmox tasks
+            // (image download, package install boot) over many minutes, but
+            // each individual request is still just a quick status check —
+            // the 8s timeout below is about a single HTTP round-trip, not
+            // the job as a whole (see `golden_template::provision`'s own
+            // polling loop for that).
             .timeout(std::time::Duration::from_secs(8))
             .build()?;
 
@@ -61,6 +130,10 @@ impl ProxmoxBackend {
             api_url: api_url.trim_end_matches('/').to_string(),
             node,
             auth_header: format!("PVEAPIToken={}", credential.trim()),
+            golden_template_network: golden_template,
+            image_storage,
+            disk_storage,
+            bridge,
         })
     }
 }
@@ -133,6 +206,18 @@ impl Backend for ProxmoxBackend {
             }
         };
         Ok(parse_status(&body, &self.node))
+    }
+
+    async fn provision_golden_template(&self, db: &Db, template_id: &str) -> anyhow::Result<()> {
+        let network = self.golden_template_network.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "no golden_template network configured — add \
+                 `golden_template: {{\"ip_cidr\": \"<ip>/<prefix>\", \"gateway\": \"<ip>\"}}` \
+                 to this backend's config (DHCP is not supported for the \
+                 provisioning VM — see TODO.md)"
+            )
+        })?;
+        golden_template::provision(self, db, template_id, &network).await
     }
 }
 

@@ -32,6 +32,10 @@ pub(crate) fn router(db: db::Db) -> Router {
             get(backends::list_backends).post(backends::create_backend),
         )
         .route("/api/backends/{id}", delete(backends::delete_backend))
+        .route(
+            "/api/backends/{id}/golden-template",
+            get(backends::get_golden_template),
+        )
         .route("/api/entries", get(entries::list_entries))
         .route("/api/builds", get(builds::list_builds))
         .route("/api/nodes", get(nodes::list_nodes))
