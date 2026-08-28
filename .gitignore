@@ -1,0 +1,12 @@
+/target
+ui/node_modules
+ui/dist
+ui/dist-ssr
+*.local
+.env
+*.db
+
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store

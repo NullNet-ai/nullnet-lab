@@ -5,8 +5,11 @@ testable before moving to the next — later steps depend on the data model and
 build pipeline landing first, since almost everything else templates off them.
 
 ## Phase 0 — Foundations
-- [ ] Finalize tech stack decision (orchestrator language/framework, DB) and
-      scaffold the project (repo layout, CI, lint/test baseline).
+- [x] Finalize tech stack decision (orchestrator language/framework, DB) and
+      scaffold the project (repo layout, CI, lint/test baseline). Matches
+      nullnet-server: axum + rust-embed-served React/TS/Vite UI (+ Tailwind)
+      in one binary, `build.rs` builds the UI as part of `cargo build`.
+      Diesel + SQLite deferred to Phase 1, where the data model lands.
 
 ## Phase 1 — Core persistence & domain model
 - [ ] Implement the data model: `Backend`, `Node`, `Entry`, `Secret`, `Build`
