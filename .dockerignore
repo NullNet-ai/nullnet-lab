@@ -1,0 +1,9 @@
+target/
+ui/node_modules/
+ui/dist/
+workspace/
+artifacts/
+*.db
+*.db-wal
+*.db-shm
+.git/

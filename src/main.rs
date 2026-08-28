@@ -104,10 +104,14 @@ async fn main() -> anyhow::Result<()> {
         .fallback(static_handler)
         .with_state(db);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:8085")
+    // Unspecified (0.0.0.0), not loopback — matches nullnet-server's own
+    // bind address. Loopback-only would be unreachable from outside a
+    // container's network namespace (or another host on the LAN), which
+    // defeats port-mapping a Docker-run nullnet-lab entirely.
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:8085")
         .await
-        .context("failed to bind 127.0.0.1:8085")?;
-    println!("nullnet-lab listening on http://127.0.0.1:8085");
+        .context("failed to bind 0.0.0.0:8085")?;
+    println!("nullnet-lab listening on http://0.0.0.0:8085");
     axum::serve(listener, app).await?;
     Ok(())
 }

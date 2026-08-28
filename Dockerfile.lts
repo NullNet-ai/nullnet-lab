@@ -1,0 +1,41 @@
+# Light image: just nullnet-lab itself, no LocalBuilder prerequisites.
+# For running the "remote" builder kind (or before any builder is chosen) —
+# the management server doesn't need git/cargo/protoc/node/bpf-linker to
+# dispatch a build elsewhere. If "local" is still picked in this image, the
+# software gate reports build capability locked (soft lock, per
+# builder::local::preflight) rather than refusing to start.
+#
+# See Dockerfile for the full image that can actually build nullnet locally.
+
+### --- Stage 1: build the nullnet-lab binary itself --- ###
+FROM rust:1-bookworm AS builder
+
+# libsqlite3-sys (bundled) needs a C compiler; the UI is built via build.rs
+# shelling out to npm, so Node must be present at compile time even though
+# the runtime image below doesn't need it.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        pkg-config libssl-dev cmake build-essential ca-certificates curl \
+    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY . .
+RUN cargo build --release
+
+### --- Stage 2: minimal runtime --- ###
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /app/target/release/nullnet-lab /usr/local/bin/nullnet-lab
+
+# LAB_ENCRYPTION_KEY has no default — the operator must supply it (see
+# README.md).
+ENV DATABASE_URL=/data/nullnet-lab.db
+WORKDIR /data
+VOLUME ["/data"]
+
+EXPOSE 8085
+ENTRYPOINT ["nullnet-lab"]
