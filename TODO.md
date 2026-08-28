@@ -226,8 +226,8 @@ just no longer the opening screen.
       lifecycle control, revoke node access.
 - [ ] Implement the Proxmox side of the above — clone from the golden
       template below, boot, cloud-init IP/hostname/SSH key injection.
-- [ ] **Golden template automation — implemented** (2026-08-28), pending one
-      real end-to-end run (see the open network issue below). New
+- [x] **Golden template automation — implemented and verified end-to-end**
+      (2026-08-28). New
       `golden_templates` table (one row per backend: `status` — pending/
       provisioning/ready/failed — `vmid`, an append-only step `log`,
       `error_message`); `api::backends::create_backend` spawns the
@@ -272,39 +272,50 @@ just no longer the opening screen.
       with a blank Proxmox-managed cloud-init drive (and `ipconfig0`
       cleared) so future clones set their own IP/hostname/key the normal
       way instead of inheriting this job's throwaway address.
-      **Known open issue, blocking a real full-success run**: on the lab
-      box, a provisioned VM's outbound TCP connections hang indefinitely
-      (`0% [Connecting to deb.debian.org]`, confirmed live via the QEMU
-      serial socket) even with a working static IP/gateway/DNS. Every other
-      step (image import, custom cidata ISO, static networking, VM
-      create/boot/template-conversion API calls) is verified live; only the
-      in-VM package-install step has never completed successfully end-to-end
-      because of this. **Root cause found 2026-08-28 (supersedes the earlier
-      "MAC/client-isolation filtering upstream" guess below — that was
-      wrong)**: `vmbr0` on the lab box has zero bridge ports. NetworkManager
-      is installed alongside Proxmox's usual ifupdown2 networking with
-      `[ifupdown] managed=true` in `NetworkManager.conf`, so it auto-created
-      and activated its own DHCP profile directly on `enp3s0` (the bridge's
-      only physical port) — pulling `enp3s0` out of `vmbr0` entirely
-      (`brctl show vmbr0` lists no interfaces; `vmbr0` itself sits
-      `DOWN`/`NO-CARRIER`). The Proxmox host still has full internet access
-      only because `enp3s0` holds its own NM-DHCP'd address directly,
-      bypassing the broken bridge — which is exactly why every *host-side*
-      API call (image download, task polling, ...) has always worked while
-      anything inside a guest VM attached to `vmbr0` has nowhere to send a
-      packet. Fix in progress: unmanage `enp3s0` in NetworkManager
-      (`/etc/NetworkManager/conf.d/99-unmanage-enp3s0.conf`) and reapply
-      networking (`ifreload -a`) so `vmbr0` re-acquires `enp3s0` as a real
-      port. **Attempting this took the lab box off the network entirely**
-      (predictable in hindsight: telling NetworkManager to stop managing
-      `enp3s0` made it drop the interface's address immediately, before
-      `ifreload -a` ever ran to hand it back to `vmbr0`) — it needs a local
-      console (`ifreload -a`, or the manual `ip`/`route` fallback) to
-      recover, not remote SSH/API access. Paused here per the user's call to
-      set this aside for now; the NM config file is already in place on the
-      box, so finishing the fix is just: get local access, run
-      `ifreload -a`, confirm `bridge link show` lists `enp3s0` under
-      `vmbr0`, then retry a real golden-template run.
+      **Network root cause found and fixed (2026-08-28)**: a provisioned
+      VM's outbound TCP connections used to hang indefinitely (`0%
+      [Connecting to deb.debian.org]`, confirmed live via the QEMU serial
+      socket) even with a working static IP/gateway/DNS — this superseded an
+      earlier, wrong guess about upstream MAC/client-isolation filtering.
+      Real cause: `vmbr0` on the lab box had zero bridge ports.
+      NetworkManager was installed alongside Proxmox's usual ifupdown2
+      networking with `[ifupdown] managed=true` in `NetworkManager.conf`, so
+      it auto-created and activated its own DHCP profile directly on
+      `enp3s0` (the bridge's only physical port) — pulling `enp3s0` out of
+      `vmbr0` entirely. The Proxmox host still had full internet access only
+      because `enp3s0` held its own NM-DHCP'd address directly, bypassing
+      the broken bridge — exactly why every *host-side* API call had always
+      worked while anything inside a guest VM attached to `vmbr0` had
+      nowhere to send a packet. Fixed by unmanaging `enp3s0` in
+      NetworkManager (`/etc/NetworkManager/conf.d/99-unmanage-enp3s0.conf`)
+      and rebooting the box (an earlier attempt to fix this live via
+      `nmcli`/`ifreload -a` knocked the host off the network entirely before
+      the bridge could take `enp3s0` back over — a clean reboot avoided that
+      race and let ifupdown2 claim it from a cold start instead); confirmed
+      after reboot that `brctl show vmbr0` lists `enp3s0` as a real port and
+      the host's route table collapsed back to one clean default route.
+      **First real end-to-end run, same day, after the network fix**:
+      registered a real backend against the live box (no static IP override
+      — exercising the new DHCP-default path) and watched
+      `golden_templates` go `pending → provisioning → ready` for real, VMID
+      102, in about a minute of install time. Independently confirmed
+      against the raw Proxmox API afterward (not just our own status
+      endpoint): `template: 1`, disk renamed to `local-lvm:base-102-disk-1`
+      (Proxmox's own template-conversion naming), `ide2` correctly swapped
+      to a blank `local-lvm:vm-102-cloudinit`, no leftover `ipconfig0`. This
+      run also caught two real bugs no amount of unit testing or manual
+      curl-based testing had exposed, since this was the first time the
+      actual shipped Rust code had ever run against a live Proxmox instance
+      end-to-end: (1) `backend::proxmox::golden_template`'s HTTP helpers
+      built request URLs as `{api_url}{path}` with no `/api2/json` prefix
+      (every request 500'd at the very first step) — `status()` in `mod.rs`
+      had the prefix right, `golden_template.rs` never did; fixed with a
+      shared `api_path()` helper used by all of `api_get`/`api_post`/
+      `api_put`/`api_delete`/`api_upload`. (2) confirmed (not a bug, a real
+      environment gap) that `genisoimage` must be present on whatever
+      machine actually runs the nullnet-lab binary, not the Proxmox host —
+      already bundled in both Dockerfiles, just missing from this ad hoc
+      dev-machine run until installed for the test.
 - [x] **Validated the approach against the wider Proxmox community**
       (2026-08-28) — researched official docs, forum threads, and other
       real projects (`libersoft/proxmox-init`, Terraform's `bpg/proxmox`

@@ -187,10 +187,22 @@ async fn check_response(response: reqwest::Response) -> anyhow::Result<Value> {
     Ok(body)
 }
 
+/// Proxmox's actual REST API lives under `/api2/json`, not at the plain
+/// host root — `backend.api_url` is just the bare `https://host:8006` base
+/// (see `ProxmoxBackend::new`), so every request built here needs this
+/// prefix added explicitly. Missed here originally (this module's own
+/// `api_get`/`api_post`/etc. built bare-root URLs while `status()` in
+/// `mod.rs` correctly included the prefix) — caught the first time this
+/// code actually ran against a live Proxmox instance rather than only
+/// unit tests, where every request 500'd at the very first step.
+fn api_path(backend: &ProxmoxBackend, path: &str) -> String {
+    format!("{}/api2/json{path}", backend.api_url)
+}
+
 async fn api_get(backend: &ProxmoxBackend, path: &str) -> anyhow::Result<Value> {
     let response = backend
         .client
-        .get(format!("{}{path}", backend.api_url))
+        .get(api_path(backend, path))
         .header("Authorization", &backend.auth_header)
         .send()
         .await?;
@@ -204,7 +216,7 @@ async fn api_post(
 ) -> anyhow::Result<Value> {
     let response = backend
         .client
-        .post(format!("{}{path}", backend.api_url))
+        .post(api_path(backend, path))
         .header("Authorization", &backend.auth_header)
         .form(form)
         .send()
@@ -219,7 +231,7 @@ async fn api_put(
 ) -> anyhow::Result<Value> {
     let response = backend
         .client
-        .put(format!("{}{path}", backend.api_url))
+        .put(api_path(backend, path))
         .header("Authorization", &backend.auth_header)
         .form(form)
         .send()
@@ -230,7 +242,7 @@ async fn api_put(
 async fn api_delete(backend: &ProxmoxBackend, path: &str) -> anyhow::Result<Value> {
     let response = backend
         .client
-        .delete(format!("{}{path}", backend.api_url))
+        .delete(api_path(backend, path))
         .header("Authorization", &backend.auth_header)
         .send()
         .await?;
@@ -254,7 +266,7 @@ async fn api_upload(
         .part("filename", part);
     let response = backend
         .client
-        .post(format!("{}{path}", backend.api_url))
+        .post(api_path(backend, path))
         .header("Authorization", &backend.auth_header)
         .multipart(form)
         .send()
