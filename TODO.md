@@ -45,20 +45,25 @@ Since builds run on this machine for now (no remote build workers yet), the
 system should check whether it's actually fit to do that *before* anything
 else runs, not fail confusingly partway through a build.
 
-- [ ] **Hard gate — resource check.** Collect basic host stats (RAM, free
-      disk space, CPU core count) and refuse outright below sane minimums,
-      printing a plain "this machine is too small to run Nullnet-Lab"-style
-      message (thresholds TBD once we have a feel for real build resource
-      usage — the Phase 2 real-build verification is a starting data point).
-- [ ] **Soft gate — prerequisite check.** Broaden Phase 2's build-time-only
-      preflight check (protoc, nightly+rust-src, bpf-linker, node/npm) into
-      an always-run-first system check that also covers `git` and `cargo`
-      themselves, reporting exactly what's missing and how to install it —
-      "soft" because, unlike the hardware gate, every item here is something
-      the operator can go install.
-- [ ] Run both gates at Nullnet-Lab startup (not just before a build), and
-      surface the result in the UI (Phase 4) so it's the first thing an
-      operator sees, not something buried in a log line.
+- [x] **Hard gate — resource check.** Collects RAM, free disk space (for the
+      filesystem that actually contains the workspace, not just whichever
+      mounted disk has the most free space), and CPU core count; refuses to
+      start below sane minimums. RAM floor is set from a real data point,
+      not a guess: Phase 2's real build (nullnet-server + nullnet-proxy,
+      release, LTO on) completed successfully on this machine's actual
+      7.4 GB, so the floor is 6 GB, not a higher guessed number that would
+      have rejected a machine already proven capable.
+- [x] **Soft gate — prerequisite check.** Broadened Phase 2's build-time-only
+      preflight check (protoc, nightly+rust-src, bpf-linker, node/npm) to
+      also cover `git`/`cargo`, moved to a shared `capability::software`
+      module the build runner now calls too (no duplicated logic), and runs
+      at startup, not just before a build — reports exactly what's missing
+      and how to install it. Verified for real: this dev machine passes the
+      hardware gate (7.4 GB > 6 GB floor) but the software gate correctly
+      reports the build capability locked (no nightly toolchain, no
+      bpf-linker here), and Nullnet-Lab still starts and serves normally —
+      "soft" lock, not a refusal to run.
+- [ ] Surface the result in the UI (Phase 4) — printed at startup for now.
 
 ## Phase 4 — Minimal UI
 A read-only window into what Nullnet-Lab already knows, ahead of the

@@ -6,13 +6,13 @@
 
 mod artifact;
 mod git;
-mod preflight;
 #[cfg(test)]
 mod tests;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::capability;
 use crate::db::Db;
 use crate::db::enums::BuildStatus;
 
@@ -55,7 +55,7 @@ impl BuildRunner {
     /// `db` as it progresses. Reuses a cached artifact if one already exists
     /// for this (commit, rustc version, target triple).
     pub(crate) async fn run(&self, db: &Db, build_id: &str, git_ref: &str) -> anyhow::Result<()> {
-        let missing = preflight::check();
+        let missing = capability::software::check();
         if !missing.is_empty() {
             let message = format!("missing prerequisites:\n- {}", missing.join("\n- "));
             db.builds()

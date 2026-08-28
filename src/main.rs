@@ -1,4 +1,5 @@
 mod builder;
+mod capability;
 mod crypto;
 mod db;
 mod static_files;
@@ -16,6 +17,14 @@ async fn health() -> &'static str {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let capability_report = capability::check();
+    capability_report.print();
+    if !capability_report.hardware_ok() {
+        anyhow::bail!(
+            "this machine does not meet Nullnet-Lab's minimum requirements — refusing to start"
+        );
+    }
+
     crypto::init_from_env().context("LAB_ENCRYPTION_KEY")?;
 
     let database_url =

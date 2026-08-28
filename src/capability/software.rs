@@ -2,9 +2,19 @@ use std::process::Command;
 
 /// Checks every external prerequisite a complete nullnet build needs.
 /// Returns a human-readable list of what's missing — empty means go ahead.
+/// "Soft" because, unlike the hardware gate, every item here is something
+/// the operator can go install; nothing here blocks Nullnet-Lab itself from
+/// starting, only building nullnet.
 pub(crate) fn check() -> Vec<String> {
     let mut missing = Vec::new();
 
+    if !on_path("git") {
+        missing.push("git (needed to fetch nullnet)".to_string());
+    }
+    if !on_path("cargo") {
+        missing
+            .push("cargo (needed to build nullnet at all) — install Rust via rustup".to_string());
+    }
     if !on_path("protoc") {
         missing.push(
             "protoc (needed by nullnet-grpc-lib's build.rs) — see nullnet/SETUP.md's protoc install step"
@@ -56,4 +66,20 @@ fn nightly_with_rust_src() -> bool {
                     .any(|line| line.starts_with("rust-src") && line.contains("(installed)"))
             })
             .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_path_finds_a_real_binary() {
+        // `sh` is a safe bet on any Unix box this runs on.
+        assert!(on_path("sh"));
+    }
+
+    #[test]
+    fn on_path_rejects_nonsense() {
+        assert!(!on_path("nullnet-lab-definitely-not-a-real-binary-xyz"));
+    }
 }
