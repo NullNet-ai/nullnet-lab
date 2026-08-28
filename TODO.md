@@ -226,7 +226,7 @@ just no longer the opening screen.
       lifecycle control, revoke node access.
 - [ ] Implement the Proxmox side of the above — clone from the golden
       template below, boot, cloud-init IP/hostname/SSH key injection.
-- [x] **Golden template automation — implemented** (2026-08-28), pending one
+- [ ] **Golden template automation — implemented** (2026-08-28), pending one
       real end-to-end run (see the open network issue below). New
       `golden_templates` table (one row per backend: `status` — pending/
       provisioning/ready/failed — `vmid`, an append-only step `log`,
