@@ -74,6 +74,17 @@ impl NodeRepository {
             .map_err(Into::into)
     }
 
+    /// All nodes across every Entry — for the read-only overview API, which
+    /// has no per-Entry scoping (yet).
+    pub(crate) async fn list(&self) -> anyhow::Result<Vec<Node>> {
+        let mut conn = self.conn.lock().await;
+        dsl::nodes
+            .select(Node::as_select())
+            .load(&mut *conn)
+            .await
+            .map_err(Into::into)
+    }
+
     pub(crate) async fn set_status(
         &self,
         id: &str,

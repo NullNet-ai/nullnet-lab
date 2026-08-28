@@ -146,11 +146,26 @@ just no longer the opening screen.
       restarting re-resolves it from the DB and the gate switches to
       `LocalBuilder`'s real (stricter) thresholds — confirmed against the
       actual served HTML/JS bundle, not just the API.
-- [ ] A small read-only JSON API over what already exists: backends,
-      Entries, builds, nodes (empty lists are fine — there's no Proxmox
-      adapter yet to populate them) and the Phase 3 capability-gate result.
-- [ ] A real page (React + Tailwind) rendering that — no create/edit/deploy
-      actions yet, those need Phase 5+ underneath them first.
+- [x] **Read-only JSON API + dashboard page** (2026-08-28). `GET
+      /api/backends|entries|builds|nodes`, one per resource (mirrors `db`'s
+      per-table file layout) — each returns a `*View` DTO, never the raw DB
+      row, so `Backend.credential_enc` in particular can never leak over
+      the read-only surface. Handlers moved out of `main.rs` into a proper
+      `api` module (`api/{backends,entries,builds,nodes,builder_config,
+      capability,health}.rs` + a shared `to_response` helper), so `main.rs`
+      goes back to just startup/wiring. UI restructured the same way — no
+      more one god `App.tsx`: `App.tsx` is a composition root over
+      `components/{builder,capability,overview}/*`, a generic
+      `hooks/useFetch` replaces hand-rolled fetch chains, and a generic
+      `ResourceTable` backs all four overview sections instead of four
+      near-duplicate tables. Verified for real: `cargo test`/`clippy`/`fmt`
+      and `tsc -b`/`eslint`/`vite build` all clean, then the actual release
+      binary run live — all four endpoints return `[]` on a fresh DB,
+      picking `local` flips `/api/capability` to the real locked-toolchain
+      report, and the served JS bundle (fetched back over HTTP, not just
+      the build log) contains the new dashboard's real strings ("no
+      backends configured yet", "machine capability", the Builds/Entries/
+      Nodes empty-state copy).
 
 ## Phase 5 — Backend abstraction + Proxmox adapter
 - [ ] Define the `Backend` trait: create/destroy node, deploy artifact to
