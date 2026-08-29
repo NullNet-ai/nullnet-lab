@@ -1,0 +1,290 @@
+//! Clones a node VM off a backend's `ready` golden template (see
+//! `golden_template.rs`) and boots it — the Proxmox side of Phase 5's node
+//! lifecycle. Runs as a background job right after `POST /api/nodes`, same
+//! convention as the golden-template job (`api::backends`).
+//!
+//! Unlike the golden-template job itself, the clone genuinely has
+//! `qemu-guest-agent` installed and running (the golden template's own
+//! provisioning script installed and enabled it — see `golden_template.rs`'s
+//! `USER_DATA` and `create_vm`'s `agent=1`), so success here isn't decided
+//! by a poweroff-or-timeout signal: it's decided by whether the guest agent
+//! reports a real IP within [`AGENT_TIMEOUT`]. Cloud-init still runs, but
+//! only the parts a fresh instance-id triggers by default (Proxmox
+//! regenerates the attached cloud-init drive's `meta-data` per clone, so
+//! each node looks like a brand-new instance to cloud-init even though it's
+//! the same disk image as every other node).
+
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::ProxmoxBackend;
+use super::api::{DEFAULT_TASK_TIMEOUT, api_get, api_post, next_vmid, run_and_wait, start_vm};
+use crate::backend::{NodePowerAction, ssh_key};
+use crate::crypto;
+use crate::db::Db;
+use crate::db::enums::NodeStatus;
+
+/// Full clone (independent disk, not a linked clone tied to the template's
+/// own storage) can take a while for a several-GB disk — generous, same
+/// reasoning as the golden template's `DOWNLOAD_TASK_TIMEOUT`.
+const CLONE_TASK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long to wait for the cloned VM's `qemu-guest-agent` to report a real
+/// IP after boot — generous relative to how long a pre-baked image actually
+/// takes (well under a minute, normally), since an agent that never comes up
+/// is a real, worth-surfacing failure (not this job's problem to diagnose
+/// further than that).
+const AGENT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const AGENT_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+pub(super) async fn provision(
+    backend: &ProxmoxBackend,
+    db: &Db,
+    node_id: &str,
+) -> anyhow::Result<()> {
+    let node =
+        db.nodes().get(node_id).await?.ok_or_else(|| {
+            anyhow::anyhow!("node {node_id} disappeared before provisioning started")
+        })?;
+
+    db.nodes()
+        .set_status(node_id, NodeStatus::Provisioning, None)
+        .await?;
+
+    log(db, node_id, "looking up this backend's golden template").await;
+    let golden = db
+        .golden_templates()
+        .get_by_backend(&node.backend_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("this backend has no golden template yet"))?;
+    anyhow::ensure!(
+        golden.status == "ready",
+        "this backend's golden template isn't ready yet (status: {})",
+        golden.status
+    );
+    let golden_vmid = golden
+        .vmid
+        .ok_or_else(|| anyhow::anyhow!("golden template has no vmid recorded"))?;
+
+    log(db, node_id, "requesting a free VMID").await;
+    let vmid = next_vmid(backend).await?;
+    // Recorded immediately, not just on success — same reasoning as
+    // `golden_template::provision`'s early `set_vmid`: this is what lets a
+    // cancelled/deleted node still get torn down for whatever Proxmox
+    // actually did create, even if a later step fails.
+    db.nodes()
+        .set_remote_ref(node_id, &vmid.to_string())
+        .await?;
+    log(db, node_id, &format!("using VMID {vmid}")).await;
+
+    log(db, node_id, "generating an SSH keypair for this node").await;
+    let keypair = ssh_key::generate()?;
+    let private_key_enc = crypto::cipher().encrypt(&keypair.private_openssh)?;
+    db.nodes()
+        .set_ssh_key(node_id, &keypair.public_openssh, &private_key_enc)
+        .await?;
+
+    log(db, node_id, "cloning the golden template").await;
+    clone_vm(backend, golden_vmid, vmid, &node.name).await?;
+
+    log(db, node_id, "configuring SSH access").await;
+    configure_clone(backend, vmid, &keypair.public_openssh).await?;
+
+    log(db, node_id, "booting the node").await;
+    start_vm(backend, vmid).await?;
+
+    log(db, node_id, "waiting for the node to report an IP").await;
+    let ip = wait_for_agent_ip(backend, vmid, db, node_id).await?;
+    db.nodes().set_ip(node_id, &ip).await?;
+
+    db.nodes()
+        .set_status(node_id, NodeStatus::Running, None)
+        .await?;
+    log(db, node_id, &format!("node is up at {ip}")).await;
+    Ok(())
+}
+
+/// Best-effort teardown for a node's VM — see `Backend::destroy_node`.
+/// `remote_ref` not parsing as a VMID (e.g. a node that never got far
+/// enough to have one) is a normal, silent no-op, not an error worth
+/// surfacing: there's nothing on Proxmox to destroy either way.
+pub(super) async fn destroy(backend: &ProxmoxBackend, remote_ref: &str) {
+    let Ok(vmid) = remote_ref.parse::<i64>() else {
+        return;
+    };
+    super::api::destroy_vm(backend, vmid).await;
+}
+
+pub(super) async fn set_power(
+    backend: &ProxmoxBackend,
+    remote_ref: &str,
+    action: NodePowerAction,
+) -> anyhow::Result<()> {
+    let vmid: i64 = remote_ref
+        .parse()
+        .map_err(|_| anyhow::anyhow!("'{remote_ref}' isn't a valid VMID"))?;
+    match action {
+        NodePowerAction::Start => start_vm(backend, vmid).await,
+        NodePowerAction::Stop => super::api::stop_vm(backend, vmid).await,
+        NodePowerAction::Restart => {
+            super::api::stop_vm(backend, vmid).await?;
+            start_vm(backend, vmid).await
+        }
+    }
+}
+
+async fn log(db: &Db, node_id: &str, line: &str) {
+    let _ = db.nodes().append_log(node_id, line).await;
+}
+
+async fn clone_vm(
+    backend: &ProxmoxBackend,
+    golden_vmid: i64,
+    new_vmid: i64,
+    name: &str,
+) -> anyhow::Result<()> {
+    let path = format!("/nodes/{}/qemu/{golden_vmid}/clone", backend.node);
+    let new_vmid_str = new_vmid.to_string();
+    let body = api_post(
+        backend,
+        &path,
+        &[
+            ("newid", new_vmid_str.as_str()),
+            ("name", name),
+            // Independent disk, not tied to the template's own storage —
+            // a node must survive the golden template being re-provisioned
+            // or torn down later.
+            ("full", "1"),
+            ("storage", backend.disk_storage.as_str()),
+        ],
+    )
+    .await?;
+    run_and_wait(backend, body, CLONE_TASK_TIMEOUT).await
+}
+
+/// Injects this node's SSH public key and tags the clone for visibility in
+/// the Proxmox UI. `ipconfig0` is deliberately left unset — DHCP, same
+/// default-unless-overridden reasoning as the golden template's own
+/// provisioning boot (see `golden_template.rs`'s doc comment); a per-node
+/// static-IP override isn't part of this phase.
+///
+/// `ciuser=root`: Debian's cloud image otherwise defaults to a distro-named
+/// user (e.g. "debian") that Phase 6's deploy step would need to know about
+/// on a distro-by-distro basis. Pinning it to `root` here means every node
+/// this ever clones is reachable the same predictable way regardless of
+/// what base image a future golden template ends up using.
+async fn configure_clone(
+    backend: &ProxmoxBackend,
+    vmid: i64,
+    public_key: &str,
+) -> anyhow::Result<()> {
+    let path = format!("/nodes/{}/qemu/{vmid}/config", backend.node);
+    let body = api_post(
+        backend,
+        &path,
+        &[
+            ("sshkeys", public_key),
+            ("ciuser", "root"),
+            ("tags", "nullnet-lab-node"),
+        ],
+    )
+    .await?;
+    run_and_wait(backend, body, DEFAULT_TASK_TIMEOUT).await
+}
+
+/// Polls the guest agent until it reports a real (non-loopback) IPv4
+/// address or [`AGENT_TIMEOUT`] elapses. A non-2xx response (most commonly:
+/// "QEMU guest agent is not running" while the VM is still booting) is
+/// treated as "not ready yet", not a hard failure — this is the expected
+/// state for most of the polling window.
+async fn wait_for_agent_ip(
+    backend: &ProxmoxBackend,
+    vmid: i64,
+    db: &Db,
+    node_id: &str,
+) -> anyhow::Result<String> {
+    let path = format!(
+        "/nodes/{}/qemu/{vmid}/agent/network-get-interfaces",
+        backend.node
+    );
+    let deadline = Instant::now() + AGENT_TIMEOUT;
+    let mut polls = 0u32;
+    loop {
+        if let Ok(body) = api_get(backend, &path).await
+            && let Some(ip) = extract_ipv4(&body)
+        {
+            return Ok(ip);
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "timed out after {} minutes waiting for the node to report an IP via qemu-guest-agent \
+             — it may still be booting, or the agent failed to start",
+            AGENT_TIMEOUT.as_secs() / 60
+        );
+        polls += 1;
+        if polls.is_multiple_of(6) {
+            let minutes = polls * AGENT_POLL_INTERVAL.as_secs() as u32 / 60;
+            log(
+                db,
+                node_id,
+                &format!("still waiting for an IP... ({minutes}m elapsed)"),
+            )
+            .await;
+        }
+        tokio::time::sleep(AGENT_POLL_INTERVAL).await;
+    }
+}
+
+/// Pulled out of `wait_for_agent_ip` so its parsing of Proxmox's
+/// `agent/network-get-interfaces` response shape is unit-testable against a
+/// captured fixture without a live agent.
+fn extract_ipv4(body: &Value) -> Option<String> {
+    body.get("data")?
+        .get("result")?
+        .as_array()?
+        .iter()
+        .filter(|iface| iface.get("name").and_then(Value::as_str) != Some("lo"))
+        .filter_map(|iface| iface.get("ip-addresses")?.as_array())
+        .flatten()
+        .find(|addr| addr.get("ip-address-type").and_then(Value::as_str) == Some("ipv4"))
+        .and_then(|addr| addr.get("ip-address").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Shape of a real `GET .../agent/network-get-interfaces` response
+    // (loopback + one real NIC) — hand-built from the documented Proxmox
+    // response shape, not yet captured live (no node has been provisioned
+    // against the real box at the time this was written).
+    const AGENT_RESPONSE: &str = r#"{"data":{"result":[
+        {"name":"lo","ip-addresses":[{"ip-address":"127.0.0.1","ip-address-type":"ipv4","prefix":8}]},
+        {"name":"eth0","hardware-address":"52:54:00:12:34:56","ip-addresses":[
+            {"ip-address":"10.88.111.42","ip-address-type":"ipv4","prefix":24},
+            {"ip-address":"fe80::1234","ip-address-type":"ipv6","prefix":64}
+        ]}
+    ]}}"#;
+
+    #[test]
+    fn extracts_the_real_nics_ipv4_and_skips_loopback_and_ipv6() {
+        let body: Value = serde_json::from_str(AGENT_RESPONSE).unwrap();
+        assert_eq!(extract_ipv4(&body).as_deref(), Some("10.88.111.42"));
+    }
+
+    #[test]
+    fn returns_none_when_only_loopback_is_up() {
+        let body: Value = serde_json::from_str(
+            r#"{"data":{"result":[{"name":"lo","ip-addresses":[{"ip-address":"127.0.0.1","ip-address-type":"ipv4","prefix":8}]}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(extract_ipv4(&body), None);
+    }
+
+    #[test]
+    fn returns_none_on_an_unexpected_shape() {
+        assert_eq!(extract_ipv4(&Value::Null), None);
+        assert_eq!(extract_ipv4(&serde_json::json!({"data": null})), None);
+    }
+}

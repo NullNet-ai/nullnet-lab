@@ -1,13 +1,11 @@
-// `status` and `provision_golden_template` both have real callers now
-// (api::backends, both list/create and the background golden-template job).
-// `kind` doesn't yet — nothing reads it back off a live `Box<dyn Backend>`
-// in production code today (only the DB row's own `kind` column, read
-// separately, is used for display/dispatch). Node lifecycle
-// (create/destroy/deploy/revoke) is a deliberately deferred next slice.
-// Re-check before removing this once `kind()` gets a real caller.
+// `kind` still has no caller in production code today (only the DB row's
+// own `kind` column, read separately, is used for display/dispatch) —
+// everything else on `Backend` does now. Re-check before removing this once
+// `kind()` gets a real caller.
 #![allow(dead_code)]
 
 mod proxmox;
+pub(crate) mod ssh_key;
 
 pub(crate) use proxmox::ProxmoxBackend;
 
@@ -58,6 +56,42 @@ pub(crate) trait Backend: Send + Sync {
     /// "nothing there yet", "already gone", and "a real running template"
     /// are all normal outcomes, not errors worth surfacing.
     async fn cleanup_golden_template(&self, vmid: i64);
+
+    /// Clones a node off this backend's `ready` golden template and boots
+    /// it, updating `node_id`'s `nodes` row as it progresses (status +
+    /// step-by-step log, `remote_ref`, discovered `ip`, generated SSH
+    /// keypair) — same "update the db row as you go" convention as
+    /// `provision_golden_template`. Errors (rather than a status field) if
+    /// this backend has no `ready` golden template — `api::nodes::create_node`
+    /// is expected to have already checked that before even inserting the
+    /// `pending` row, but this re-checks rather than trusting that.
+    async fn provision_node(&self, db: &Db, node_id: &str) -> anyhow::Result<()>;
+
+    /// Tears down whatever `provision_node` created for a node identified by
+    /// its backend-specific `remote_ref` (recorded as soon as it's
+    /// allocated, not just at success — same reasoning as
+    /// `cleanup_golden_template`). Same best-effort, infallible-on-purpose
+    /// contract: "nothing there yet", "already gone", and "a real running
+    /// node" are all normal outcomes, not errors worth surfacing.
+    async fn destroy_node(&self, remote_ref: &str);
+
+    /// Starts, stops, or power-cycles an already-provisioned node.
+    async fn set_node_power(&self, remote_ref: &str, action: NodePowerAction)
+    -> anyhow::Result<()>;
+}
+
+/// Lifecycle control for an already-provisioned node — deliberately just
+/// the VM-level power state (Phase 5's scope); controlling the nullnet
+/// *service* running on top of it (restart after a redeploy, per AGENTS.md
+/// Gate 3) is Phase 6's concern, once something is actually deployed there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodePowerAction {
+    Start,
+    Stop,
+    /// A full power-cycle (stop then start), not an in-guest ACPI reboot
+    /// request — deterministic regardless of what's actually running inside
+    /// the guest yet.
+    Restart,
 }
 
 /// The distinguishable ways a backend health check can come back — kept as

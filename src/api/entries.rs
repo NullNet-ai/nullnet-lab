@@ -51,7 +51,11 @@ pub(crate) async fn create_entry(
 ) -> impl IntoResponse {
     let name = body.name.trim();
     if name.is_empty() {
-        return (axum::http::StatusCode::BAD_REQUEST, "name must not be blank").into_response();
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            "name must not be blank",
+        )
+            .into_response();
     }
 
     match db.entries().create(name).await {
@@ -62,10 +66,12 @@ pub(crate) async fn create_entry(
             // so they're never missing later — mirrors the entry_id-keyed
             // shape `db::secrets` already exists in.
             let _ = db.secrets().generate_for_entry(&entry.id).await;
-            (axum::http::StatusCode::CREATED, Json(EntryView::from(entry))).into_response()
+            (
+                axum::http::StatusCode::CREATED,
+                Json(EntryView::from(entry)),
+            )
+                .into_response()
         }
-        Err(e) => {
-            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
-        }
+        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

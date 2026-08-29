@@ -5,11 +5,12 @@
 
 mod api;
 mod golden_template;
+mod node;
 
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use super::{Backend, BackendState, BackendStatus};
+use super::{Backend, BackendState, BackendStatus, NodePowerAction};
 use crate::db::Db;
 
 /// Non-secret Proxmox-specific settings — the `Backend` row's plain `config`
@@ -219,6 +220,22 @@ impl Backend for ProxmoxBackend {
 
     async fn cleanup_golden_template(&self, vmid: i64) {
         golden_template::cancel_and_cleanup(self, vmid).await;
+    }
+
+    async fn provision_node(&self, db: &Db, node_id: &str) -> anyhow::Result<()> {
+        node::provision(self, db, node_id).await
+    }
+
+    async fn destroy_node(&self, remote_ref: &str) {
+        node::destroy(self, remote_ref).await;
+    }
+
+    async fn set_node_power(
+        &self,
+        remote_ref: &str,
+        action: NodePowerAction,
+    ) -> anyhow::Result<()> {
+        node::set_power(self, remote_ref, action).await
     }
 }
 
