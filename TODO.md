@@ -222,10 +222,46 @@ just no longer the opening screen.
       live by inserting a real node row directly and confirming the delete
       is refused, then succeeds once the node is removed. See
       `tests/proxmox-backend-scenarios.md` §3–5.
-- [ ] Node lifecycle: create/destroy node, deploy artifact to node,
-      lifecycle control, revoke node access.
-- [ ] Implement the Proxmox side of the above — clone from the golden
-      template below, boot, cloud-init IP/hostname/SSH key injection.
+- [x] **Node lifecycle: create/destroy, start/stop/restart — implemented,
+      not yet live-verified** (2026-08-28, `phase-5-node-lifecycle` branch).
+      Deliberately scoped to VM-level lifecycle only: deploying/running an
+      actual nullnet build on a node is Phase 6's job once a node exists,
+      not this slice's. `nodes` gained `ssh_public_key`/`ssh_private_key_enc`
+      (AES-GCM at rest, same convention as `backends.credential_enc`) and a
+      `log`/`error_message` pair mirroring `golden_templates`' own
+      step-by-step job reporting. `Backend` gained
+      `provision_node`/`destroy_node`/`set_node_power` (start/stop/restart —
+      "revoke access" folds into destroy for V1, per README's own open
+      question: no separate credential/auth channel to a node exists before
+      Phase 6 anyway); `backend::proxmox::node` implements all three purely
+      through the REST API, same no-SSH-to-the-host convention as
+      `golden_template`. Key design point: unlike the golden-template job
+      itself, a cloned node genuinely has `qemu-guest-agent` running (the
+      template's own provisioning script installed and enabled it), so
+      success is decided by polling `agent/network-get-interfaces` for a
+      real IP, not a poweroff-or-timeout guess — a strictly better signal
+      than the golden template gets to use. Each node also gets its own
+      fresh ed25519 keypair (`ssh-key` crate, not a shelled-out
+      `ssh-keygen`) injected via cloud-init's `sshkeys=`, with `ciuser=root`
+      pinned explicitly so Phase 6's deploy step has one predictable login
+      regardless of what distro a future golden template ends up using.
+      `POST/DELETE /api/nodes`, `POST /api/nodes/{id}/power` (start/stop/
+      restart) added, following the same background-job/`AbortHandle`-
+      registry pattern `api::backends`'s golden-template job already
+      established; a minimal `POST /api/entries` was also added since
+      nothing could create one before now, and nodes need somewhere to
+      attach. Also refactored `golden_template.rs`'s HTTP plumbing
+      (`api_path`/`api_get`/... /`poll_task`/`start_vm`/`stop_vm`/
+      `destroy_vm`/`next_vmid`) out into a shared `proxmox::api` module,
+      since `node.rs` needed the exact same helpers. UI: minimal
+      `AddNodeForm`/`AddEntryForm`, start/stop/restart buttons, and a
+      `NodeStatusCell` showing live status/log/error — `NodesSection`
+      polls the whole node list while any row is still pending/
+      provisioning (no dedicated per-node status endpoint needed, unlike
+      the golden template's, since `list_nodes` already returns everything
+      a row needs). Unit-tested (guest-agent response parsing, keypair
+      generation) but **not yet run against the real Proxmox box** — that's
+      this branch's next step before merging.
 - [x] **Golden template automation — implemented and verified end-to-end**
       (2026-08-28). New
       `golden_templates` table (one row per backend: `status` — pending/
