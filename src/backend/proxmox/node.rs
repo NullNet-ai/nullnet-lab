@@ -86,6 +86,7 @@ pub(super) async fn provision(
 
     log(db, node_id, "cloning the golden template").await;
     clone_vm(backend, golden_vmid, vmid, &node.name).await?;
+    let mac = net0_mac(backend, vmid).await?;
 
     log(db, node_id, "configuring SSH access").await;
     configure_clone(backend, vmid, &keypair.public_openssh).await?;
@@ -94,7 +95,7 @@ pub(super) async fn provision(
     start_vm(backend, vmid).await?;
 
     log(db, node_id, "waiting for the node to report an IP").await;
-    let ip = wait_for_agent_ip(backend, vmid, db, node_id).await?;
+    let ip = wait_for_agent_ip(backend, vmid, &mac, db, node_id).await?;
     db.nodes().set_ip(node_id, &ip).await?;
 
     db.nodes()
@@ -205,14 +206,41 @@ async fn configure_clone(
     run_and_wait(backend, body, DEFAULT_TASK_TIMEOUT).await
 }
 
-/// Polls the guest agent until it reports a real (non-loopback) IPv4
-/// address or [`AGENT_TIMEOUT`] elapses. A non-2xx response (most commonly:
-/// "QEMU guest agent is not running" while the VM is still booting) is
-/// treated as "not ready yet", not a hard failure — this is the expected
-/// state for most of the polling window.
+/// Reads back the MAC address Proxmox assigned this clone's `net0` NIC
+/// (e.g. `net0: virtio=BC:24:11:D6:43:DE,bridge=vmbr0`) — needed to pick the
+/// right interface out of the guest agent's report later (see
+/// `extract_ipv4`'s doc comment for why matching by name isn't enough).
+async fn net0_mac(backend: &ProxmoxBackend, vmid: i64) -> anyhow::Result<String> {
+    let path = format!("/nodes/{}/qemu/{vmid}/config", backend.node);
+    let body = api_get(backend, &path).await?;
+    let net0 = body
+        .get("data")
+        .and_then(|d| d.get("net0"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("clone has no net0 in its config"))?;
+    parse_net0_mac(net0)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("couldn't parse a MAC out of net0={net0}"))
+}
+
+/// Pulled out of `net0_mac` so the parsing itself is unit-testable without a
+/// live config fetch. `net0` looks like `virtio=BC:24:11:D6:43:DE,bridge=vmbr0`
+/// — the MAC is the value of whichever `key=value` pair comes first.
+fn parse_net0_mac(net0: &str) -> Option<&str> {
+    net0.split(',')
+        .find_map(|part| part.split_once('='))
+        .map(|(_, mac)| mac)
+}
+
+/// Polls the guest agent until it reports a real IPv4 address for the NIC
+/// matching `mac` or [`AGENT_TIMEOUT`] elapses. A non-2xx response (most
+/// commonly: "QEMU guest agent is not running" while the VM is still
+/// booting) is treated as "not ready yet", not a hard failure — this is the
+/// expected state for most of the polling window.
 async fn wait_for_agent_ip(
     backend: &ProxmoxBackend,
     vmid: i64,
+    mac: &str,
     db: &Db,
     node_id: &str,
 ) -> anyhow::Result<String> {
@@ -224,7 +252,7 @@ async fn wait_for_agent_ip(
     let mut polls = 0u32;
     loop {
         if let Ok(body) = api_get(backend, &path).await
-            && let Some(ip) = extract_ipv4(&body)
+            && let Some(ip) = extract_ipv4(&body, mac)
         {
             return Ok(ip);
         }
@@ -251,12 +279,29 @@ async fn wait_for_agent_ip(
 /// Pulled out of `wait_for_agent_ip` so its parsing of Proxmox's
 /// `agent/network-get-interfaces` response shape is unit-testable against a
 /// captured fixture without a live agent.
-fn extract_ipv4(body: &Value) -> Option<String> {
+///
+/// Matches by `hardware-address` (case-insensitively — Proxmox's own config
+/// prints it uppercase, the guest agent reports it lowercase) against the
+/// clone's actual `net0` MAC, not by interface name or "just skip lo" —
+/// confirmed live that name-based filtering alone picks up the wrong
+/// interface: the golden template installs Docker, so every cloned node
+/// also has a `docker0` bridge with its own non-loopback IPv4 address
+/// (`172.17.0.1`), and a plain "skip lo" filter happily returns that instead
+/// of the real NIC's (often still unconfigured, e.g. still waiting on DHCP)
+/// address.
+fn extract_ipv4(body: &Value, mac: &str) -> Option<String> {
+    let mac = mac.to_lowercase();
     body.get("data")?
         .get("result")?
         .as_array()?
         .iter()
-        .filter(|iface| iface.get("name").and_then(Value::as_str) != Some("lo"))
+        .filter(|iface| {
+            iface
+                .get("hardware-address")
+                .and_then(Value::as_str)
+                .map(|hw| hw.to_lowercase() == mac)
+                .unwrap_or(false)
+        })
         .filter_map(|iface| iface.get("ip-addresses")?.as_array())
         .flatten()
         .find(|addr| addr.get("ip-address-type").and_then(Value::as_str) == Some("ipv4"))
@@ -268,37 +313,64 @@ fn extract_ipv4(body: &Value) -> Option<String> {
 mod tests {
     use super::*;
 
-    // Shape of a real `GET .../agent/network-get-interfaces` response
-    // (loopback + one real NIC) — hand-built from the documented Proxmox
-    // response shape, not yet captured live (no node has been provisioned
-    // against the real box at the time this was written).
+    // Captured verbatim from a real cloned node's `GET
+    // .../agent/network-get-interfaces` — `lo`, the real NIC (`ens18`, no
+    // lease yet — DHCP hadn't finished), and `docker0` (the golden
+    // template installs Docker, so every clone has this too) already
+    // holding an address of its own. This exact response is what first
+    // exposed `extract_ipv4`'s original "just skip lo" bug: it returned
+    // `docker0`'s `172.17.0.1` instead of waiting for the real NIC.
     const AGENT_RESPONSE: &str = r#"{"data":{"result":[
-        {"name":"lo","ip-addresses":[{"ip-address":"127.0.0.1","ip-address-type":"ipv4","prefix":8}]},
-        {"name":"eth0","hardware-address":"52:54:00:12:34:56","ip-addresses":[
-            {"ip-address":"10.88.111.42","ip-address-type":"ipv4","prefix":24},
-            {"ip-address":"fe80::1234","ip-address-type":"ipv6","prefix":64}
-        ]}
+        {"name":"lo","ip-addresses":[{"ip-address":"127.0.0.1","prefix":8,"ip-address-type":"ipv4"},{"ip-address":"::1","prefix":128,"ip-address-type":"ipv6"}],"hardware-address":"00:00:00:00:00:00"},
+        {"hardware-address":"bc:24:11:d6:43:de","name":"ens18"},
+        {"name":"docker0","ip-addresses":[{"ip-address":"172.17.0.1","prefix":16,"ip-address-type":"ipv4"}],"hardware-address":"02:42:82:1a:dd:41"}
     ]}}"#;
 
     #[test]
-    fn extracts_the_real_nics_ipv4_and_skips_loopback_and_ipv6() {
+    fn returns_none_while_the_real_nic_has_no_lease_yet() {
+        // The whole point of matching by MAC instead of "skip lo": this
+        // must NOT fall back to docker0's address just because it's the
+        // only interface with one.
         let body: Value = serde_json::from_str(AGENT_RESPONSE).unwrap();
-        assert_eq!(extract_ipv4(&body).as_deref(), Some("10.88.111.42"));
+        assert_eq!(extract_ipv4(&body, "BC:24:11:D6:43:DE"), None);
     }
 
     #[test]
-    fn returns_none_when_only_loopback_is_up() {
+    fn extracts_the_matched_nics_ipv4_once_it_has_a_lease() {
         let body: Value = serde_json::from_str(
-            r#"{"data":{"result":[{"name":"lo","ip-addresses":[{"ip-address":"127.0.0.1","ip-address-type":"ipv4","prefix":8}]}]}}"#,
+            r#"{"data":{"result":[
+                {"name":"lo","ip-addresses":[{"ip-address":"127.0.0.1","ip-address-type":"ipv4","prefix":8}]},
+                {"name":"ens18","hardware-address":"bc:24:11:d6:43:de","ip-addresses":[
+                    {"ip-address":"10.88.111.42","ip-address-type":"ipv4","prefix":24},
+                    {"ip-address":"fe80::1234","ip-address-type":"ipv6","prefix":64}
+                ]},
+                {"name":"docker0","hardware-address":"02:42:82:1a:dd:41","ip-addresses":[{"ip-address":"172.17.0.1","ip-address-type":"ipv4","prefix":16}]}
+            ]}}"#,
         )
         .unwrap();
-        assert_eq!(extract_ipv4(&body), None);
+        // Case-insensitive match, and matches even against `docker0`'s own
+        // competing address.
+        assert_eq!(
+            extract_ipv4(&body, "BC:24:11:D6:43:DE").as_deref(),
+            Some("10.88.111.42")
+        );
+    }
+
+    #[test]
+    fn parses_the_mac_out_of_a_real_net0_config_value() {
+        assert_eq!(
+            parse_net0_mac("virtio=BC:24:11:D6:43:DE,bridge=vmbr0"),
+            Some("BC:24:11:D6:43:DE")
+        );
     }
 
     #[test]
     fn returns_none_on_an_unexpected_shape() {
-        assert_eq!(extract_ipv4(&Value::Null), None);
-        assert_eq!(extract_ipv4(&serde_json::json!({"data": null})), None);
+        assert_eq!(extract_ipv4(&Value::Null, "BC:24:11:D6:43:DE"), None);
+        assert_eq!(
+            extract_ipv4(&serde_json::json!({"data": null}), "BC:24:11:D6:43:DE"),
+            None
+        );
     }
 
     // Confirmed live against the real box: sending an ed25519 public key
