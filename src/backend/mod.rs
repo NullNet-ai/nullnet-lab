@@ -43,6 +43,19 @@ pub(crate) trait Backend: Send + Sync {
     /// backend can't do) is reported as `Err` — the caller is responsible
     /// for recording it as the row's `error_message`, not this method.
     async fn provision_golden_template(&self, db: &Db, template_id: &str) -> anyhow::Result<()>;
+
+    /// Tears down whatever a golden-template job may have created on this
+    /// backend so far, given the `vmid` it had reached (recorded in the
+    /// `golden_templates` row as soon as one is allocated, not just at
+    /// success — see `provision_golden_template`'s implementation). Called
+    /// by `api::backends::delete_backend` when a backend is deleted while
+    /// its template is still `pending`/`provisioning`, right after the
+    /// job's background task is aborted — the DB row itself needs no
+    /// update here, since deleting the backend cascades it away regardless.
+    /// Best-effort and infallible on purpose: a cancelled job could have
+    /// been interrupted at any point, so "nothing there yet" and "already
+    /// gone" are both normal outcomes, not errors worth surfacing.
+    async fn cleanup_golden_template(&self, vmid: i64);
 }
 
 /// The distinguishable ways a backend health check can come back — kept as

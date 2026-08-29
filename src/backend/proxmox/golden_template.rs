@@ -91,6 +91,11 @@ pub(super) async fn provision(
 
     log(db, template_id, "requesting a free VMID").await;
     let vmid = next_vmid(backend).await?;
+    // Persisted immediately, not just on success: this is what lets
+    // `api::backends::delete_backend` know which (possibly half-built) VM
+    // to tear down if the backend is deleted mid-provisioning — see
+    // `cancel_and_cleanup`.
+    db.golden_templates().set_vmid(template_id, vmid).await?;
     log(db, template_id, &format!("using VMID {vmid}")).await;
 
     log(
@@ -161,11 +166,25 @@ pub(super) async fn provision(
     log(db, template_id, "converting the VM to a template").await;
     convert_to_template(backend, vmid).await?;
 
-    db.golden_templates().set_vmid(template_id, vmid).await?;
     db.golden_templates()
         .set_status(template_id, GoldenTemplateStatus::Ready, None)
         .await?;
     Ok(())
+}
+
+/// Best-effort teardown for a golden-template job cancelled mid-flight (see
+/// `Backend::cleanup_golden_template`): destroys `vmid` (with `purge=1`, so
+/// its disks go too) and any cidata ISO that job would have uploaded for
+/// it. Every step ignores its own errors on purpose — a job cancelled early
+/// may never have gotten as far as creating the VM at all (a plain 404 from
+/// Proxmox here is the expected, fine outcome, not a real failure), and one
+/// cancelled later may already be past the point where the cidata ISO was
+/// cleaned up by the job itself.
+pub(super) async fn cancel_and_cleanup(backend: &ProxmoxBackend, vmid: i64) {
+    let path = format!("/nodes/{}/qemu/{vmid}?purge=1", backend.node);
+    let _ = api_delete(backend, &path).await;
+    let filename = format!("{CIDATA_PREFIX}-{vmid}.iso");
+    let _ = delete_cidata(backend, &filename).await;
 }
 
 async fn log(db: &Db, template_id: &str, line: &str) {

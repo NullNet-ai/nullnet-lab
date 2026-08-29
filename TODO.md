@@ -330,6 +330,29 @@ just no longer the opening screen.
       one-time manual fix (enable "Import" once in Datacenter → Storage →
       `<storage>` → Edit → Content) instead of silently requesting broader
       access than it needs. See `tests/proxmox-backend-scenarios.md` §6.5.
+- [x] **Deleting a backend now cancels its in-flight golden-template job and
+      tears down what it built so far** (2026-08-28). Previously
+      `DELETE /api/backends/{id}` had no idea a background provisioning task
+      even existed — it would keep running against a backend that no longer
+      has a DB row to report into, and any VM it had already created on
+      Proxmox would be orphaned there with nothing left in nullnet-lab to
+      show it exists. Fixed: `api::backends::GoldenTemplateJobs` tracks each
+      backend's task by its `AbortHandle` (registered on spawn, self-removed
+      by the task on normal completion); `delete_backend` now aborts it
+      first, then — if the `golden_templates` row was still `pending`/
+      `provisioning` and has a `vmid` — calls the new
+      `Backend::cleanup_golden_template(vmid)` to destroy that VM (`purge=1`)
+      and any cidata ISO uploaded for it, best-effort throughout. Required
+      moving `golden_template::provision`'s `set_vmid` write to right after
+      the VMID is allocated instead of only at success, so a cancelled job
+      mid-flight always leaves the DB row pointing at whatever it actually
+      created. Wired via axum's `FromRef`-based substate (`api::AppState`)
+      so every other handler's `State<db::Db>` stays unchanged. Unit-tested
+      (`is_in_flight`, mirroring the existing `check_deletable` pattern);
+      not live-verified against the real box this time — the test API token
+      used throughout this phase was replaced with a real scoped-down one
+      partway through, so re-verifying end-to-end needs either that new
+      token or a fresh throwaway one.
 - [x] **Validated the approach against the wider Proxmox community**
       (2026-08-28) — researched official docs, forum threads, and other
       real projects (`libersoft/proxmox-init`, Terraform's `bpg/proxmox`

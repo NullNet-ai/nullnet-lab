@@ -215,6 +215,10 @@ impl Backend for ProxmoxBackend {
         golden_template::provision(self, db, template_id, self.golden_template_network.as_ref())
             .await
     }
+
+    async fn cleanup_golden_template(&self, vmid: i64) {
+        golden_template::cancel_and_cleanup(self, vmid).await;
+    }
 }
 
 /// Pulled out of `status` so it can be exercised against real captured
