@@ -27,8 +27,11 @@ RUN cargo build --release
 ### --- Stage 2: runtime, with LocalBuilder's full prerequisite set --- ###
 FROM debian:bookworm-slim
 
+# genisoimage: builds the NoCloud cidata ISO the golden-template job uploads
+# to Proxmox (see backend::proxmox::golden_template) — Proxmox's own upload
+# API has no way to accept a cloud-init snippet directly.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl git unzip pkg-config libssl-dev cmake build-essential \
+        ca-certificates curl git unzip pkg-config libssl-dev cmake build-essential genisoimage \
     && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && curl -OL https://github.com/google/protobuf/releases/download/v3.20.3/protoc-3.20.3-linux-x86_64.zip \

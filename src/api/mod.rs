@@ -14,12 +14,40 @@ mod health;
 mod nodes;
 
 use axum::Router;
+use axum::extract::FromRef;
 use axum::routing::{delete, get};
 
 use crate::db;
 use crate::static_files::static_handler;
 
+/// Shared axum state. Almost everything only ever needs `Db` (extracted via
+/// `State<db::Db>`, unchanged for every handler below via the `FromRef`
+/// impls beneath) — `golden_template_jobs` exists solely so
+/// `backends::{create,delete}_backend` can register/cancel a backend's
+/// in-flight golden-template task, see `backends::GoldenTemplateJobs`.
+#[derive(Clone)]
+struct AppState {
+    db: db::Db,
+    golden_template_jobs: backends::GoldenTemplateJobs,
+}
+
+impl FromRef<AppState> for db::Db {
+    fn from_ref(state: &AppState) -> Self {
+        state.db.clone()
+    }
+}
+
+impl FromRef<AppState> for backends::GoldenTemplateJobs {
+    fn from_ref(state: &AppState) -> Self {
+        state.golden_template_jobs.clone()
+    }
+}
+
 pub(crate) fn router(db: db::Db) -> Router {
+    let state = AppState {
+        db,
+        golden_template_jobs: backends::GoldenTemplateJobs::new(),
+    };
     Router::new()
         .route("/api/health", get(health::health))
         .route(
@@ -32,9 +60,13 @@ pub(crate) fn router(db: db::Db) -> Router {
             get(backends::list_backends).post(backends::create_backend),
         )
         .route("/api/backends/{id}", delete(backends::delete_backend))
+        .route(
+            "/api/backends/{id}/golden-template",
+            get(backends::get_golden_template),
+        )
         .route("/api/entries", get(entries::list_entries))
         .route("/api/builds", get(builds::list_builds))
         .route("/api/nodes", get(nodes::list_nodes))
         .fallback(static_handler)
-        .with_state(db)
+        .with_state(state)
 }

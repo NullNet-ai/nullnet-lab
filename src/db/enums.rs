@@ -52,3 +52,10 @@ text_enum!(BuildStatus {
     Success => "success",
     Failed => "failed",
 });
+
+text_enum!(GoldenTemplateStatus {
+    Pending => "pending",
+    Provisioning => "provisioning",
+    Ready => "ready",
+    Failed => "failed",
+});

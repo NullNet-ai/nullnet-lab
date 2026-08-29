@@ -26,7 +26,11 @@ RUN cargo build --release
 ### --- Stage 2: minimal runtime --- ###
 FROM debian:bookworm-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+# genisoimage: builds the NoCloud cidata ISO the golden-template job uploads
+# to Proxmox (see backend::proxmox::golden_template) — Proxmox's own upload
+# API has no way to accept a cloud-init snippet directly.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates genisoimage \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/target/release/nullnet-lab /usr/local/bin/nullnet-lab

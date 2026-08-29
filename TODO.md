@@ -224,10 +224,169 @@ just no longer the opening screen.
       `tests/proxmox-backend-scenarios.md` §3–5.
 - [ ] Node lifecycle: create/destroy node, deploy artifact to node,
       lifecycle control, revoke node access.
-- [ ] Implement the Proxmox side of the above against a manually-prepared
-      placeholder VM template (golden-image automation itself is an open
-      question, not scheduled — see README.md) — clone, boot, cloud-init
-      IP/hostname/SSH key injection.
+- [ ] Implement the Proxmox side of the above — clone from the golden
+      template below, boot, cloud-init IP/hostname/SSH key injection.
+- [x] **Golden template automation — implemented and verified end-to-end**
+      (2026-08-28). New
+      `golden_templates` table (one row per backend: `status` — pending/
+      provisioning/ready/failed — `vmid`, an append-only step `log`,
+      `error_message`); `api::backends::create_backend` spawns the
+      provisioning job in the background right after a backend is added,
+      never blocking the add-backend request itself. `GET
+      /api/backends/{id}/golden-template` (new) is what the UI polls —
+      `GoldenTemplateStatusCell` shows the live status badge, step log, and
+      failure reason, `AddBackendForm` gained the static IP/gateway fields
+      the job needs (see below).
+      `Backend` gained `provision_golden_template(&self, db, template_id)`,
+      mirroring `Builder::build`'s "update the DB row as you go" shape.
+      `backend::proxmox::golden_template` implements it entirely through
+      the Proxmox REST API (no SSH to the Proxmox host needed, so this
+      works the same for a real customer's box as it did against the lab's)
+      — verified live, piece by piece, against the real box: `download-url`
+      fetches the Debian 12 `genericcloud` cloud image (the plain `generic`
+      flavor lacks `qemu-guest-agent` — confirmed by mounting it read-only
+      with `qemu-nbd`), `import-from` attaches it as the new VM's disk.
+      Proxmox's `upload` endpoint only accepts `content=import|iso|vztmpl`
+      — no way to upload a custom cloud-init snippet — so instead of
+      Proxmox's native cloud-init drive, a hand-built NoCloud `cidata` ISO
+      (`user-data`/`meta-data`/`network-config`, built with `genisoimage`,
+      now bundled in both Dockerfiles) is uploaded as a plain ISO and
+      attached as a second cdrom; cloud-init finds it there the same way.
+      The provisioning VM defaults to plain DHCP (same as Proxmox's own
+      cloud-init behavior when `ipconfig0` is omitted — confirmed against
+      community docs, not assumed); `ProxmoxConfig` gained an optional
+      `golden_template: {ip_cidr, gateway, dns?}` override for a backend
+      whose network doesn't actually support DHCP (this lab's bridge is one
+      such case — see the open issue below). *(Corrected 2026-08-28: this
+      was originally a hard-required field with no DHCP fallback at all —
+      research into how the wider Proxmox community builds these templates
+      turned up that DHCP-by-default is the actual norm, so the mandatory
+      static IP was backwards from standard practice and has been loosened
+      back to an override.)* Success/failure is determined by one signal (see
+      the module's doc comment): the cidata script starts with `set -e` and
+      ends with `poweroff`, so a failing step (most likely the network issue
+      below) leaves the VM running until the job's own ~20-minute timeout
+      force-stops it and reports failure — there's no in-band way to read a
+      partial error out of a VM with no SSH key and no guest agent yet.
+      Before templating, the one-off cidata drive is detached and replaced
+      with a blank Proxmox-managed cloud-init drive (and `ipconfig0`
+      cleared) so future clones set their own IP/hostname/key the normal
+      way instead of inheriting this job's throwaway address.
+      **Network root cause found and fixed (2026-08-28)**: a provisioned
+      VM's outbound TCP connections used to hang indefinitely (`0%
+      [Connecting to deb.debian.org]`, confirmed live via the QEMU serial
+      socket) even with a working static IP/gateway/DNS — this superseded an
+      earlier, wrong guess about upstream MAC/client-isolation filtering.
+      Real cause: `vmbr0` on the lab box had zero bridge ports.
+      NetworkManager was installed alongside Proxmox's usual ifupdown2
+      networking with `[ifupdown] managed=true` in `NetworkManager.conf`, so
+      it auto-created and activated its own DHCP profile directly on
+      `enp3s0` (the bridge's only physical port) — pulling `enp3s0` out of
+      `vmbr0` entirely. The Proxmox host still had full internet access only
+      because `enp3s0` held its own NM-DHCP'd address directly, bypassing
+      the broken bridge — exactly why every *host-side* API call had always
+      worked while anything inside a guest VM attached to `vmbr0` had
+      nowhere to send a packet. Fixed by unmanaging `enp3s0` in
+      NetworkManager (`/etc/NetworkManager/conf.d/99-unmanage-enp3s0.conf`)
+      and rebooting the box (an earlier attempt to fix this live via
+      `nmcli`/`ifreload -a` knocked the host off the network entirely before
+      the bridge could take `enp3s0` back over — a clean reboot avoided that
+      race and let ifupdown2 claim it from a cold start instead); confirmed
+      after reboot that `brctl show vmbr0` lists `enp3s0` as a real port and
+      the host's route table collapsed back to one clean default route.
+      **First real end-to-end run, same day, after the network fix**:
+      registered a real backend against the live box (no static IP override
+      — exercising the new DHCP-default path) and watched
+      `golden_templates` go `pending → provisioning → ready` for real, VMID
+      102, in about a minute of install time. Independently confirmed
+      against the raw Proxmox API afterward (not just our own status
+      endpoint): `template: 1`, disk renamed to `local-lvm:base-102-disk-1`
+      (Proxmox's own template-conversion naming), `ide2` correctly swapped
+      to a blank `local-lvm:vm-102-cloudinit`, no leftover `ipconfig0`. This
+      run also caught two real bugs no amount of unit testing or manual
+      curl-based testing had exposed, since this was the first time the
+      actual shipped Rust code had ever run against a live Proxmox instance
+      end-to-end: (1) `backend::proxmox::golden_template`'s HTTP helpers
+      built request URLs as `{api_url}{path}` with no `/api2/json` prefix
+      (every request 500'd at the very first step) — `status()` in `mod.rs`
+      had the prefix right, `golden_template.rs` never did; fixed with a
+      shared `api_path()` helper used by all of `api_get`/`api_post`/
+      `api_put`/`api_delete`/`api_upload`. (2) confirmed (not a bug, a real
+      environment gap) that `genisoimage` must be present on whatever
+      machine actually runs the nullnet-lab binary, not the Proxmox host —
+      already bundled in both Dockerfiles, just missing from this ad hoc
+      dev-machine run until installed for the test.
+- [x] **Narrowed the job's required Proxmox permissions** (2026-08-28, found
+      immediately after the verified run above by deploying to Docker and
+      registering the same box with a deliberately scoped-down token for
+      real use). Hit `403 Permission check failed (/storage/local,
+      Datastore.Allocate)` at the very first provisioning step: the image
+      storage's "import" content type wasn't enabled, and the job used to
+      try enabling it itself via `PUT /storage/{storage}` — which needs
+      `Datastore.Allocate`, a real storage-*configuration* permission well
+      beyond what creating/importing/booting a VM should ever require of a
+      token. Fixed: `ensure_import_content` → `check_import_content_enabled`
+      now only reads the storage's current content types and fails with a
+      one-time manual fix (enable "Import" once in Datacenter → Storage →
+      `<storage>` → Edit → Content) instead of silently requesting broader
+      access than it needs. See `tests/proxmox-backend-scenarios.md` §6.5.
+- [x] **Deleting a backend now cancels its in-flight golden-template job and
+      tears down what it built so far — including an already-`ready`
+      template** (2026-08-28, verified live end-to-end after two real bugs
+      surfaced and got fixed along the way). Previously `DELETE
+      /api/backends/{id}` had no idea a background provisioning task even
+      existed — it would keep running against a backend with no DB row left
+      to report into, and any VM/template it had created on Proxmox would
+      be orphaned there with nothing left in nullnet-lab to show it exists
+      (the user caught this for real: deleting a backend with a `ready`
+      template left the VM sitting on the box). Fixed in three parts:
+      `api::backends::GoldenTemplateJobs` tracks each backend's task by its
+      `AbortHandle` (registered on spawn, self-removed by the task on
+      normal completion) so `delete_backend` can abort a still-running one;
+      `Backend::cleanup_golden_template(vmid)` is then called for *any*
+      recorded `vmid` regardless of the job's final status — `ready` (a
+      real converted template), `provisioning`/`pending` (just aborted), or
+      `failed` after a `vmid` was allocated all leave something worth
+      destroying, decided purely by "was a vmid ever recorded" (needed
+      moving `golden_template::provision`'s `set_vmid` write to right after
+      allocation instead of only at success). Wired via axum's `FromRef`
+      substate (`api::AppState`) so every other handler's `State<db::Db>`
+      stays unchanged.
+      **Live-verified against the real box** with a fresh throwaway token
+      (created and removed again after) — first attempt still left the VM
+      running: Proxmox flatly refuses `qm destroy` on a running VM ("VM is
+      running - destroy failed"), which the mid-flight-cancellation case
+      always hits (the VM is actively installing packages when cancelled).
+      Fixed by stopping the VM first, best-effort, before destroying it.
+      Re-tested both real scenarios after that fix: deleting a backend while
+      its VM was actively booting/installing → VM confirmed gone from `qm
+      list` afterward; deleting a backend with a genuinely `ready` template
+      → template confirmed gone too. Neither run touched any of the box's
+      other pre-existing VMs.
+- [x] **Validated the approach against the wider Proxmox community**
+      (2026-08-28) — researched official docs, forum threads, and other
+      real projects (`libersoft/proxmox-init`, Terraform's `bpg/proxmox`
+      provider) for how people build VMs/templates via the Proxmox API.
+      Confirmed independently (not just our own live testing) that: the
+      REST API genuinely has no snippet-upload endpoint — `bpg/proxmox`
+      itself falls back to SSH/SFTP specifically for snippets and backups
+      for this exact reason — so our hand-built NoCloud `cidata` ISO
+      uploaded as a plain `content=iso` file is the standard workaround, not
+      a one-off hack; `import-from` is the current recommended one-step
+      disk-import method (matches ours); and neither Debian's nor Ubuntu's
+      cloud images ship `qemu-guest-agent` pre-installed, so switching the
+      golden template's base distro would not unlock earlier agent-based
+      success detection — the `set -e`/`poweroff`-as-signal design is
+      necessary regardless of distro choice. Found and fixed one real gap:
+      our code required a static IP/gateway unconditionally, but Proxmox's
+      own cloud-init defaults to DHCP whenever `ipconfig0` is omitted — the
+      mandatory field was backwards from community norm, so
+      `golden_template` is optional again (DHCP unless overridden). Also
+      found and guarded against a documented gotcha: Proxmox scans an
+      attached cloud-init ISO's filename for the substring "cloudinit" and
+      tries to regenerate it on boot, discarding custom data — added a test
+      asserting our filename (`nullnet-lab-golden-cidata-<vmid>.iso`) never
+      contains that substring, so this stays true on purpose.
 
 ## Phase 6 — Entry deployment orchestration
 - [ ] Generate/template each node's `.env` (role-specific: server / proxy /

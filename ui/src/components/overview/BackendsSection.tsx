@@ -5,6 +5,7 @@ import { useFetch } from '../../hooks/useFetch'
 import { AddBackendForm } from '../backends/AddBackendForm'
 import { BackendStatusCell } from '../backends/BackendStatusCell'
 import { DeleteBackendButton } from '../backends/DeleteBackendButton'
+import { GoldenTemplateStatusCell } from '../backends/GoldenTemplateStatusCell'
 import { Card } from '../layout/Card'
 import { Section } from '../layout/Section'
 import { formatGb, formatTimestamp, formatUptime } from '../../lib/format'
@@ -20,10 +21,21 @@ export function BackendsSection() {
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
 
-  const save = async (fields: { name: string; apiUrl: string; node: string; token: string }) => {
+  const save = async (fields: {
+    name: string
+    apiUrl: string
+    node: string
+    token: string
+    goldenIpCidr: string
+    goldenGateway: string
+  }) => {
     setSaving(true)
     setSaveError(null)
     try {
+      const config: Record<string, unknown> = { node: fields.node }
+      if (fields.goldenIpCidr.trim() && fields.goldenGateway.trim()) {
+        config.golden_template = { ip_cidr: fields.goldenIpCidr.trim(), gateway: fields.goldenGateway.trim() }
+      }
       await fetchJson(API.backends, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -32,7 +44,7 @@ export function BackendsSection() {
           kind: 'proxmox',
           api_url: fields.apiUrl,
           credential: fields.token,
-          config: { node: fields.node },
+          config,
         }),
       })
       setAdding(false)
@@ -80,6 +92,10 @@ export function BackendsSection() {
               { header: 'kind', render: (b) => b.kind },
               { header: 'API URL', render: (b) => b.api_url },
               { header: 'status', render: (b) => <BackendStatusCell status={b.status} /> },
+              {
+                header: 'golden template',
+                render: (b) => <GoldenTemplateStatusCell backendId={b.id} />,
+              },
               {
                 header: 'memory',
                 render: (b) =>

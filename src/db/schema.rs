@@ -73,10 +73,24 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    golden_templates (id) {
+        id -> Text,
+        backend_id -> Text,
+        status -> Text,
+        vmid -> Nullable<BigInt>,
+        log -> Text,
+        error_message -> Nullable<Text>,
+        created_at -> BigInt,
+        updated_at -> BigInt,
+    }
+}
+
 diesel::joinable!(entries -> builds (current_build_id));
 diesel::joinable!(nodes -> backends (backend_id));
 diesel::joinable!(nodes -> entries (entry_id));
 diesel::joinable!(secrets -> entries (entry_id));
+diesel::joinable!(golden_templates -> backends (backend_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
     backends,
@@ -85,4 +99,5 @@ diesel::allow_tables_to_appear_in_same_query!(
     nodes,
     secrets,
     builder_config,
+    golden_templates,
 );

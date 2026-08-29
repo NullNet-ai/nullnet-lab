@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -6,6 +9,42 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{self, BackendStatus};
 use crate::{crypto, db};
+
+/// Tracks each backend's in-flight golden-template background task by
+/// `backend_id`, purely so `delete_backend` can cancel it — nothing here
+/// persists, restarting nullnet-lab always starts with an empty registry
+/// (any job still `pending`/`provisioning` after a restart is simply no
+/// longer cancellable this way, same as it would be un-resumable either).
+/// A plain `std::sync::Mutex` is enough: every operation is a quick
+/// map insert/remove, never held across an `.await`.
+#[derive(Clone, Default)]
+pub(crate) struct GoldenTemplateJobs {
+    handles: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+}
+
+impl GoldenTemplateJobs {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn register(&self, backend_id: String, handle: tokio::task::AbortHandle) {
+        self.handles.lock().unwrap().insert(backend_id, handle);
+    }
+
+    fn remove(&self, backend_id: &str) {
+        self.handles.lock().unwrap().remove(backend_id);
+    }
+
+    /// Aborts this backend's job if one is still running, and forgets it
+    /// either way. A no-op if the job already finished (naturally removed
+    /// itself) or never existed — `delete_backend` calls this unconditionally
+    /// rather than checking first.
+    fn abort(&self, backend_id: &str) {
+        if let Some(handle) = self.handles.lock().unwrap().remove(backend_id) {
+            handle.abort();
+        }
+    }
+}
 
 /// Public view of a `Backend` row. Deliberately excludes `credential_enc`
 /// and the raw `config` string — that's an encrypted secret and must never
@@ -76,6 +115,7 @@ pub(crate) struct CreateBackendRequest {
 /// per-name uniqueness constraint doesn't catch it at all.
 pub(crate) async fn create_backend(
     State(db): State<db::Db>,
+    State(jobs): State<GoldenTemplateJobs>,
     Json(body): Json<CreateBackendRequest>,
 ) -> impl IntoResponse {
     // Normalized once here (not just inside `target_key`) so the stored
@@ -132,13 +172,106 @@ pub(crate) async fn create_backend(
             .into_response();
     }
 
-    match db
+    let row = match db
         .backends()
         .create(&body.name, &body.kind, &api_url, &body.credential, &config)
         .await
     {
-        Ok(row) => (StatusCode::CREATED, Json(BackendView::new(row, status))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Ok(row) => row,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    spawn_golden_template_job(
+        db,
+        jobs,
+        row.id.clone(),
+        body.kind,
+        api_url,
+        body.credential,
+        config,
+    );
+
+    (StatusCode::CREATED, Json(BackendView::new(row, status))).into_response()
+}
+
+/// Kicks off golden-template provisioning in the background right after a
+/// backend is added — never on the request that adds it, since a real run
+/// (image download + a full package-install boot) can take many minutes.
+/// The `golden_templates` row this creates is what `GET
+/// /api/backends/{id}/golden-template` polls; failing to even create that
+/// row is logged (via the returned error, swallowed here) rather than
+/// failing backend creation itself — the backend is real and usable either
+/// way, this is a follow-on convenience.
+///
+/// Registers the spawned task's `AbortHandle` in `jobs` under `backend_id`
+/// so `delete_backend` can cancel it later if the backend is removed while
+/// this is still running; the task removes its own entry again once it's
+/// done on its own (success or failure) so the registry never accumulates
+/// finished jobs. If it's cancelled instead, `delete_backend` removes the
+/// entry itself as part of aborting it — either way nothing leaks.
+fn spawn_golden_template_job(
+    db: db::Db,
+    jobs: GoldenTemplateJobs,
+    backend_id: String,
+    kind: String,
+    api_url: String,
+    credential: String,
+    config: String,
+) {
+    let jobs_for_task = jobs.clone();
+    let backend_id_for_task = backend_id.clone();
+    let handle = tokio::spawn(async move {
+        run_golden_template_job(
+            &db,
+            &backend_id_for_task,
+            &kind,
+            &api_url,
+            &credential,
+            &config,
+        )
+        .await;
+        jobs_for_task.remove(&backend_id_for_task);
+    });
+    jobs.register(backend_id, handle.abort_handle());
+}
+
+async fn run_golden_template_job(
+    db: &db::Db,
+    backend_id: &str,
+    kind: &str,
+    api_url: &str,
+    credential: &str,
+    config: &str,
+) {
+    let template = match db.golden_templates().create(backend_id).await {
+        Ok(t) => t,
+        Err(_) => return, // no row to report against; nothing more we can do
+    };
+
+    let adapter = match backend::from_kind(kind, api_url, credential, config) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = db
+                .golden_templates()
+                .set_status(
+                    &template.id,
+                    db::enums::GoldenTemplateStatus::Failed,
+                    Some(&e.to_string()),
+                )
+                .await;
+            return;
+        }
+    };
+
+    if let Err(e) = adapter.provision_golden_template(db, &template.id).await {
+        let _ = db
+            .golden_templates()
+            .set_status(
+                &template.id,
+                db::enums::GoldenTemplateStatus::Failed,
+                Some(&e.to_string()),
+            )
+            .await;
     }
 }
 
@@ -148,13 +281,14 @@ pub(crate) async fn create_backend(
 /// it, rather than making the operator deal with them first).
 pub(crate) async fn delete_backend(
     State(db): State<db::Db>,
+    State(jobs): State<GoldenTemplateJobs>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match db.backends().get(&id).await {
-        Ok(Some(_)) => {}
+    let row = match db.backends().get(&id).await {
+        Ok(Some(row)) => row,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    }
+    };
 
     let node_count = match db.nodes().count_by_backend(&id).await {
         Ok(n) => n,
@@ -164,8 +298,87 @@ pub(crate) async fn delete_backend(
         return (StatusCode::CONFLICT, message).into_response();
     }
 
+    // Cancel a still-running golden-template job (if any) and, either way,
+    // best-effort tear down whatever it built on the real backend — a
+    // finished `ready` template is just as real an artifact there as a
+    // half-built `provisioning` VM, and deleting the backend means
+    // nullnet-lab has no further business managing either: left alone,
+    // it'd be an orphaned VM/template on Proxmox with nothing left in
+    // nullnet-lab to even show it exists.
+    jobs.abort(&id);
+    cleanup_golden_template_resources(&db, &row).await;
+
     match db.backends().delete(&id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// Tears down whatever `backend`'s golden-template job created on the real
+/// backend, regardless of what state that job ended up in — `ready` (a real
+/// converted template), `provisioning`/`pending` (cancelled mid-flight, see
+/// `jobs.abort` above), or `failed` after a `vmid` was already allocated all
+/// leave something worth destroying, decided purely by whether a `vmid` was
+/// ever recorded (see `golden_template::provision`'s early `set_vmid`) — not
+/// by status. Best-effort throughout via `Backend::cleanup_golden_template`:
+/// "nothing there yet", "already gone", and "a real running template" are
+/// all handled the same way. The `golden_templates` row itself needs no
+/// update — deleting the backend cascades it away next.
+async fn cleanup_golden_template_resources(db: &db::Db, backend: &db::models::Backend) {
+    let Ok(Some(template)) = db.golden_templates().get_by_backend(&backend.id).await else {
+        return;
+    };
+    let Some(vmid) = template.vmid else {
+        return;
+    };
+    let Ok(credential) = crypto::cipher().decrypt(&backend.credential_enc) else {
+        return;
+    };
+    let Ok(adapter) = backend::from_kind(
+        &backend.kind,
+        &backend.api_url,
+        &credential,
+        &backend.config,
+    ) else {
+        return;
+    };
+    adapter.cleanup_golden_template(vmid).await;
+}
+
+/// Public view of a `golden_templates` row — status, step log, and (only
+/// once failed) the reason, polled by the UI while a backend's template is
+/// being provisioned.
+#[derive(Serialize)]
+pub(crate) struct GoldenTemplateView {
+    status: String,
+    vmid: Option<i64>,
+    log: String,
+    error_message: Option<String>,
+    updated_at: i64,
+}
+
+impl From<db::models::GoldenTemplate> for GoldenTemplateView {
+    fn from(t: db::models::GoldenTemplate) -> Self {
+        Self {
+            status: t.status,
+            vmid: t.vmid,
+            log: t.log,
+            error_message: t.error_message,
+            updated_at: t.updated_at,
+        }
+    }
+}
+
+/// `404` means no golden-template job was ever started for this backend
+/// (e.g. it predates this feature) — distinct from a job that exists and is
+/// simply still `pending`/`provisioning`.
+pub(crate) async fn get_golden_template(
+    State(db): State<db::Db>,
+    Path(backend_id): Path<String>,
+) -> impl IntoResponse {
+    match db.golden_templates().get_by_backend(&backend_id).await {
+        Ok(Some(row)) => Json(GoldenTemplateView::from(row)).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
