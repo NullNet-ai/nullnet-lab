@@ -80,17 +80,30 @@ export type GoldenTemplate = {
   updated_at: number
 }
 
+/** `entries.deploy_status` row status — see `db::enums::DeployStatus`.
+ * `null` means a deploy has never been triggered for this Entry. */
+export type DeployStatusValue = 'deploying' | 'success' | 'failed'
+
 export type Entry = {
   id: string
   name: string
   current_build_id: string | null
   created_at: number
   updated_at: number
+  deploy_status: DeployStatusValue | null
+  deploy_log: string
+  deploy_error: string | null
+  deployed_at: number | null
 }
 
 /** Body for `POST /api/entries`. */
 export type CreateEntryRequest = {
   name: string
+}
+
+/** Body for `POST /api/entries/{id}/build`. */
+export type TriggerBuildRequest = {
+  git_ref: string
 }
 
 export type Build = {
@@ -138,3 +151,8 @@ export type CreateNodeRequest = {
 
 /** Body for `POST /api/nodes/{id}/power`. */
 export type NodePowerAction = 'start' | 'stop' | 'restart'
+
+/** Body for `PATCH /api/nodes/{id}/entry`. `entry_id: null` unassigns. */
+export type AssignNodeRequest = {
+  entry_id: string | null
+}

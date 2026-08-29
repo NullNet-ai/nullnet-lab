@@ -15,7 +15,7 @@ mod nodes;
 
 use axum::Router;
 use axum::extract::FromRef;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 
 use crate::db;
 use crate::static_files::static_handler;
@@ -83,6 +83,7 @@ pub(crate) fn router(db: db::Db) -> Router {
         )
         .route("/api/nodes/{id}", delete(nodes::delete_node))
         .route("/api/nodes/{id}/power", post(nodes::set_node_power))
+        .route("/api/nodes/{id}/entry", patch(nodes::assign_node_entry))
         .fallback(static_handler)
         .with_state(state)
 }
