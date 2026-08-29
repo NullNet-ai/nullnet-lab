@@ -222,9 +222,9 @@ just no longer the opening screen.
       live by inserting a real node row directly and confirming the delete
       is refused, then succeeds once the node is removed. See
       `tests/proxmox-backend-scenarios.md` §3–5.
-- [x] **Node lifecycle: create/destroy, start/stop/restart — implemented,
-      not yet live-verified** (2026-08-28, `phase-5-node-lifecycle` branch).
-      Deliberately scoped to VM-level lifecycle only: deploying/running an
+- [x] **Node lifecycle: create/destroy, start/stop/restart — implemented
+      and verified end-to-end** (2026-08-28/29, `phase-5-node-lifecycle`
+      branch). Deliberately scoped to VM-level lifecycle only: deploying/running an
       actual nullnet build on a node is Phase 6's job once a node exists,
       not this slice's. `nodes` gained `ssh_public_key`/`ssh_private_key_enc`
       (AES-GCM at rest, same convention as `backends.credential_enc`) and a
@@ -260,8 +260,24 @@ just no longer the opening screen.
       provisioning (no dedicated per-node status endpoint needed, unlike
       the golden template's, since `list_nodes` already returns everything
       a row needs). Unit-tested (guest-agent response parsing, keypair
-      generation) but **not yet run against the real Proxmox box** — that's
-      this branch's next step before merging.
+      generation, NIC-MAC matching) and **live-verified end-to-end against
+      the real box** — create (clone → boot → real DHCP-leased IP,
+      independently confirmed via `qm guest exec`/`ip a`, not just the
+      app's own report), start/stop/restart, delete-when-running, and
+      delete-mid-provisioning-cancellation all exercised for real, plus the
+      existing "can't delete a backend with a node on it" guard re-checked
+      with an actual node in place. Caught and fixed four more real bugs in
+      the process — see `tests/proxmox-backend-scenarios.md` §7 for the
+      full list: a stale-`stopped` race in the golden template's own
+      `wait_for_poweroff` (pre-existing, only surfaced now because this was
+      the first time `provision()` ran again after the earlier refactor),
+      a destroy-right-after-stop race needing a short retry, Proxmox's
+      `sshkeys` parameter needing *double* percent-encoding, and a cloned
+      node's real NIC being indistinguishable from its own `docker0`
+      bridge by name alone (fixed by matching on MAC) combined with
+      Proxmox's auto-generated cloud-init drive not defaulting to DHCP the
+      way the golden template's own hand-built cidata ISO does (fixed by
+      setting `ipconfig0=ip=dhcp` explicitly on every clone).
 - [x] **Golden template automation — implemented and verified end-to-end**
       (2026-08-28). New
       `golden_templates` table (one row per backend: `status` — pending/
