@@ -331,28 +331,38 @@ just no longer the opening screen.
       `<storage>` → Edit → Content) instead of silently requesting broader
       access than it needs. See `tests/proxmox-backend-scenarios.md` §6.5.
 - [x] **Deleting a backend now cancels its in-flight golden-template job and
-      tears down what it built so far** (2026-08-28). Previously
-      `DELETE /api/backends/{id}` had no idea a background provisioning task
-      even existed — it would keep running against a backend that no longer
-      has a DB row to report into, and any VM it had already created on
-      Proxmox would be orphaned there with nothing left in nullnet-lab to
-      show it exists. Fixed: `api::backends::GoldenTemplateJobs` tracks each
-      backend's task by its `AbortHandle` (registered on spawn, self-removed
-      by the task on normal completion); `delete_backend` now aborts it
-      first, then — if the `golden_templates` row was still `pending`/
-      `provisioning` and has a `vmid` — calls the new
-      `Backend::cleanup_golden_template(vmid)` to destroy that VM (`purge=1`)
-      and any cidata ISO uploaded for it, best-effort throughout. Required
+      tears down what it built so far — including an already-`ready`
+      template** (2026-08-28, verified live end-to-end after two real bugs
+      surfaced and got fixed along the way). Previously `DELETE
+      /api/backends/{id}` had no idea a background provisioning task even
+      existed — it would keep running against a backend with no DB row left
+      to report into, and any VM/template it had created on Proxmox would
+      be orphaned there with nothing left in nullnet-lab to show it exists
+      (the user caught this for real: deleting a backend with a `ready`
+      template left the VM sitting on the box). Fixed in three parts:
+      `api::backends::GoldenTemplateJobs` tracks each backend's task by its
+      `AbortHandle` (registered on spawn, self-removed by the task on
+      normal completion) so `delete_backend` can abort a still-running one;
+      `Backend::cleanup_golden_template(vmid)` is then called for *any*
+      recorded `vmid` regardless of the job's final status — `ready` (a
+      real converted template), `provisioning`/`pending` (just aborted), or
+      `failed` after a `vmid` was allocated all leave something worth
+      destroying, decided purely by "was a vmid ever recorded" (needed
       moving `golden_template::provision`'s `set_vmid` write to right after
-      the VMID is allocated instead of only at success, so a cancelled job
-      mid-flight always leaves the DB row pointing at whatever it actually
-      created. Wired via axum's `FromRef`-based substate (`api::AppState`)
-      so every other handler's `State<db::Db>` stays unchanged. Unit-tested
-      (`is_in_flight`, mirroring the existing `check_deletable` pattern);
-      not live-verified against the real box this time — the test API token
-      used throughout this phase was replaced with a real scoped-down one
-      partway through, so re-verifying end-to-end needs either that new
-      token or a fresh throwaway one.
+      allocation instead of only at success). Wired via axum's `FromRef`
+      substate (`api::AppState`) so every other handler's `State<db::Db>`
+      stays unchanged.
+      **Live-verified against the real box** with a fresh throwaway token
+      (created and removed again after) — first attempt still left the VM
+      running: Proxmox flatly refuses `qm destroy` on a running VM ("VM is
+      running - destroy failed"), which the mid-flight-cancellation case
+      always hits (the VM is actively installing packages when cancelled).
+      Fixed by stopping the VM first, best-effort, before destroying it.
+      Re-tested both real scenarios after that fix: deleting a backend while
+      its VM was actively booting/installing → VM confirmed gone from `qm
+      list` afterward; deleting a backend with a genuinely `ready` template
+      → template confirmed gone too. Neither run touched any of the box's
+      other pre-existing VMs.
 - [x] **Validated the approach against the wider Proxmox community**
       (2026-08-28) — researched official docs, forum threads, and other
       real projects (`libersoft/proxmox-init`, Terraform's `bpg/proxmox`
