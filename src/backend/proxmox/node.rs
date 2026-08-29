@@ -23,7 +23,7 @@ use super::api::{DEFAULT_TASK_TIMEOUT, api_get, api_post, next_vmid, run_and_wai
 use crate::backend::{NodePowerAction, ssh_key};
 use crate::crypto;
 use crate::db::Db;
-use crate::db::enums::NodeStatus;
+use crate::db::enums::{NodeStatus, active_status_for};
 
 /// Full clone (independent disk, not a linked clone tied to the template's
 /// own storage) can take a while for a several-GB disk — generous, same
@@ -48,7 +48,7 @@ pub(super) async fn provision(
         })?;
 
     db.nodes()
-        .set_status(node_id, NodeStatus::Provisioning, None)
+        .set_status(node_id, NodeStatus::Preparing, None)
         .await?;
 
     log(db, node_id, "looking up this backend's golden template").await;
@@ -99,7 +99,7 @@ pub(super) async fn provision(
     db.nodes().set_ip(node_id, &ip).await?;
 
     db.nodes()
-        .set_status(node_id, NodeStatus::Running, None)
+        .set_status(node_id, active_status_for(node.entry_id.as_deref()), None)
         .await?;
     log(db, node_id, &format!("node is up at {ip}")).await;
     Ok(())

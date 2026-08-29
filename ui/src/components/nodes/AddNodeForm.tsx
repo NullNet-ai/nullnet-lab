@@ -7,47 +7,42 @@ type Props = {
   saving: boolean
   error: string | null
   onCancel: () => void
-  onSave: (fields: { entryId: string; backendId: string; name: string; role: string }) => void
+  onSave: (fields: {
+    entryId: string
+    backendId: string
+    name: string
+    runsServer: boolean
+    runsProxy: boolean
+  }) => void
 }
-
-const ROLES = ['server', 'proxy', 'client'] as const
 
 /** Clones a node off the chosen backend's golden template. The backend
  * itself validates the golden template is `ready` (409 if not) — this form
  * doesn't pre-filter the backend list down to only-ready ones, since the
- * error from a real attempt is just as clear and avoids a second query. */
+ * error from a real attempt is just as clear and avoids a second query.
+ *
+ * Entry is optional: a node is a resource pooled on a backend first, not
+ * owned by an Entry from creation — leaving it unset adds the node to the
+ * pool `idle`. Server/proxy are independent checkboxes, not a single role
+ * pick — a node can run both at once; every node also always runs
+ * nullnet-client, which is implied and not a choice here. */
 export function AddNodeForm({ entries, backends, saving, error, onCancel, onSave }: Props) {
   const [entryId, setEntryId] = useState('')
   const [backendId, setBackendId] = useState('')
   const [name, setName] = useState('')
-  const [role, setRole] = useState<string>(ROLES[0])
+  const [runsServer, setRunsServer] = useState(false)
+  const [runsProxy, setRunsProxy] = useState(false)
 
-  const canSave = entryId && backendId && name.trim() && !saving
+  const canSave = backendId && name.trim() && !saving
 
   return (
     <form
       className="space-y-3"
       onSubmit={(e) => {
         e.preventDefault()
-        if (canSave) onSave({ entryId, backendId, name, role })
+        if (canSave) onSave({ entryId, backendId, name, runsServer, runsProxy })
       }}
     >
-      <label className="block">
-        <span className="mb-1 block text-sm text-slate-400">entry</span>
-        <select
-          value={entryId}
-          onChange={(e) => setEntryId(e.target.value)}
-          className={selectClass}
-        >
-          <option value="">select an entry…</option>
-          {entries.map((entry) => (
-            <option key={entry.id} value={entry.id}>
-              {entry.name}
-            </option>
-          ))}
-        </select>
-      </label>
-
       <label className="block">
         <span className="mb-1 block text-sm text-slate-400">backend</span>
         <select
@@ -65,11 +60,18 @@ export function AddNodeForm({ entries, backends, saving, error, onCancel, onSave
       </label>
 
       <label className="block">
-        <span className="mb-1 block text-sm text-slate-400">role</span>
-        <select value={role} onChange={(e) => setRole(e.target.value)} className={selectClass}>
-          {ROLES.map((r) => (
-            <option key={r} value={r}>
-              {r}
+        <span className="mb-1 block text-sm text-slate-400">
+          entry <span className="text-slate-600">(optional — leave unassigned for now)</span>
+        </span>
+        <select
+          value={entryId}
+          onChange={(e) => setEntryId(e.target.value)}
+          className={selectClass}
+        >
+          <option value="">— unassigned —</option>
+          {entries.map((entry) => (
+            <option key={entry.id} value={entry.id}>
+              {entry.name}
             </option>
           ))}
         </select>
@@ -84,6 +86,29 @@ export function AddNodeForm({ entries, backends, saving, error, onCancel, onSave
           className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 placeholder:text-slate-600 focus:border-slate-500 focus:outline-none"
         />
       </label>
+
+      <div>
+        <span className="mb-1 block text-sm text-slate-400">roles</span>
+        <div className="flex items-center gap-4 text-slate-200">
+          <label className="flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={runsServer}
+              onChange={(e) => setRunsServer(e.target.checked)}
+            />
+            server
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={runsProxy}
+              onChange={(e) => setRunsProxy(e.target.checked)}
+            />
+            proxy
+          </label>
+          <span className="text-slate-500">+ client (always)</span>
+        </div>
+      </div>
 
       <div className="flex gap-2 pt-1">
         <button

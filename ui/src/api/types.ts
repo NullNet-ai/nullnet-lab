@@ -104,12 +104,18 @@ export type Build = {
   error_message: string | null
 }
 
+/** `entry_id` is `null` until assigned — a node is a resource pooled on a
+ * backend first, not owned by an Entry from creation. `runs_server`/
+ * `runs_proxy` are independent, not mutually exclusive (a node can run
+ * both); every node also always runs nullnet-client, which is universal
+ * and isn't its own field. */
 export type Node = {
   id: string
   backend_id: string
-  entry_id: string
+  entry_id: string | null
   name: string
-  role: string
+  runs_server: boolean
+  runs_proxy: boolean
   status: string
   remote_ref: string | null
   ip: string | null
@@ -120,12 +126,14 @@ export type Node = {
   updated_at: number
 }
 
-/** Body for `POST /api/nodes`. */
+/** Body for `POST /api/nodes`. `entry_id` is optional — leave it out to add
+ * the node to the backend's pool unassigned. */
 export type CreateNodeRequest = {
-  entry_id: string
+  entry_id?: string
   backend_id: string
   name: string
-  role: string
+  runs_server: boolean
+  runs_proxy: boolean
 }
 
 /** Body for `POST /api/nodes/{id}/power`. */

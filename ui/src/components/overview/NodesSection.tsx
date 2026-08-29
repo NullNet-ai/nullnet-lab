@@ -11,7 +11,16 @@ import { Section } from '../layout/Section'
 import { formatTimestamp } from '../../lib/format'
 import { ResourceTable } from './ResourceTable'
 
-const ACTIVE_STATUSES = new Set(['pending', 'provisioning'])
+const ACTIVE_STATUSES = new Set(['preparing'])
+
+/** Every node always runs nullnet-client too — that's universal, not a
+ * choice, so it's shown unconditionally rather than stored per-node. */
+function rolesLabel(n: Node): string {
+  const roles = ['client']
+  if (n.runs_server) roles.push('server')
+  if (n.runs_proxy) roles.push('proxy')
+  return roles.join(', ')
+}
 
 export function NodesSection() {
   const { data, error, loading, reload } = useFetch<Node[]>(API.nodes)
@@ -23,8 +32,8 @@ export function NodesSection() {
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   // Nodes provision in the background (see api::nodes::spawn_node_job) —
-  // while any row is still pending/provisioning, poll the whole list every
-  // few seconds so its status/log/IP update live, same as
+  // while any row is still preparing, poll the whole list every few
+  // seconds so its status/log/IP update live, same as
   // `GoldenTemplateStatusCell` does per-backend. Unlike that cell, this
   // needs no dedicated endpoint: `list_nodes` already returns everything a
   // row needs to render.
@@ -44,15 +53,22 @@ export function NodesSection() {
     }
   }, [data, reload])
 
-  const save = async (fields: { entryId: string; backendId: string; name: string; role: string }) => {
+  const save = async (fields: {
+    entryId: string
+    backendId: string
+    name: string
+    runsServer: boolean
+    runsProxy: boolean
+  }) => {
     setSaving(true)
     setSaveError(null)
     try {
       const body: CreateNodeRequest = {
-        entry_id: fields.entryId,
         backend_id: fields.backendId,
         name: fields.name,
-        role: fields.role,
+        runs_server: fields.runsServer,
+        runs_proxy: fields.runsProxy,
+        ...(fields.entryId ? { entry_id: fields.entryId } : {}),
       }
       await fetchJson(API.nodes, {
         method: 'POST',
@@ -67,6 +83,10 @@ export function NodesSection() {
       setSaving(false)
     }
   }
+
+  const backendName = (id: string) => backends?.find((b) => b.id === id)?.name ?? id
+  const entryName = (id: string | null) =>
+    id ? (entries?.find((e) => e.id === id)?.name ?? id) : null
 
   return (
     <div className="space-y-4">
@@ -97,7 +117,12 @@ export function NodesSection() {
             rowKey={(n) => n.id}
             columns={[
               { header: 'name', render: (n) => n.name },
-              { header: 'role', render: (n) => n.role },
+              { header: 'backend', render: (n) => backendName(n.backend_id) },
+              {
+                header: 'entry',
+                render: (n) => entryName(n.entry_id) ?? <span className="text-slate-600">—</span>,
+              },
+              { header: 'roles', render: (n) => rolesLabel(n) },
               { header: 'status', render: (n) => <NodeStatusCell node={n} /> },
               { header: 'IP', render: (n) => n.ip ?? <span className="text-slate-600">—</span> },
               { header: 'power', render: (n) => <NodePowerButtons node={n} onChanged={reload} /> },

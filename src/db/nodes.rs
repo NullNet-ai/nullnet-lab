@@ -6,7 +6,7 @@ use diesel_async::RunQueryDsl;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::enums::{NodeRole, NodeStatus};
+use super::enums::NodeStatus;
 use super::models::{NewNode, Node, NodeUpdate};
 use super::schema::nodes::dsl;
 use super::{AsyncSqlite, now};
@@ -21,12 +21,16 @@ impl NodeRepository {
         Self { conn }
     }
 
+    /// `entry_id` is optional — a node is a resource pooled on a backend
+    /// first, not owned by an Entry from creation; leave it `None` to add
+    /// it to the pool unassigned, or pass one to assign it immediately.
     pub(crate) async fn create(
         &self,
         backend_id: &str,
-        entry_id: &str,
+        entry_id: Option<&str>,
         name: &str,
-        role: NodeRole,
+        runs_server: bool,
+        runs_proxy: bool,
     ) -> anyhow::Result<Node> {
         let id = Uuid::new_v4().to_string();
         let ts = now();
@@ -35,8 +39,9 @@ impl NodeRepository {
             backend_id,
             entry_id,
             name,
-            role: role.as_str(),
-            status: NodeStatus::Pending.as_str(),
+            runs_server,
+            runs_proxy,
+            status: NodeStatus::Preparing.as_str(),
             created_at: ts,
             updated_at: ts,
         };

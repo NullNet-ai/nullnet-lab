@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use super::error::to_response;
 use crate::backend::{self, NodePowerAction};
-use crate::db::enums::NodeRole;
 use crate::{crypto, db};
 
 /// Tracks each node's in-flight provisioning background task by `node_id`,
@@ -56,9 +55,14 @@ impl NodeJobs {
 pub(crate) struct NodeView {
     id: String,
     backend_id: String,
-    entry_id: String,
+    /// `None` until assigned to an Entry — see `db::models::Node::entry_id`.
+    entry_id: Option<String>,
     name: String,
-    role: String,
+    /// Independent, not mutually exclusive — a node can run both. Every
+    /// node also always runs nullnet-client; that's universal and isn't
+    /// its own field.
+    runs_server: bool,
+    runs_proxy: bool,
     status: String,
     remote_ref: Option<String>,
     ip: Option<String>,
@@ -76,7 +80,8 @@ impl From<db::models::Node> for NodeView {
             backend_id: n.backend_id,
             entry_id: n.entry_id,
             name: n.name,
-            role: n.role,
+            runs_server: n.runs_server,
+            runs_proxy: n.runs_proxy,
             status: n.status,
             remote_ref: n.remote_ref,
             ip: n.ip,
@@ -102,17 +107,24 @@ pub(crate) async fn list_nodes(State(db): State<db::Db>) -> impl IntoResponse {
 
 #[derive(Deserialize)]
 pub(crate) struct CreateNodeRequest {
-    entry_id: String,
+    /// Optional — a node is a resource pooled on a backend first, not
+    /// owned by an Entry from creation. Leave unset to add it to the pool
+    /// unassigned (`idle`), or set it to assign immediately (`occupied`).
+    #[serde(default)]
+    entry_id: Option<String>,
     backend_id: String,
     name: String,
-    role: String,
+    #[serde(default)]
+    runs_server: bool,
+    #[serde(default)]
+    runs_proxy: bool,
 }
 
 /// Creates a node and spawns its provisioning job in the background — never
 /// on the request that creates it, same "don't block on a slow job"
 /// convention as `api::backends::create_backend`. Refuses up front (before
-/// even inserting the `pending` row) if the backend has no `ready` golden
-/// template yet, or if the role/entry/backend references don't resolve —
+/// even inserting the `preparing` row) if the backend has no `ready` golden
+/// template yet, or if the entry/backend references don't resolve —
 /// `Backend::provision_node` re-checks the golden template regardless, but
 /// there's no reason to create a row doomed to fail immediately.
 pub(crate) async fn create_node(
@@ -124,20 +136,18 @@ pub(crate) async fn create_node(
     if name.is_empty() {
         return (StatusCode::BAD_REQUEST, "name must not be blank").into_response();
     }
-    let role: NodeRole = match body.role.parse() {
-        Ok(r) => r,
-        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    };
 
     let backend_row = match db.backends().get(&body.backend_id).await {
         Ok(Some(row)) => row,
         Ok(None) => return (StatusCode::BAD_REQUEST, "no such backend").into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    match db.entries().get(&body.entry_id).await {
-        Ok(Some(_)) => {}
-        Ok(None) => return (StatusCode::BAD_REQUEST, "no such entry").into_response(),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    if let Some(entry_id) = &body.entry_id {
+        match db.entries().get(entry_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return (StatusCode::BAD_REQUEST, "no such entry").into_response(),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
     }
     match db.golden_templates().get_by_backend(&backend_row.id).await {
         Ok(Some(t)) if t.status == "ready" => {}
@@ -163,7 +173,13 @@ pub(crate) async fn create_node(
 
     let node = match db
         .nodes()
-        .create(&backend_row.id, &body.entry_id, name, role)
+        .create(
+            &backend_row.id,
+            body.entry_id.as_deref(),
+            name,
+            body.runs_server,
+            body.runs_proxy,
+        )
         .await
     {
         Ok(n) => n,
@@ -307,8 +323,10 @@ pub(crate) async fn set_node_power(
     }
 
     let new_status = match action {
-        NodePowerAction::Start | NodePowerAction::Restart => db::enums::NodeStatus::Running,
-        NodePowerAction::Stop => db::enums::NodeStatus::Stopped,
+        NodePowerAction::Start | NodePowerAction::Restart => {
+            db::enums::active_status_for(row.entry_id.as_deref())
+        }
+        NodePowerAction::Stop => db::enums::NodeStatus::Offline,
     };
     let _ = db.nodes().set_status(&id, new_status, None).await;
     StatusCode::NO_CONTENT.into_response()

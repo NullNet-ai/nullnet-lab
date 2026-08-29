@@ -41,9 +41,10 @@ diesel::table! {
     nodes (id) {
         id -> Text,
         backend_id -> Text,
-        entry_id -> Text,
+        entry_id -> Nullable<Text>,
         name -> Text,
-        role -> Text,
+        runs_server -> Bool,
+        runs_proxy -> Bool,
         status -> Text,
         remote_ref -> Nullable<Text>,
         ip -> Nullable<Text>,

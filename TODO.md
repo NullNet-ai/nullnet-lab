@@ -278,6 +278,42 @@ just no longer the opening screen.
       Proxmox's auto-generated cloud-init drive not defaulting to DHCP the
       way the golden template's own hand-built cidata ISO does (fixed by
       setting `ipconfig0=ip=dhcp` explicitly on every clone).
+- [x] **Decoupled nodes from Entries; reworked status and role** (2026-08-29,
+      found by the user testing the above — they'd assumed a node could be
+      added to a backend without an Entry exising first). `nodes.entry_id`
+      is now nullable (`ON DELETE SET NULL`, not `CASCADE` — a node is a
+      resource pooled on a backend first, not owned by an Entry, so
+      deleting the Entry frees it back to the pool rather than destroying
+      it). `NodeStatus` moves from pending/provisioning/running/stopped/
+      error/destroyed to **preparing/idle/occupied/offline/error** —
+      `idle`/`occupied` are always derived from whether `entry_id` is set
+      (`db::enums::active_status_for`), never tracked as an independent
+      flag that could drift out of sync with it. `role` (a single
+      server|proxy|client value) is replaced by two independent
+      `runs_server`/`runs_proxy` flags — never mutually exclusive, a single
+      node can genuinely run both at once; every node always also runs
+      nullnet-client, which is universal and isn't its own column. Standing
+      topology rule, documented but **not yet enforced anywhere** (a
+      deliberate choice — blocking it at node-assignment time would fight a
+      normal incrementally-built-up topology; the natural place is Phase
+      6's actual deploy trigger, once that exists): an Entry's topology
+      needs at least one node with `runs_server` and at least one with
+      `runs_proxy` among its assigned nodes before it's really deployable.
+      Assigning/reassigning a node to an Entry after creation is
+      deliberately **not** built yet (per the user, not needed until
+      Phase 6's deployment work exists) — for now `entry_id` can only be
+      set at node-creation time. Migration rebuilds the whole `nodes` table
+      (SQLite can't relax a `NOT NULL`/change a FK's `ON DELETE` action in
+      place) with a hand-written data-preserving `INSERT ... SELECT` —
+      covered by a real test (`db::tests::
+      node_rework_migration_preserves_data_from_the_old_role_and_status_shape`)
+      that applies every prior migration, inserts old-shape rows via raw
+      SQL, runs this migration, and checks the mapping — not just a
+      fresh-DB "does it open" check, which would never have exercised the
+      mapping logic at all. That test itself caught a real, wrong assumption
+      in its first draft (that a raw connection wouldn't enforce FK
+      constraints without an explicit `PRAGMA foreign_keys = ON` — this
+      bundled SQLite build does anyway).
 - [x] **Golden template automation — implemented and verified end-to-end**
       (2026-08-28). New
       `golden_templates` table (one row per backend: `status` — pending/
@@ -483,3 +519,11 @@ just no longer the opening screen.
 - [ ] Exact semantics of "remove access to a node."
 - [ ] Backends beyond Proxmox.
 - [ ] Multi-Entry network isolation on a shared backend.
+- [ ] Assign/reassign an existing node to an Entry after creation (today
+      `entry_id` can only be set at node-creation time) — build this
+      alongside Phase 6's deployment work, per the user.
+- [ ] Enforce the node-topology rule (an Entry needs ≥1 `runs_server` node
+      and ≥1 `runs_proxy` node among its assigned nodes) at Phase 6's actual
+      deploy trigger — deliberately not enforced any earlier (e.g. at node
+      assignment), since a topology being momentarily incomplete while it's
+      being built up isn't an error.

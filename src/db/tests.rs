@@ -1,7 +1,7 @@
 use uuid::Uuid;
 
 use super::Db;
-use super::enums::{BuildStatus, NodeRole, NodeStatus};
+use super::enums::BuildStatus;
 use crate::crypto;
 
 fn ensure_cipher_initialized() {
@@ -96,25 +96,36 @@ async fn entry_build_and_node_relationships() {
 
     let node = db
         .nodes()
-        .create(&backend.id, &entry.id, "server-1", NodeRole::Server)
+        .create(&backend.id, Some(&entry.id), "server-1", true, false)
         .await
         .unwrap();
-    assert_eq!(node.status, "pending");
+    assert_eq!(node.status, "preparing");
+    assert!(node.runs_server);
+    assert!(!node.runs_proxy);
 
+    // Occupied, not Idle — computed from `entry_id` being set, per
+    // `active_status_for`, not tracked as a separate flag.
     db.nodes()
-        .set_status(&node.id, NodeStatus::Running, None)
+        .set_status(
+            &node.id,
+            super::enums::active_status_for(node.entry_id.as_deref()),
+            None,
+        )
         .await
         .unwrap();
     db.nodes().set_remote_ref(&node.id, "103").await.unwrap();
     db.nodes().set_ip(&node.id, "10.0.0.5").await.unwrap();
     let nodes = db.nodes().list_by_entry(&entry.id).await.unwrap();
     assert_eq!(nodes.len(), 1);
-    assert_eq!(nodes[0].status, "running");
+    assert_eq!(nodes[0].status, "occupied");
     assert_eq!(nodes[0].ip.as_deref(), Some("10.0.0.5"));
 
-    // ON DELETE CASCADE: deleting the entry removes its nodes.
+    // ON DELETE SET NULL: deleting the entry frees the node back to the
+    // pool instead of destroying it — it's a backend's resource, not the
+    // Entry's.
     db.entries().delete(&entry.id).await.unwrap();
-    assert!(db.nodes().get(&node.id).await.unwrap().is_none());
+    let node = db.nodes().get(&node.id).await.unwrap().unwrap();
+    assert_eq!(node.entry_id, None);
 }
 
 #[tokio::test]
@@ -136,7 +147,7 @@ async fn backend_node_count_reflects_reality_for_delete_guard() {
 
     let node = db
         .nodes()
-        .create(&backend.id, &entry.id, "server-1", NodeRole::Server)
+        .create(&backend.id, Some(&entry.id), "server-1", true, false)
         .await
         .unwrap();
     assert_eq!(db.nodes().count_by_backend(&backend.id).await.unwrap(), 1);
@@ -200,4 +211,96 @@ async fn builder_config_is_unset_then_settable_then_replaceable() {
         db.builder_config().get().await.unwrap().as_deref(),
         Some("local")
     );
+}
+
+/// The "rework nodes assignment and roles" migration rebuilds the whole
+/// `nodes` table with a hand-written `INSERT ... SELECT` mapping old
+/// `role`/`status` values to the new shape — exactly the kind of thing a
+/// "does it open on a fresh DB" test never exercises, since a fresh DB has
+/// no old-shape rows to migrate. This applies every migration except the
+/// last one, inserts a row per old status/role combination via raw SQL
+/// (the current `Node` model only reflects the *new* shape), then applies
+/// the rework migration and checks each row landed exactly where the
+/// migration's own doc comment says it should.
+#[test]
+fn node_rework_migration_preserves_data_from_the_old_role_and_status_shape() {
+    use diesel::migration::MigrationSource;
+    use diesel::prelude::*;
+    use diesel::sql_types::{Bool, Text};
+    use diesel::sqlite::SqliteConnection;
+    use diesel_migrations::MigrationHarness;
+
+    let path =
+        std::env::temp_dir().join(format!("nullnet-lab-migration-test-{}.db", Uuid::new_v4()));
+    let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
+
+    let all_migrations =
+        MigrationSource::<diesel::sqlite::Sqlite>::migrations(&super::MIGRATIONS).unwrap();
+    for _ in 0..all_migrations.len() - 1 {
+        conn.run_next_migration(super::MIGRATIONS).unwrap();
+    }
+
+    // FK targets must actually exist — this bundled SQLite build enforces
+    // `foreign_keys` even on a raw connection that never explicitly turned
+    // it on (confirmed live: without these, the rework migration's own
+    // `nodes_new` insert fails with `FOREIGN KEY constraint failed`).
+    diesel::sql_query(
+        "INSERT INTO backends (id, name, kind, api_url, credential_enc, config, created_at, updated_at) \
+         VALUES ('b1', 'pve', 'proxmox', 'https://pve.local', 'enc', '{}', 0, 0)",
+    )
+    .execute(&mut conn)
+    .unwrap();
+    diesel::sql_query(
+        "INSERT INTO entries (id, name, created_at, updated_at) VALUES ('e1', 'dev', 0, 0)",
+    )
+    .execute(&mut conn)
+    .unwrap();
+
+    // Raw SQL against the pre-rework shape: `role` TEXT NOT NULL, `entry_id`
+    // TEXT NOT NULL.
+    diesel::sql_query(
+        "INSERT INTO nodes (id, backend_id, entry_id, name, role, status, created_at, updated_at) \
+         VALUES \
+         ('n1', 'b1', 'e1', 'node-1', 'server', 'pending', 0, 0), \
+         ('n2', 'b1', 'e1', 'node-2', 'proxy', 'running', 0, 0), \
+         ('n3', 'b1', 'e1', 'node-3', 'client', 'stopped', 0, 0)",
+    )
+    .execute(&mut conn)
+    .unwrap();
+
+    conn.run_next_migration(super::MIGRATIONS).unwrap(); // the rework itself
+
+    #[derive(QueryableByName, Debug)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        id: String,
+        #[diesel(sql_type = Bool)]
+        runs_server: bool,
+        #[diesel(sql_type = Bool)]
+        runs_proxy: bool,
+        #[diesel(sql_type = Text)]
+        status: String,
+        #[diesel(sql_type = Text)]
+        entry_id: String,
+    }
+
+    let rows: Vec<Row> = diesel::sql_query(
+        "SELECT id, runs_server, runs_proxy, status, entry_id FROM nodes ORDER BY id",
+    )
+    .load(&mut conn)
+    .unwrap();
+
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].runs_server && !rows[0].runs_proxy);
+    assert_eq!(rows[0].status, "preparing"); // was 'pending'
+    assert!(!rows[1].runs_server && rows[1].runs_proxy);
+    assert_eq!(rows[1].status, "idle"); // was 'running'
+    assert!(!rows[2].runs_server && !rows[2].runs_proxy); // 'client' -> neither flag
+    assert_eq!(rows[2].status, "offline"); // was 'stopped'
+    // entry_id itself is carried over verbatim (still populated on every
+    // pre-rework row) — only its nullability/FK action changed, not its
+    // value for rows that already had one.
+    assert!(rows.iter().all(|r| r.entry_id == "e1"));
+
+    let _ = std::fs::remove_file(&path);
 }

@@ -31,10 +31,15 @@ A locally-run (single service, can run in Docker) system that:
   Proxmox cluster). Nullnet-Lab talks to it through a common interface so more
   backends can be added later without changing the rest of the system.
 - **Node** — a single VM (or, later, other compute unit) provisioned on a
-  backend, running one nullnet role (server / proxy / client) and capable of
-  running Docker containers.
+  backend, capable of running Docker containers. Every node always runs
+  nullnet-client; it can independently also run the server and/or proxy role
+  (not mutually exclusive — a single node can run both). A node is a resource
+  pooled on its backend first — it doesn't need an Entry to exist, and is
+  only `occupied` once actually assigned to one.
 - **Entry** — a named, persisted nullnet deployment: a specific build, a
-  specific set of nodes, and its own generated secrets (`JWT_SIGNING_KEY`,
+  specific set of nodes (needing at least one `server` node and at least one
+  `proxy` node among them to be a complete topology), and its own generated
+  secrets (`JWT_SIGNING_KEY`,
   `MFA_ENCRYPTION_KEY`, `CERT_ENCRYPTION_KEY`, CA cert/key) — never shared
   across Entries, mirroring how SETUP.md treats these key classes today.
 
