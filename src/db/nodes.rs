@@ -1,3 +1,4 @@
+use std::str::FromStr;
 use std::sync::Arc;
 
 use diesel::prelude::*;
@@ -6,7 +7,7 @@ use diesel_async::RunQueryDsl;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::enums::NodeStatus;
+use super::enums::{NodeStatus, active_status_for};
 use super::models::{NewNode, Node, NodeUpdate};
 use super::schema::nodes::dsl;
 use super::{AsyncSqlite, now};
@@ -233,5 +234,48 @@ impl NodeRepository {
             .execute(&mut *conn)
             .await?;
         Ok(())
+    }
+
+    /// Assigns (or unassigns, if `entry_id` is `None`) this node to an
+    /// Entry after it already exists — Phase 5 only let `entry_id` be set
+    /// at node-creation time. Only recomputes `status` via
+    /// `active_status_for` when the node is currently `Idle`/`Occupied` (up
+    /// either way) — a `Preparing`/`Offline`/`Error` node stays that way;
+    /// assignment alone must never make an offline node look "occupied and
+    /// healthy".
+    pub(crate) async fn assign_entry(
+        &self,
+        id: &str,
+        entry_id: Option<&str>,
+    ) -> anyhow::Result<Node> {
+        let mut conn = self.conn.lock().await;
+        let current: Node = dsl::nodes
+            .filter(dsl::id.eq(id))
+            .select(Node::as_select())
+            .get_result(&mut *conn)
+            .await?;
+        let currently_up = matches!(
+            NodeStatus::from_str(&current.status),
+            Ok(NodeStatus::Idle) | Ok(NodeStatus::Occupied)
+        );
+        let new_status = if currently_up {
+            active_status_for(entry_id).as_str()
+        } else {
+            current.status.as_str()
+        };
+        diesel::update(dsl::nodes.filter(dsl::id.eq(id)))
+            .set((
+                dsl::entry_id.eq(entry_id),
+                dsl::status.eq(new_status),
+                dsl::updated_at.eq(now()),
+            ))
+            .execute(&mut *conn)
+            .await?;
+        dsl::nodes
+            .filter(dsl::id.eq(id))
+            .select(Node::as_select())
+            .get_result(&mut *conn)
+            .await
+            .map_err(Into::into)
     }
 }

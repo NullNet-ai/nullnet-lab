@@ -18,9 +18,9 @@ mod entries;
 pub(crate) mod enums;
 mod golden_templates;
 pub(crate) mod models;
-mod nodes;
+pub(crate) mod nodes;
 mod schema;
-mod secrets;
+pub(crate) mod secrets;
 #[cfg(test)]
 mod tests;
 

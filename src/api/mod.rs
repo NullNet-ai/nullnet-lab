@@ -15,7 +15,7 @@ mod nodes;
 
 use axum::Router;
 use axum::extract::FromRef;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 
 use crate::db;
 use crate::static_files::static_handler;
@@ -30,6 +30,8 @@ struct AppState {
     db: db::Db,
     golden_template_jobs: backends::GoldenTemplateJobs,
     node_jobs: nodes::NodeJobs,
+    build_jobs: entries::BuildJobs,
+    deploy_jobs: entries::DeployJobs,
 }
 
 impl FromRef<AppState> for db::Db {
@@ -50,11 +52,25 @@ impl FromRef<AppState> for nodes::NodeJobs {
     }
 }
 
+impl FromRef<AppState> for entries::BuildJobs {
+    fn from_ref(state: &AppState) -> Self {
+        state.build_jobs.clone()
+    }
+}
+
+impl FromRef<AppState> for entries::DeployJobs {
+    fn from_ref(state: &AppState) -> Self {
+        state.deploy_jobs.clone()
+    }
+}
+
 pub(crate) fn router(db: db::Db) -> Router {
     let state = AppState {
         db,
         golden_template_jobs: backends::GoldenTemplateJobs::new(),
         node_jobs: nodes::NodeJobs::new(),
+        build_jobs: entries::BuildJobs::new(),
+        deploy_jobs: entries::DeployJobs::new(),
     };
     Router::new()
         .route("/api/health", get(health::health))
@@ -76,6 +92,8 @@ pub(crate) fn router(db: db::Db) -> Router {
             "/api/entries",
             get(entries::list_entries).post(entries::create_entry),
         )
+        .route("/api/entries/{id}/build", post(entries::trigger_build))
+        .route("/api/entries/{id}/deploy", post(entries::trigger_deploy))
         .route("/api/builds", get(builds::list_builds))
         .route(
             "/api/nodes",
@@ -83,6 +101,7 @@ pub(crate) fn router(db: db::Db) -> Router {
         )
         .route("/api/nodes/{id}", delete(nodes::delete_node))
         .route("/api/nodes/{id}/power", post(nodes::set_node_power))
+        .route("/api/nodes/{id}/entry", patch(nodes::assign_node_entry))
         .fallback(static_handler)
         .with_state(state)
 }

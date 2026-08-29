@@ -74,3 +74,13 @@ text_enum!(GoldenTemplateStatus {
     Ready => "ready",
     Failed => "failed",
 });
+
+// `entries.deploy_status` itself is nullable — `None` means "never
+// deployed", a state this enum doesn't need a variant for, unlike
+// Node/GoldenTemplate rows which only ever exist once their own job is
+// already running.
+text_enum!(DeployStatus {
+    Deploying => "deploying",
+    Success => "success",
+    Failed => "failed",
+});

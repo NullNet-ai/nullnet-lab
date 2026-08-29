@@ -4,6 +4,7 @@ mod builder;
 mod capability;
 mod crypto;
 mod db;
+mod deploy;
 mod static_files;
 
 use anyhow::Context;

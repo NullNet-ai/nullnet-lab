@@ -3,6 +3,7 @@ import { API, fetchJson } from '../../api/client'
 import type { Backend, CreateNodeRequest, Entry, Node } from '../../api/types'
 import { useFetch } from '../../hooks/useFetch'
 import { AddNodeForm } from '../nodes/AddNodeForm'
+import { AssignNodeEntryCell } from '../nodes/AssignNodeEntryCell'
 import { DeleteNodeButton } from '../nodes/DeleteNodeButton'
 import { NodePowerButtons } from '../nodes/NodePowerButtons'
 import { NodeStatusCell } from '../nodes/NodeStatusCell'
@@ -85,8 +86,6 @@ export function NodesSection() {
   }
 
   const backendName = (id: string) => backends?.find((b) => b.id === id)?.name ?? id
-  const entryName = (id: string | null) =>
-    id ? (entries?.find((e) => e.id === id)?.name ?? id) : null
 
   return (
     <div className="space-y-4">
@@ -120,7 +119,9 @@ export function NodesSection() {
               { header: 'backend', render: (n) => backendName(n.backend_id) },
               {
                 header: 'entry',
-                render: (n) => entryName(n.entry_id) ?? <span className="text-slate-600">—</span>,
+                render: (n) => (
+                  <AssignNodeEntryCell node={n} entries={entries ?? []} onChanged={reload} />
+                ),
               },
               { header: 'roles', render: (n) => rolesLabel(n) },
               { header: 'status', render: (n) => <NodeStatusCell node={n} /> },

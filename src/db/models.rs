@@ -80,6 +80,18 @@ pub(crate) struct Entry {
     pub(crate) current_build_id: Option<String>,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
+    /// `None` until a deploy is ever triggered — same "never started" vs.
+    /// "started, here's its state" distinction `NodeStatus`/
+    /// `GoldenTemplateStatus` don't need, since a node/golden-template row
+    /// only ever exists once its own job is already running.
+    pub(crate) deploy_status: Option<String>,
+    pub(crate) deploy_log: String,
+    pub(crate) deploy_error: Option<String>,
+    pub(crate) deployed_at: Option<i64>,
+    /// The CA `nullnet-server` generates on its own first boot, fetched
+    /// once and cached here (encrypted) so a redeploy doesn't need to
+    /// re-fetch it — nullnet-lab never generates this itself.
+    pub(crate) ca_cert_pem_enc: Option<String>,
 }
 
 #[derive(Insertable, Debug, Clone)]
@@ -158,6 +170,14 @@ pub(crate) struct Secret {
     pub(crate) mfa_encryption_key_enc: String,
     pub(crate) cert_encryption_key_enc: String,
     pub(crate) created_at: i64,
+    /// Login username for the Entry's bootstrapped nullnet-server admin
+    /// account — `auth/bootstrap.rs` has no "admin/admin" fallback, so this
+    /// has to be real and actually deployed via `ADMIN_BOOTSTRAP_USERNAME`.
+    pub(crate) admin_username: String,
+    /// `None` for Entries created before this column existed — Phase 6's
+    /// deploy step generates and persists one lazily the first time it
+    /// needs it, rather than requiring a migration backfill.
+    pub(crate) admin_password_enc: Option<String>,
 }
 
 #[derive(Insertable, Debug, Clone)]
@@ -169,6 +189,8 @@ pub(crate) struct NewSecret<'a> {
     pub(crate) mfa_encryption_key_enc: &'a str,
     pub(crate) cert_encryption_key_enc: &'a str,
     pub(crate) created_at: i64,
+    pub(crate) admin_username: &'a str,
+    pub(crate) admin_password_enc: &'a str,
 }
 
 #[derive(Queryable, Selectable, Identifiable, Debug, Clone)]

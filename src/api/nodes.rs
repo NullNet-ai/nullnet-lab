@@ -332,6 +332,39 @@ pub(crate) async fn set_node_power(
     StatusCode::NO_CONTENT.into_response()
 }
 
+#[derive(Deserialize)]
+pub(crate) struct AssignNodeRequest {
+    entry_id: Option<String>,
+}
+
+/// Assigns (or unassigns, if `entry_id` is `null`) an existing node to an
+/// Entry — Phase 5 only let this be set at node-creation time; Phase 6 needs
+/// it so a node can be added to (or moved out of) an Entry's topology
+/// afterward, e.g. to fix up a topology that's missing a role.
+pub(crate) async fn assign_node_entry(
+    State(db): State<db::Db>,
+    Path(id): Path<String>,
+    Json(body): Json<AssignNodeRequest>,
+) -> impl IntoResponse {
+    match db.nodes().get(&id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+    if let Some(entry_id) = &body.entry_id {
+        match db.entries().get(entry_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return (StatusCode::BAD_REQUEST, "no such entry").into_response(),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
+    }
+
+    match db.nodes().assign_entry(&id, body.entry_id.as_deref()).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 /// Decrypts `backend_id`'s stored credential and constructs its adapter.
 /// `None` on any failure along the way (backend gone, bad credential,
 /// unknown kind) — every caller here treats that as "can't reach the
