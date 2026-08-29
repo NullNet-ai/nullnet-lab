@@ -89,7 +89,7 @@ impl BuildRepository {
     }
 
     /// Appends one line to the build's step log — same read-modify-write-
-    /// under-lock shape as `nodes::append_log`/`entries::append_deploy_log`.
+    /// under-lock shape as `nodes::append_log`/`topologies::append_deploy_log`.
     pub(crate) async fn append_log(&self, id: &str, line: &str) -> anyhow::Result<()> {
         let mut conn = self.conn.lock().await;
         let current: String = dsl::builds

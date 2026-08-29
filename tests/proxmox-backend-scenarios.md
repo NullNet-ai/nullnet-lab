@@ -7,7 +7,7 @@ real against a live Proxmox VE 8 box (`10.88.111.10:8006`, single node
 `proxmox`) on 2026-08-28/29, not simulated; §6 lists what's still open.
 
 Related code: `src/backend/mod.rs`, `src/backend/proxmox/mod.rs`,
-`src/api/backends.rs`, `src/api/nodes.rs`, `src/api/entries.rs`,
+`src/api/backends.rs`, `src/api/nodes.rs`, `src/api/topologies.rs`,
 `ui/src/components/backends/AddBackendForm.tsx`,
 `ui/src/components/nodes/AddNodeForm.tsx`,
 `ui/src/components/overview/BackendsSection.tsx`,
@@ -98,7 +98,7 @@ Per the user's request: a backend must not be deletable while nodes still
 exist on it (`nodes.backend_id` is `ON DELETE CASCADE`, so without a guard
 the delete would silently take every node record down with it).
 
-- **5.1 Delete refused while a node exists.** Inserted a real `entries` +
+- **5.1 Delete refused while a node exists.** Inserted a real `topologies` +
   `nodes` row against a live-registered backend directly at the DB layer
   (no node-create endpoint exists yet), then `DELETE
   /api/backends/{id}` → `409 cannot delete: 1 node still exists on this

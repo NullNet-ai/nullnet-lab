@@ -26,7 +26,7 @@ async fn temp_db() -> Db {
 async fn opens_and_migrates_clean() {
     let db = temp_db().await;
     assert!(db.backends().list().await.unwrap().is_empty());
-    assert!(db.entries().list().await.unwrap().is_empty());
+    assert!(db.topologies().list().await.unwrap().is_empty());
     assert!(db.builds().list().await.unwrap().is_empty());
 }
 
@@ -62,7 +62,7 @@ async fn backend_credential_is_encrypted_at_rest() {
 }
 
 #[tokio::test]
-async fn entry_build_and_node_relationships() {
+async fn topology_build_and_node_relationships() {
     let db = temp_db().await;
 
     let backend = db
@@ -70,15 +70,18 @@ async fn entry_build_and_node_relationships() {
         .create("pve", "proxmox", "https://pve.local", "tok", "{}")
         .await
         .unwrap();
-    let entry = db.entries().create("dev-topology").await.unwrap();
+    let topology = db.topologies().create("dev-topology").await.unwrap();
     let build = db.builds().create("main").await.unwrap();
 
-    db.entries()
-        .set_current_build(&entry.id, &build.id)
+    db.topologies()
+        .set_current_build(&topology.id, &build.id)
         .await
         .unwrap();
-    let entry = db.entries().get(&entry.id).await.unwrap().unwrap();
-    assert_eq!(entry.current_build_id.as_deref(), Some(build.id.as_str()));
+    let topology = db.topologies().get(&topology.id).await.unwrap().unwrap();
+    assert_eq!(
+        topology.current_build_id.as_deref(),
+        Some(build.id.as_str())
+    );
 
     db.builds()
         .set_status(
@@ -96,36 +99,36 @@ async fn entry_build_and_node_relationships() {
 
     let node = db
         .nodes()
-        .create(&backend.id, Some(&entry.id), "server-1", true, false)
+        .create(&backend.id, Some(&topology.id), "server-1", true, false)
         .await
         .unwrap();
     assert_eq!(node.status, "preparing");
     assert!(node.runs_server);
     assert!(!node.runs_proxy);
 
-    // Occupied, not Idle — computed from `entry_id` being set, per
+    // Occupied, not Idle — computed from `topology_id` being set, per
     // `active_status_for`, not tracked as a separate flag.
     db.nodes()
         .set_status(
             &node.id,
-            super::enums::active_status_for(node.entry_id.as_deref()),
+            super::enums::active_status_for(node.topology_id.as_deref()),
             None,
         )
         .await
         .unwrap();
     db.nodes().set_remote_ref(&node.id, "103").await.unwrap();
     db.nodes().set_ip(&node.id, "10.0.0.5").await.unwrap();
-    let nodes = db.nodes().list_by_entry(&entry.id).await.unwrap();
+    let nodes = db.nodes().list_by_topology(&topology.id).await.unwrap();
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].status, "occupied");
     assert_eq!(nodes[0].ip.as_deref(), Some("10.0.0.5"));
 
-    // ON DELETE SET NULL: deleting the entry frees the node back to the
+    // ON DELETE SET NULL: deleting the topology frees the node back to the
     // pool instead of destroying it — it's a backend's resource, not the
-    // Entry's.
-    db.entries().delete(&entry.id).await.unwrap();
+    // Topology's.
+    db.topologies().delete(&topology.id).await.unwrap();
     let node = db.nodes().get(&node.id).await.unwrap().unwrap();
-    assert_eq!(node.entry_id, None);
+    assert_eq!(node.topology_id, None);
 }
 
 #[tokio::test]
@@ -141,13 +144,13 @@ async fn backend_node_count_reflects_reality_for_delete_guard() {
         .create("pve", "proxmox", "https://pve.local", "tok", "{}")
         .await
         .unwrap();
-    let entry = db.entries().create("dev-topology").await.unwrap();
+    let topology = db.topologies().create("dev-topology").await.unwrap();
 
     assert_eq!(db.nodes().count_by_backend(&backend.id).await.unwrap(), 0);
 
     let node = db
         .nodes()
-        .create(&backend.id, Some(&entry.id), "server-1", true, false)
+        .create(&backend.id, Some(&topology.id), "server-1", true, false)
         .await
         .unwrap();
     assert_eq!(db.nodes().count_by_backend(&backend.id).await.unwrap(), 1);
@@ -171,11 +174,15 @@ async fn backend_node_count_reflects_reality_for_delete_guard() {
 }
 
 #[tokio::test]
-async fn entry_secrets_are_generated_encrypted_and_recoverable() {
+async fn topology_secrets_are_generated_encrypted_and_recoverable() {
     let db = temp_db().await;
-    let entry = db.entries().create("secure-topology").await.unwrap();
+    let topology = db.topologies().create("secure-topology").await.unwrap();
 
-    let generated = db.secrets().generate_for_entry(&entry.id).await.unwrap();
+    let generated = db
+        .secrets()
+        .generate_for_topology(&topology.id)
+        .await
+        .unwrap();
     assert_eq!(generated.jwt_signing_key.len(), 64);
     assert_eq!(generated.mfa_encryption_key.len(), 64);
     assert_eq!(generated.cert_encryption_key.len(), 64);
@@ -186,7 +193,7 @@ async fn entry_secrets_are_generated_encrypted_and_recoverable() {
 
     let fetched = db
         .secrets()
-        .get_for_entry(&entry.id)
+        .get_for_topology(&topology.id)
         .await
         .unwrap()
         .unwrap();
@@ -198,17 +205,24 @@ async fn entry_secrets_are_generated_encrypted_and_recoverable() {
 }
 
 #[tokio::test]
-async fn ensure_admin_password_backfills_a_pre_migration_entry() {
+async fn ensure_admin_password_backfills_a_pre_migration_topology() {
     let db = temp_db().await;
-    let entry = db.entries().create("legacy-topology").await.unwrap();
-    db.secrets().generate_for_entry(&entry.id).await.unwrap();
+    let topology = db.topologies().create("legacy-topology").await.unwrap();
+    db.secrets()
+        .generate_for_topology(&topology.id)
+        .await
+        .unwrap();
 
-    let backfilled = db.secrets().ensure_admin_password(&entry.id).await.unwrap();
+    let backfilled = db
+        .secrets()
+        .ensure_admin_password(&topology.id)
+        .await
+        .unwrap();
     assert_eq!(backfilled.len(), 64);
 
     let fetched = db
         .secrets()
-        .get_for_entry(&entry.id)
+        .get_for_topology(&topology.id)
         .await
         .unwrap()
         .unwrap();
@@ -291,7 +305,9 @@ fn node_rework_migration_preserves_data_from_the_old_role_and_status_shape() {
     .unwrap();
 
     // Raw SQL against the pre-rework shape: `role` TEXT NOT NULL, `entry_id`
-    // TEXT NOT NULL.
+    // TEXT NOT NULL — this predates both the rework migration under test
+    // *and* the later `entries`→`topologies` rename, so the table/column
+    // names here are deliberately the old ones, not a stale rename.
     diesel::sql_query(
         "INSERT INTO nodes (id, backend_id, entry_id, name, role, status, created_at, updated_at) \
          VALUES \
@@ -332,7 +348,8 @@ fn node_rework_migration_preserves_data_from_the_old_role_and_status_shape() {
     assert!(!rows[2].runs_server && !rows[2].runs_proxy); // 'client' -> neither flag
     assert_eq!(rows[2].status, "offline"); // was 'stopped'
     // entry_id itself is carried over verbatim (still populated on every
-    // pre-rework row) — only its nullability/FK action changed, not its
+    // pre-rework row, and not yet renamed to `topology_id` at this point in
+    // migration history) — only its nullability/FK action changed, not its
     // value for rows that already had one.
     assert!(rows.iter().all(|r| r.entry_id == "e1"));
 
@@ -340,15 +357,15 @@ fn node_rework_migration_preserves_data_from_the_old_role_and_status_shape() {
 }
 
 #[tokio::test]
-async fn assign_entry_recomputes_status_only_when_up() {
+async fn assign_topology_recomputes_status_only_when_up() {
     let db = temp_db().await;
     let backend = db
         .backends()
         .create("pve", "proxmox", "https://pve.local", "tok", "{}")
         .await
         .unwrap();
-    let entry_a = db.entries().create("topology-a").await.unwrap();
-    let entry_b = db.entries().create("topology-b").await.unwrap();
+    let topology_a = db.topologies().create("topology-a").await.unwrap();
+    let topology_b = db.topologies().create("topology-b").await.unwrap();
 
     // Created unassigned, still `Preparing` — assigning it now must not
     // make a not-yet-up node look "occupied and healthy".
@@ -361,10 +378,10 @@ async fn assign_entry_recomputes_status_only_when_up() {
 
     let node = db
         .nodes()
-        .assign_entry(&node.id, Some(&entry_a.id))
+        .assign_topology(&node.id, Some(&topology_a.id))
         .await
         .unwrap();
-    assert_eq!(node.entry_id.as_deref(), Some(entry_a.id.as_str()));
+    assert_eq!(node.topology_id.as_deref(), Some(topology_a.id.as_str()));
     assert_eq!(node.status, "preparing"); // untouched — still not up
 
     // Once actually up, assignment/reassignment/unassignment does flip
@@ -375,79 +392,79 @@ async fn assign_entry_recomputes_status_only_when_up() {
         .unwrap();
     let node = db
         .nodes()
-        .assign_entry(&node.id, Some(&entry_b.id))
+        .assign_topology(&node.id, Some(&topology_b.id))
         .await
         .unwrap();
     assert_eq!(node.status, "occupied");
 
-    let node = db.nodes().assign_entry(&node.id, None).await.unwrap();
-    assert_eq!(node.entry_id, None);
+    let node = db.nodes().assign_topology(&node.id, None).await.unwrap();
+    assert_eq!(node.topology_id, None);
     assert_eq!(node.status, "idle");
 }
 
 #[tokio::test]
-async fn entry_deploy_lifecycle_tracks_status_log_and_ca_cert() {
+async fn topology_deploy_lifecycle_tracks_status_log_and_ca_cert() {
     let db = temp_db().await;
-    let entry = db.entries().create("dev-topology").await.unwrap();
+    let topology = db.topologies().create("dev-topology").await.unwrap();
 
     // Never deployed yet.
-    let row = db.entries().get(&entry.id).await.unwrap().unwrap();
+    let row = db.topologies().get(&topology.id).await.unwrap().unwrap();
     assert_eq!(row.deploy_status, None);
 
-    db.entries().start_deploy(&entry.id).await.unwrap();
-    db.entries()
-        .append_deploy_log(&entry.id, "validating topology")
+    db.topologies().start_deploy(&topology.id).await.unwrap();
+    db.topologies()
+        .append_deploy_log(&topology.id, "validating topology")
         .await
         .unwrap();
-    db.entries()
-        .append_deploy_log(&entry.id, "deploying server node")
+    db.topologies()
+        .append_deploy_log(&topology.id, "deploying server node")
         .await
         .unwrap();
-    let row = db.entries().get(&entry.id).await.unwrap().unwrap();
+    let row = db.topologies().get(&topology.id).await.unwrap().unwrap();
     assert_eq!(row.deploy_status.as_deref(), Some("deploying"));
     assert_eq!(row.deploy_log, "validating topology\ndeploying server node");
 
-    db.entries()
+    db.topologies()
         .set_ca_cert(
-            &entry.id,
+            &topology.id,
             "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----",
         )
         .await
         .unwrap();
     assert_eq!(
-        db.entries()
-            .ca_cert_pem(&entry.id)
+        db.topologies()
+            .ca_cert_pem(&topology.id)
             .await
             .unwrap()
             .as_deref(),
         Some("-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----")
     );
 
-    db.entries()
-        .finish_deploy(&entry.id, super::enums::DeployStatus::Success, None)
+    db.topologies()
+        .finish_deploy(&topology.id, super::enums::DeployStatus::Success, None)
         .await
         .unwrap();
-    let row = db.entries().get(&entry.id).await.unwrap().unwrap();
+    let row = db.topologies().get(&topology.id).await.unwrap().unwrap();
     assert_eq!(row.deploy_status.as_deref(), Some("success"));
     assert_eq!(row.deploy_error, None);
     assert!(row.deployed_at.is_some());
 
     // A second attempt resets the log/error rather than appending across
     // attempts — a stale error from a prior run shouldn't linger.
-    db.entries().start_deploy(&entry.id).await.unwrap();
-    let row = db.entries().get(&entry.id).await.unwrap().unwrap();
+    db.topologies().start_deploy(&topology.id).await.unwrap();
+    let row = db.topologies().get(&topology.id).await.unwrap().unwrap();
     assert_eq!(row.deploy_log, "");
     assert_eq!(row.deploy_error, None);
 
-    db.entries()
+    db.topologies()
         .finish_deploy(
-            &entry.id,
+            &topology.id,
             super::enums::DeployStatus::Failed,
             Some("node unreachable"),
         )
         .await
         .unwrap();
-    let row = db.entries().get(&entry.id).await.unwrap().unwrap();
+    let row = db.topologies().get(&topology.id).await.unwrap().unwrap();
     assert_eq!(row.deploy_status.as_deref(), Some("failed"));
     assert_eq!(row.deploy_error.as_deref(), Some("node unreachable"));
 }

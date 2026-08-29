@@ -1,17 +1,17 @@
 //! HTTP surface: one module per resource (mirrors `db`'s per-table layout),
 //! assembled into a single router here. Everything today is read-only except
 //! the builder-config picker and registering/removing a backend — the rest
-//! of the CRUD surface (edit backends, create/edit Entries, trigger
+//! of the CRUD surface (edit backends, create/edit Topologies, trigger
 //! deploys, ...) is still Phase 9's to earn.
 
 mod backends;
 mod builder_config;
 mod builds;
 mod capability;
-mod entries;
 mod error;
 mod health;
 mod nodes;
+mod topologies;
 
 use axum::Router;
 use axum::extract::FromRef;
@@ -34,9 +34,9 @@ struct AppState {
     db: db::Db,
     golden_template_jobs: backends::GoldenTemplateJobs,
     node_jobs: nodes::NodeJobs,
-    build_jobs: entries::BuildJobs,
+    build_jobs: topologies::BuildJobs,
     build_queue: BuildQueueHandle,
-    deploy_jobs: entries::DeployJobs,
+    deploy_jobs: topologies::DeployJobs,
 }
 
 impl FromRef<AppState> for db::Db {
@@ -57,7 +57,7 @@ impl FromRef<AppState> for nodes::NodeJobs {
     }
 }
 
-impl FromRef<AppState> for entries::BuildJobs {
+impl FromRef<AppState> for topologies::BuildJobs {
     fn from_ref(state: &AppState) -> Self {
         state.build_jobs.clone()
     }
@@ -69,7 +69,7 @@ impl FromRef<AppState> for BuildQueueHandle {
     }
 }
 
-impl FromRef<AppState> for entries::DeployJobs {
+impl FromRef<AppState> for topologies::DeployJobs {
     fn from_ref(state: &AppState) -> Self {
         state.deploy_jobs.clone()
     }
@@ -77,7 +77,7 @@ impl FromRef<AppState> for entries::DeployJobs {
 
 pub(crate) fn router(
     db: db::Db,
-    build_jobs: entries::BuildJobs,
+    build_jobs: topologies::BuildJobs,
     build_queue: BuildQueueHandle,
 ) -> Router {
     let state = AppState {
@@ -86,7 +86,7 @@ pub(crate) fn router(
         node_jobs: nodes::NodeJobs::new(),
         build_jobs,
         build_queue,
-        deploy_jobs: entries::DeployJobs::new(),
+        deploy_jobs: topologies::DeployJobs::new(),
     };
     Router::new()
         .route("/api/health", get(health::health))
@@ -105,11 +105,17 @@ pub(crate) fn router(
             get(backends::get_golden_template),
         )
         .route(
-            "/api/entries",
-            get(entries::list_entries).post(entries::create_entry),
+            "/api/topologies",
+            get(topologies::list_topologies).post(topologies::create_topology),
         )
-        .route("/api/entries/{id}/build", post(entries::trigger_build))
-        .route("/api/entries/{id}/deploy", post(entries::trigger_deploy))
+        .route(
+            "/api/topologies/{id}/build",
+            post(topologies::trigger_build),
+        )
+        .route(
+            "/api/topologies/{id}/deploy",
+            post(topologies::trigger_deploy),
+        )
         .route("/api/builds", get(builds::list_builds))
         .route(
             "/api/nodes",
@@ -117,7 +123,10 @@ pub(crate) fn router(
         )
         .route("/api/nodes/{id}", delete(nodes::delete_node))
         .route("/api/nodes/{id}/power", post(nodes::set_node_power))
-        .route("/api/nodes/{id}/entry", patch(nodes::assign_node_entry))
+        .route(
+            "/api/nodes/{id}/topology",
+            patch(nodes::assign_node_topology),
+        )
         .fallback(static_handler)
         .with_state(state)
 }

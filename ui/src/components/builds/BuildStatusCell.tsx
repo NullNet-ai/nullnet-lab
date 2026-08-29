@@ -2,7 +2,7 @@ import { useState } from 'react'
 import type { Build } from '../../api/types'
 import { StatusBadge } from '../overview/StatusBadge'
 
-/** Same shape as `NodeStatusCell`/`EntryDeployStatusCell` — no polling of
+/** Same shape as `NodeStatusCell`/`TopologyDeployStatusCell` — no polling of
  * its own, `list_builds` already returns `log`/`error_message` on every
  * row, and `BuildsSection` polls the whole list while any row is still
  * `pending`/`building` (queued behind another build now has somewhere

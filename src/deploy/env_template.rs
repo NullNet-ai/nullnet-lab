@@ -6,13 +6,13 @@
 //! `nullnet-server` — proxy/client only need to know where the server is
 //! and where its CA lives, nothing else.
 
-use crate::db::secrets::EntrySecrets;
+use crate::db::secrets::TopologySecrets;
 
 /// Default allowlist covering the two known "you lose access" gotchas:
 /// losing SSH (22) the moment the client's default-deny firewall attaches,
 /// and Docker Swarm's manager/gossip/overlay ports (2377/7946/4789) going
 /// dark on a strict node. V1 default, not yet operator-configurable — see
-/// TODO.md's Phase 6 entry.
+/// TODO.md's Phase 6 topology.
 const DEFAULT_INGRESS_TCP: &str = "22,2377";
 const DEFAULT_INGRESS_UDP: &str = "7946,4789";
 const DEFAULT_EGRESS_TCP: &str = "2377";
@@ -25,7 +25,7 @@ const DEFAULT_EGRESS_UDP: &str = "53,123,7946,4789";
 /// ensure_admin_password` if it was ever `None`) — `auth/bootstrap.rs` has
 /// no "admin/admin" fallback, so an empty password here would leave the
 /// deployed server with zero usable accounts.
-pub(crate) fn render_server_env(secrets: &EntrySecrets, proxy_ip: &str) -> String {
+pub(crate) fn render_server_env(secrets: &TopologySecrets, proxy_ip: &str) -> String {
     let admin_password = secrets.admin_password.as_deref().unwrap_or("");
     format!(
         "NET_TYPE=VXLAN\n\
@@ -80,8 +80,8 @@ pub(crate) fn render_client_env(server_ip: &str) -> String {
 mod tests {
     use super::*;
 
-    fn secrets() -> EntrySecrets {
-        EntrySecrets {
+    fn secrets() -> TopologySecrets {
+        TopologySecrets {
             jwt_signing_key: "jwt-key".to_string(),
             mfa_encryption_key: "mfa-key".to_string(),
             cert_encryption_key: "cert-key".to_string(),

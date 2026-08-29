@@ -60,7 +60,7 @@ fn default_bridge() -> String {
 /// omitted, and that's what the provisioning VM does too unless this is
 /// set. Confirmed live that this lab's own bridge is one such case (no
 /// DHCP lease at all for a guest VM, even though the Proxmox host itself
-/// has full connectivity — see TODO.md's Phase 5 golden-template entry);
+/// has full connectivity — see TODO.md's Phase 5 golden-template topology);
 /// nothing about that is assumed to be true elsewhere.
 #[derive(Deserialize, Clone)]
 pub(crate) struct GoldenTemplateNetwork {
@@ -145,11 +145,11 @@ impl ProxmoxBackend {
 
 #[derive(Deserialize)]
 struct NodesResponse {
-    data: Vec<NodeEntry>,
+    data: Vec<NodeTopology>,
 }
 
 #[derive(Deserialize)]
-struct NodeEntry {
+struct NodeTopology {
     node: String,
     status: String,
     cpu: Option<f64>,
@@ -252,17 +252,17 @@ fn parse_status(body: &str, node: &str) -> BackendStatus {
         }
     };
 
-    let Some(entry) = parsed.data.into_iter().find(|n| n.node == node) else {
+    let Some(topology) = parsed.data.into_iter().find(|n| n.node == node) else {
         return BackendStatus::not_online(
             BackendState::Misconfigured,
             format!("node '{node}' not found on this Proxmox instance"),
         );
     };
 
-    if entry.status != "online" {
+    if topology.status != "online" {
         return BackendStatus::not_online(
             BackendState::Offline,
-            format!("proxmox reports node '{node}' as '{}'", entry.status),
+            format!("proxmox reports node '{node}' as '{}'", topology.status),
         );
     }
 
@@ -273,24 +273,24 @@ fn parse_status(body: &str, node: &str) -> BackendStatus {
     // got a real authenticated response naming this exact node), so the
     // state stays `Online` — but a blank stats row would otherwise look
     // like a bug rather than a fixable permission gap, so name it.
-    let all_stats_missing = entry.cpu.is_none()
-        && entry.mem.is_none()
-        && entry.maxmem.is_none()
-        && entry.disk.is_none()
-        && entry.maxdisk.is_none()
-        && entry.uptime.is_none();
+    let all_stats_missing = topology.cpu.is_none()
+        && topology.mem.is_none()
+        && topology.maxmem.is_none()
+        && topology.disk.is_none()
+        && topology.maxdisk.is_none()
+        && topology.uptime.is_none();
 
     BackendStatus {
         state: BackendState::Online,
         error: all_stats_missing.then(|| {
             "online, but the token has no stats visibility — grant it Sys.Audit on this node to see cpu/mem/disk/uptime".to_string()
         }),
-        cpu: entry.cpu,
-        mem_used_bytes: entry.mem,
-        mem_total_bytes: entry.maxmem,
-        disk_used_bytes: entry.disk,
-        disk_total_bytes: entry.maxdisk,
-        uptime_secs: entry.uptime,
+        cpu: topology.cpu,
+        mem_used_bytes: topology.mem,
+        mem_total_bytes: topology.maxmem,
+        disk_used_bytes: topology.disk,
+        disk_total_bytes: topology.maxdisk,
+        uptime_secs: topology.uptime,
     }
 }
 

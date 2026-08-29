@@ -29,7 +29,7 @@ diesel::table! {
 }
 
 diesel::table! {
-    entries (id) {
+    topologies (id) {
         id -> Text,
         name -> Text,
         current_build_id -> Nullable<Text>,
@@ -47,7 +47,7 @@ diesel::table! {
     nodes (id) {
         id -> Text,
         backend_id -> Text,
-        entry_id -> Nullable<Text>,
+        topology_id -> Nullable<Text>,
         name -> Text,
         runs_server -> Bool,
         runs_proxy -> Bool,
@@ -64,8 +64,8 @@ diesel::table! {
 }
 
 diesel::table! {
-    secrets (entry_id) {
-        entry_id -> Text,
+    secrets (topology_id) {
+        topology_id -> Text,
         jwt_signing_key_enc -> Text,
         mfa_encryption_key_enc -> Text,
         cert_encryption_key_enc -> Text,
@@ -99,16 +99,16 @@ diesel::table! {
     }
 }
 
-diesel::joinable!(entries -> builds (current_build_id));
+diesel::joinable!(topologies -> builds (current_build_id));
 diesel::joinable!(nodes -> backends (backend_id));
-diesel::joinable!(nodes -> entries (entry_id));
-diesel::joinable!(secrets -> entries (entry_id));
+diesel::joinable!(nodes -> topologies (topology_id));
+diesel::joinable!(secrets -> topologies (topology_id));
 diesel::joinable!(golden_templates -> backends (backend_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
     backends,
     builds,
-    entries,
+    topologies,
     nodes,
     secrets,
     builder_config,

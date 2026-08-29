@@ -5,7 +5,7 @@ export const API = {
   builderConfig: '/api/builder-config',
   capability: '/api/capability',
   backends: '/api/backends',
-  entries: '/api/entries',
+  topologies: '/api/topologies',
   builds: '/api/builds',
   nodes: '/api/nodes',
 } as const

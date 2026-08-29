@@ -1,6 +1,6 @@
 import { BackendsSection } from './BackendsSection'
 import { BuildsSection } from './BuildsSection'
-import { EntriesSection } from './EntriesSection'
+import { TopologiesSection } from './TopologiesSection'
 import { NodesSection } from './NodesSection'
 
 /** Read-only view of everything Nullnet-Lab knows about so far. No
@@ -10,7 +10,7 @@ export function OverviewPage() {
   return (
     <div className="space-y-6">
       <BackendsSection />
-      <EntriesSection />
+      <TopologiesSection />
       <BuildsSection />
       <NodesSection />
     </div>

@@ -1,6 +1,8 @@
 use diesel::prelude::*;
 
-use super::schema::{backends, builder_config, builds, entries, golden_templates, nodes, secrets};
+use super::schema::{
+    backends, builder_config, builds, golden_templates, nodes, secrets, topologies,
+};
 
 #[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
 #[diesel(table_name = backends)]
@@ -73,10 +75,10 @@ pub(crate) struct BuildUpdate<'a> {
 }
 
 #[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
-#[diesel(table_name = entries)]
+#[diesel(table_name = topologies)]
 #[diesel(primary_key(id))]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
-pub(crate) struct Entry {
+pub(crate) struct Topology {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) current_build_id: Option<String>,
@@ -97,9 +99,9 @@ pub(crate) struct Entry {
 }
 
 #[derive(Insertable, Debug, Clone)]
-#[diesel(table_name = entries)]
+#[diesel(table_name = topologies)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
-pub(crate) struct NewEntry<'a> {
+pub(crate) struct NewTopology<'a> {
     pub(crate) id: &'a str,
     pub(crate) name: &'a str,
     pub(crate) created_at: i64,
@@ -113,9 +115,9 @@ pub(crate) struct NewEntry<'a> {
 pub(crate) struct Node {
     pub(crate) id: String,
     pub(crate) backend_id: String,
-    /// `None` until assigned to an Entry — a node is a resource pooled on a
-    /// backend first, occupied by an Entry only once actually assigned.
-    pub(crate) entry_id: Option<String>,
+    /// `None` until assigned to a Topology — a node is a resource pooled on a
+    /// backend first, occupied by a Topology only once actually assigned.
+    pub(crate) topology_id: Option<String>,
     pub(crate) name: String,
     /// Independent, not mutually exclusive — a single node can genuinely
     /// run both a server and a proxy at once. Every node always also runs
@@ -139,7 +141,7 @@ pub(crate) struct Node {
 pub(crate) struct NewNode<'a> {
     pub(crate) id: &'a str,
     pub(crate) backend_id: &'a str,
-    pub(crate) entry_id: Option<&'a str>,
+    pub(crate) topology_id: Option<&'a str>,
     pub(crate) name: &'a str,
     pub(crate) runs_server: bool,
     pub(crate) runs_proxy: bool,
@@ -164,19 +166,19 @@ pub(crate) struct NodeUpdate<'a> {
 
 #[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
 #[diesel(table_name = secrets)]
-#[diesel(primary_key(entry_id))]
+#[diesel(primary_key(topology_id))]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 pub(crate) struct Secret {
-    pub(crate) entry_id: String,
+    pub(crate) topology_id: String,
     pub(crate) jwt_signing_key_enc: String,
     pub(crate) mfa_encryption_key_enc: String,
     pub(crate) cert_encryption_key_enc: String,
     pub(crate) created_at: i64,
-    /// Login username for the Entry's bootstrapped nullnet-server admin
+    /// Login username for the Topology's bootstrapped nullnet-server admin
     /// account — `auth/bootstrap.rs` has no "admin/admin" fallback, so this
     /// has to be real and actually deployed via `ADMIN_BOOTSTRAP_USERNAME`.
     pub(crate) admin_username: String,
-    /// `None` for Entries created before this column existed — Phase 6's
+    /// `None` for Topologies created before this column existed — Phase 6's
     /// deploy step generates and persists one lazily the first time it
     /// needs it, rather than requiring a migration backfill.
     pub(crate) admin_password_enc: Option<String>,
@@ -186,7 +188,7 @@ pub(crate) struct Secret {
 #[diesel(table_name = secrets)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 pub(crate) struct NewSecret<'a> {
-    pub(crate) entry_id: &'a str,
+    pub(crate) topology_id: &'a str,
     pub(crate) jwt_signing_key_enc: &'a str,
     pub(crate) mfa_encryption_key_enc: &'a str,
     pub(crate) cert_encryption_key_enc: &'a str,

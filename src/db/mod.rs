@@ -1,5 +1,5 @@
 // This data layer was built ahead of the orchestration code that will call
-// most of it. `builder_config`, `entries().list()`, `backends().list()`,
+// most of it. `builder_config`, `topologies().list()`, `backends().list()`,
 // `backends().create()`, `backends().delete()`, `builds().list()`,
 // `nodes().list()`, `nodes().count_by_backend()` and all of
 // `golden_templates()` already have real callers (main.rs's startup gate,
@@ -14,7 +14,6 @@
 mod backends;
 mod builder_config;
 mod builds;
-mod entries;
 pub(crate) mod enums;
 mod golden_templates;
 pub(crate) mod models;
@@ -23,6 +22,7 @@ mod schema;
 pub(crate) mod secrets;
 #[cfg(test)]
 mod tests;
+mod topologies;
 
 use diesel::Connection;
 use diesel::sqlite::SqliteConnection;
@@ -92,8 +92,8 @@ impl Db {
         builds::BuildRepository::new(self.conn.clone())
     }
 
-    pub(crate) fn entries(&self) -> entries::EntryRepository {
-        entries::EntryRepository::new(self.conn.clone())
+    pub(crate) fn topologies(&self) -> topologies::TopologyRepository {
+        topologies::TopologyRepository::new(self.conn.clone())
     }
 
     pub(crate) fn golden_templates(&self) -> golden_templates::GoldenTemplateRepository {

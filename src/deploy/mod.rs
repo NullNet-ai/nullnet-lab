@@ -1,4 +1,4 @@
-//! Turns an Entry (a build + an assigned set of nodes) into an actually
+//! Turns a Topology (a build + an assigned set of nodes) into an actually
 //! running nullnet deployment, over SSH — see `ssh` for the transport and
 //! `env_template` for what gets written to each node's `.env`.
 //!
@@ -22,49 +22,49 @@ use crate::db::models::Node;
 const CA_POLL_TIMEOUT: Duration = Duration::from_secs(60);
 const CA_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Runs a full deploy for `entry_id` — the sole entry point `api::entries`'
-/// deploy-trigger job calls. Always finalizes `entries().finish_deploy`
+/// Runs a full deploy for `topology_id` — the sole topology point `api::topologies`'
+/// deploy-trigger job calls. Always finalizes `topologies().finish_deploy`
 /// with the right status/error before returning, whichever way it ends.
-pub(crate) async fn run(db: &Db, entry_id: &str) -> anyhow::Result<()> {
-    let result = run_inner(db, entry_id).await;
+pub(crate) async fn run(db: &Db, topology_id: &str) -> anyhow::Result<()> {
+    let result = run_inner(db, topology_id).await;
     match &result {
         Ok(()) => {
-            log(db, entry_id, "deploy finished successfully").await;
+            log(db, topology_id, "deploy finished successfully").await;
             let _ = db
-                .entries()
-                .finish_deploy(entry_id, DeployStatus::Success, None)
+                .topologies()
+                .finish_deploy(topology_id, DeployStatus::Success, None)
                 .await;
         }
         Err(e) => {
-            log(db, entry_id, &format!("deploy failed: {e}")).await;
+            log(db, topology_id, &format!("deploy failed: {e}")).await;
             let _ = db
-                .entries()
-                .finish_deploy(entry_id, DeployStatus::Failed, Some(&e.to_string()))
+                .topologies()
+                .finish_deploy(topology_id, DeployStatus::Failed, Some(&e.to_string()))
                 .await;
         }
     }
     result
 }
 
-async fn log(db: &Db, entry_id: &str, line: &str) {
-    let _ = db.entries().append_deploy_log(entry_id, line).await;
+async fn log(db: &Db, topology_id: &str, line: &str) {
+    let _ = db.topologies().append_deploy_log(topology_id, line).await;
 }
 
-async fn run_inner(db: &Db, entry_id: &str) -> anyhow::Result<()> {
-    log(db, entry_id, "validating topology").await;
-    let nodes = db.nodes().list_by_entry(entry_id).await?;
+async fn run_inner(db: &Db, topology_id: &str) -> anyhow::Result<()> {
+    log(db, topology_id, "validating topology").await;
+    let nodes = db.nodes().list_by_topology(topology_id).await?;
     let (server_node, proxy_node) = validate_topology(&nodes)?;
 
-    log(db, entry_id, "resolving the entry's build").await;
-    let entry = db
-        .entries()
-        .get(entry_id)
+    log(db, topology_id, "resolving the topology's build").await;
+    let topology = db
+        .topologies()
+        .get(topology_id)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("entry not found"))?;
-    let build_id = entry
+        .ok_or_else(|| anyhow::anyhow!("topology not found"))?;
+    let build_id = topology
         .current_build_id
         .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("this entry has no build yet — trigger one first"))?;
+        .ok_or_else(|| anyhow::anyhow!("this topology has no build yet — trigger one first"))?;
     let build = db
         .builds()
         .get(build_id)
@@ -72,7 +72,7 @@ async fn run_inner(db: &Db, entry_id: &str) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("build not found"))?;
     anyhow::ensure!(
         build.status == BuildStatus::Success.as_str(),
-        "the entry's current build did not succeed (status: {})",
+        "the topology's current build did not succeed (status: {})",
         build.status
     );
     let artifact_dir = build
@@ -81,14 +81,14 @@ async fn run_inner(db: &Db, entry_id: &str) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("build has no artifact"))?;
     let artifact_dir = Path::new(artifact_dir);
 
-    log(db, entry_id, "loading entry secrets").await;
+    log(db, topology_id, "loading topology secrets").await;
     let mut secrets = db
         .secrets()
-        .get_for_entry(entry_id)
+        .get_for_topology(topology_id)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("entry has no secrets"))?;
+        .ok_or_else(|| anyhow::anyhow!("topology has no secrets"))?;
     if secrets.admin_password.is_none() {
-        secrets.admin_password = Some(db.secrets().ensure_admin_password(entry_id).await?);
+        secrets.admin_password = Some(db.secrets().ensure_admin_password(topology_id).await?);
     }
 
     let server_ip = server_node
@@ -103,7 +103,7 @@ async fn run_inner(db: &Db, entry_id: &str) -> anyhow::Result<()> {
 
     log(
         db,
-        entry_id,
+        topology_id,
         &format!("deploying nullnet-server on {}", server_node.name),
     )
     .await;
@@ -117,10 +117,12 @@ async fn run_inner(db: &Db, entry_id: &str) -> anyhow::Result<()> {
     )
     .await?;
 
-    log(db, entry_id, "waiting for the server to generate its CA").await;
+    log(db, topology_id, "waiting for the server to generate its CA").await;
     let ca_cert_pem = wait_for_ca(server_ip, server_key.path()).await?;
-    db.entries().set_ca_cert(entry_id, &ca_cert_pem).await?;
-    log(db, entry_id, "fetched the server's CA").await;
+    db.topologies()
+        .set_ca_cert(topology_id, &ca_cert_pem)
+        .await?;
+    log(db, topology_id, "fetched the server's CA").await;
 
     // Every node (including the server's own) also runs client, and
     // whichever node is flagged `runs_proxy` also runs proxy — deploy those
@@ -138,13 +140,13 @@ async fn run_inner(db: &Db, entry_id: &str) -> anyhow::Result<()> {
         };
         let key_path = own_key.as_ref().map_or(server_key.path(), |k| k.path());
 
-        log(db, entry_id, &format!("pushing the CA to {}", node.name)).await;
+        log(db, topology_id, &format!("pushing the CA to {}", node.name)).await;
         ssh::write_remote_file(ip, key_path, "/root/nullnet/ca-cert.pem", &ca_cert_pem).await?;
 
         if node.runs_proxy {
             log(
                 db,
-                entry_id,
+                topology_id,
                 &format!("deploying nullnet-proxy on {}", node.name),
             )
             .await;
@@ -154,7 +156,7 @@ async fn run_inner(db: &Db, entry_id: &str) -> anyhow::Result<()> {
 
         log(
             db,
-            entry_id,
+            topology_id,
             &format!("deploying nullnet-client on {}", node.name),
         )
         .await;
@@ -266,14 +268,18 @@ fn validate_topology(nodes: &[Node]) -> anyhow::Result<(&Node, &Node)> {
     let proxy_nodes: Vec<&Node> = nodes.iter().filter(|n| n.runs_proxy).collect();
 
     match server_nodes.len() {
-        0 => anyhow::bail!("no server node assigned to this entry"),
+        0 => anyhow::bail!("no server node assigned to this topology"),
         1 => {}
-        n => anyhow::bail!("{n} server nodes assigned to this entry; nullnet supports exactly one"),
+        n => anyhow::bail!(
+            "{n} server nodes assigned to this topology; nullnet supports exactly one"
+        ),
     }
     match proxy_nodes.len() {
-        0 => anyhow::bail!("no proxy node assigned to this entry"),
+        0 => anyhow::bail!("no proxy node assigned to this topology"),
         1 => {}
-        n => anyhow::bail!("{n} proxy nodes assigned to this entry; nullnet supports exactly one"),
+        n => {
+            anyhow::bail!("{n} proxy nodes assigned to this topology; nullnet supports exactly one")
+        }
     }
 
     let server_node = server_nodes[0];
@@ -304,7 +310,7 @@ mod tests {
         Node {
             id: name.to_string(),
             backend_id: "b1".to_string(),
-            entry_id: Some("e1".to_string()),
+            topology_id: Some("e1".to_string()),
             name: name.to_string(),
             runs_server,
             runs_proxy,

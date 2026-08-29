@@ -29,7 +29,7 @@
 //! Success/failure is determined by one signal: does the VM power itself
 //! off within [`PROVISION_TIMEOUT`]? [`USER_DATA`]'s script starts with
 //! `set -e` and ends with `poweroff` — cloud-init concatenates every
-//! `runcmd` entry into one shell script, so any failing step (most likely:
+//! `runcmd` topology into one shell script, so any failing step (most likely:
 //! the network issue above) stops the script before it ever reaches
 //! `poweroff`, leaving the VM running until this job's own timeout forces
 //! it off and reports failure. There is no reliable in-band way to read a
@@ -426,7 +426,7 @@ async fn wait_for_poweroff(
             Instant::now() < deadline,
             "provisioning timed out after {} minutes — the VM never powered itself off, meaning \
              a step failed or hung inside it (a common cause: outbound network from this \
-             backend's guest VMs is unreliable — see TODO.md's golden-template entry)",
+             backend's guest VMs is unreliable — see TODO.md's golden-template topology)",
             PROVISION_TIMEOUT.as_secs() / 60
         );
         polls += 1;

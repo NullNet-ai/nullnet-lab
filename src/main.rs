@@ -43,11 +43,11 @@ async fn main() -> anyhow::Result<()> {
         ),
     }
 
-    let entries = db.entries().list().await?;
+    let topologies = db.topologies().list().await?;
     println!(
-        "nullnet-lab: database ready at {database_url} ({} entr{} known)",
-        entries.len(),
-        if entries.len() == 1 { "y" } else { "ies" }
+        "nullnet-lab: database ready at {database_url} ({} topolog{} known)",
+        topologies.len(),
+        if topologies.len() == 1 { "y" } else { "ies" }
     );
 
     // Spawned once, here — not per-request like every other job type in
