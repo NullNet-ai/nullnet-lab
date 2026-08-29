@@ -24,6 +24,7 @@ diesel::table! {
         created_at -> BigInt,
         updated_at -> BigInt,
         error_message -> Nullable<Text>,
+        log -> Text,
     }
 }
 

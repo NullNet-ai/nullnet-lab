@@ -15,6 +15,7 @@ pub(crate) struct BuildView {
     created_at: i64,
     updated_at: i64,
     error_message: Option<String>,
+    log: String,
 }
 
 impl From<db::models::Build> for BuildView {
@@ -28,6 +29,7 @@ impl From<db::models::Build> for BuildView {
             created_at: b.created_at,
             updated_at: b.updated_at,
             error_message: b.error_message,
+            log: b.log,
         }
     }
 }

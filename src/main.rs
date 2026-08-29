@@ -50,7 +50,15 @@ async fn main() -> anyhow::Result<()> {
         if entries.len() == 1 { "y" } else { "ies" }
     );
 
-    let app = api::router(db);
+    // Spawned once, here — not per-request like every other job type in
+    // this codebase — since it owns a single persistent worker task that
+    // serializes builds against whatever concurrency the configured
+    // builder actually supports (`Builder::max_concurrent_builds`). See
+    // `builder::queue` for why: `LocalBuilder` shares one mutable git
+    // checkout across every build, so two running at once can race.
+    let (build_jobs, build_queue) = builder::queue::spawn(db.clone(), configured_builder);
+
+    let app = api::router(db, build_jobs, build_queue);
 
     // Unspecified (0.0.0.0), not loopback — matches nullnet-server's own
     // bind address. Loopback-only would be unreachable from outside a

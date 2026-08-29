@@ -115,6 +115,7 @@ export type Build = {
   created_at: number
   updated_at: number
   error_message: string | null
+  log: string
 }
 
 /** `entry_id` is `null` until assigned — a node is a resource pooled on a

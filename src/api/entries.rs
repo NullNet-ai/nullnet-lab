@@ -9,36 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use super::builds::BuildView;
 use super::error::to_response;
+use crate::builder::queue::{BuildQueueHandle, BuildTask};
 use crate::{builder, db, deploy};
 
-/// Tracks each Entry's in-flight build/deploy background task by `entry_id`
-/// — same shape as `nodes::NodeJobs`/`backends::GoldenTemplateJobs` (kept as
-/// its own small per-purpose type rather than a shared generic registry,
-/// consistent with this codebase's style elsewhere). Doubles as a guard
-/// against triggering a second build/deploy for an Entry while one's still
-/// running.
-#[derive(Clone, Default)]
-pub(crate) struct BuildJobs {
-    handles: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
-}
-
-impl BuildJobs {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    fn register(&self, entry_id: String, handle: tokio::task::AbortHandle) {
-        self.handles.lock().unwrap().insert(entry_id, handle);
-    }
-
-    fn remove(&self, entry_id: &str) {
-        self.handles.lock().unwrap().remove(entry_id);
-    }
-
-    fn is_running(&self, entry_id: &str) -> bool {
-        self.handles.lock().unwrap().contains_key(entry_id)
-    }
-}
+pub(crate) use crate::builder::queue::BuildJobs;
 
 /// Same shape as [`BuildJobs`], for deploy jobs — kept separate since a
 /// build and a deploy are different operations that shouldn't share one
@@ -149,15 +123,17 @@ pub(crate) struct TriggerBuildRequest {
     git_ref: String,
 }
 
-/// Builds nullnet from `git_ref` using the operator's chosen `Builder`
-/// (`local` today) and, once it succeeds, points this Entry's
-/// `current_build_id` at the result — the first production caller of
-/// `Builder::build`/`db.builds().create()`/`entries().set_current_build`,
-/// all of which previously only had test callers. Refuses (`409`) if no
-/// builder is chosen yet, or if a build is already running for this Entry.
+/// Submits a build for `git_ref` to the build queue (`builder::queue`,
+/// which serializes every build against `LocalBuilder`'s one shared git
+/// checkout — see there) using the operator's chosen `Builder` (`local`
+/// today); once it succeeds, the queue's worker points this Entry's
+/// `current_build_id` at the result. Refuses (`409`) if no builder is
+/// chosen yet, or if a build is already running (queued or in progress)
+/// for this Entry.
 pub(crate) async fn trigger_build(
     State(db): State<db::Db>,
     State(jobs): State<BuildJobs>,
+    State(queue): State<BuildQueueHandle>,
     Path(entry_id): Path<String>,
     Json(body): Json<TriggerBuildRequest>,
 ) -> impl IntoResponse {
@@ -190,80 +166,19 @@ pub(crate) async fn trigger_build(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
 
-    spawn_build_job(db, jobs, entry_id, build.id.clone(), git_ref.to_string());
+    // Registered here, at submit time — not once the queue's worker
+    // actually starts the build — so two rapid triggers for the same
+    // Entry can't both queue before this flag is set.
+    jobs.register(entry_id.clone());
+    queue
+        .submit(BuildTask {
+            entry_id,
+            build_id: build.id.clone(),
+            git_ref: git_ref.to_string(),
+        })
+        .await;
 
     (StatusCode::CREATED, Json(BuildView::from(build))).into_response()
-}
-
-fn spawn_build_job(
-    db: db::Db,
-    jobs: BuildJobs,
-    entry_id: String,
-    build_id: String,
-    git_ref: String,
-) {
-    let jobs_for_task = jobs.clone();
-    let entry_id_for_task = entry_id.clone();
-    let handle = tokio::spawn(async move {
-        run_build_job(&db, &entry_id_for_task, &build_id, &git_ref).await;
-        jobs_for_task.remove(&entry_id_for_task);
-    });
-    jobs.register(entry_id, handle.abort_handle());
-}
-
-async fn run_build_job(db: &db::Db, entry_id: &str, build_id: &str, git_ref: &str) {
-    let b = match builder::from_db(db).await {
-        Ok(Some(b)) => b,
-        Ok(None) => {
-            let _ = db
-                .builds()
-                .set_status(
-                    build_id,
-                    db::enums::BuildStatus::Failed,
-                    None,
-                    None,
-                    Some("no builder kind chosen"),
-                )
-                .await;
-            return;
-        }
-        Err(e) => {
-            let _ = db
-                .builds()
-                .set_status(
-                    build_id,
-                    db::enums::BuildStatus::Failed,
-                    None,
-                    None,
-                    Some(&e.to_string()),
-                )
-                .await;
-            return;
-        }
-    };
-
-    if let Err(e) = b.build(db, build_id, git_ref).await {
-        let _ = db
-            .builds()
-            .set_status(
-                build_id,
-                db::enums::BuildStatus::Failed,
-                None,
-                None,
-                Some(&e.to_string()),
-            )
-            .await;
-        return;
-    }
-
-    // `Builder::build` already recorded success/failure on the build row
-    // itself; only actually link it to the Entry on success.
-    match db.builds().get(build_id).await {
-        Ok(Some(row)) if row.status == db::enums::BuildStatus::Success.as_str() => {
-            let _ = db.entries().set_current_build(entry_id, build_id).await;
-        }
-        _ => {}
-    }
 }
 
 /// Triggers `deploy::run` for this Entry in the background — refuses

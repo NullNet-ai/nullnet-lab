@@ -1,12 +1,5 @@
-// `kind`/`hardware_minimums`/`preflight`/`from_kind`/`from_db` are all live
-// in main.rs's startup gate. Only `build` — the part that actually clones
-// and compiles — has no production caller yet, since there's no HTTP
-// trigger until a later phase wires one up; it's exercised by
-// `builder/local/tests.rs` only. Re-check before removing this allow once a
-// real build-trigger caller lands.
-#![allow(dead_code)]
-
 mod local;
+pub(crate) mod queue;
 
 pub(crate) use local::{LocalBuilder, LocalBuilderConfig};
 
@@ -36,6 +29,17 @@ pub(crate) trait Builder: Send + Sync {
     /// Missing software prerequisites for *this* builder specifically
     /// (empty = ready to build).
     fn preflight(&self) -> Vec<String>;
+
+    /// How many builds this builder kind can genuinely run at once —
+    /// intrinsic to *how* it works, not an operator setting: `LocalBuilder`
+    /// shares one mutable git checkout (`workspace_dir`) across every
+    /// build, so it can only ever run one at a time; a future remote/
+    /// build-farm builder dispatching to independent hosts could safely
+    /// declare more. The build queue (`builder::queue`) sizes its
+    /// concurrency limiter from this, once, at startup.
+    fn max_concurrent_builds(&self) -> usize {
+        1
+    }
 
     /// Runs a complete build for `git_ref`, updating `build_id`'s row in
     /// `db` as it progresses.
@@ -73,5 +77,13 @@ mod tests {
     fn from_kind_accepts_local_and_rejects_unknown() {
         assert_eq!(from_kind("local").unwrap().kind(), "local");
         assert!(from_kind("remote-ssh").is_err());
+    }
+
+    /// `LocalBuilder` shares one mutable git checkout across every build —
+    /// it must not override this default up to something that would let
+    /// the build queue run more than one build against it at once.
+    #[test]
+    fn local_builder_only_supports_one_build_at_a_time() {
+        assert_eq!(from_kind("local").unwrap().max_concurrent_builds(), 1);
     }
 }

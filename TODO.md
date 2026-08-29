@@ -54,6 +54,23 @@ machine capability gate — see Phase 3/4 below.
       struct implementing the same trait in its own submodule. Selection
       moved from an env var to a persisted DB choice the same day — see
       Phase 4's builder-kind picker below.
+- [x] **Build queue** (2026-08-30), added once Phase 6 gave `Builder::build`
+      a real caller (`POST /api/entries/{id}/build`): `LocalBuilder` shares
+      one mutable git checkout across every build, so two running
+      concurrently could genuinely race (one build's `git checkout --force
+      --detach` rewriting the tree under another's still-running `cargo
+      build`, silently mixing two commits into one artifact). `builder::
+      queue` serializes builds through a single persistent worker task —
+      this codebase's first (every other job is a one-shot per-request
+      spawn) — sized by a new `Builder::max_concurrent_builds()` (default
+      `1`, intrinsic to how a builder impl works, not an operator setting).
+      No new `BuildStatus` variant needed: `Pending` already meant "queued";
+      the queue just makes that window real instead of instantaneous. Also
+      completed while touching this path: `builds.log` (every other
+      job-tracked entity already had incremental logging, builds didn't),
+      and wrapped `LocalBuilder::build`'s blocking git/cargo calls in
+      `tokio::task::spawn_blocking` (it was an `async fn` whose entire body
+      was synchronous, tying up a tokio worker thread for the whole build).
 
 ## Phase 3 — Machine capability gate
 Since builds run on this machine for now (no remote build workers yet), the

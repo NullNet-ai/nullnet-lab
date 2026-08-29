@@ -451,3 +451,44 @@ async fn entry_deploy_lifecycle_tracks_status_log_and_ca_cert() {
     assert_eq!(row.deploy_status.as_deref(), Some("failed"));
     assert_eq!(row.deploy_error.as_deref(), Some("node unreachable"));
 }
+
+#[tokio::test]
+async fn build_log_accumulates_across_appends() {
+    let db = temp_db().await;
+    let build = db.builds().create("main").await.unwrap();
+    assert_eq!(build.log, "");
+
+    db.builds()
+        .append_log(&build.id, "cloning/fetching the nullnet checkout")
+        .await
+        .unwrap();
+    db.builds()
+        .append_log(&build.id, "resolving git ref 'main'")
+        .await
+        .unwrap();
+
+    let row = db.builds().get(&build.id).await.unwrap().unwrap();
+    assert_eq!(
+        row.log,
+        "cloning/fetching the nullnet checkout\nresolving git ref 'main'"
+    );
+
+    // append_log must not disturb a status set via set_status in between.
+    db.builds()
+        .set_status(
+            &build.id,
+            super::enums::BuildStatus::Building,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    db.builds()
+        .append_log(&build.id, "running cargo xtask build --release")
+        .await
+        .unwrap();
+    let row = db.builds().get(&build.id).await.unwrap().unwrap();
+    assert_eq!(row.status, "building");
+    assert!(row.log.ends_with("running cargo xtask build --release"));
+}
