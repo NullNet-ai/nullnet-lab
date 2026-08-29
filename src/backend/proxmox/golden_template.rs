@@ -389,6 +389,17 @@ async fn attach_cidata(backend: &ProxmoxBackend, vmid: i64, filename: &str) -> a
 
 /// Polls until the VM reports `stopped` (see this module's doc comment for
 /// why that's the success signal) or `PROVISION_TIMEOUT` elapses.
+///
+/// Requires having observed `running` at least once before a `stopped`
+/// reading counts — confirmed live that `status/current` can still
+/// momentarily reflect the pre-start "stopped" state for a brief window
+/// right after `qmstart`'s own task reports `OK` (the task completing
+/// doesn't guarantee `pvestatd` has already caught up). Without this guard,
+/// the very first poll right after boot can read that stale value and
+/// declare success before the VM has done anything at all — caught for
+/// real: the job raced ahead into `qmtemplate` while the VM was still
+/// booting, which failed with "you can't convert a VM to template if VM is
+/// running" once it actually came up a moment later.
 async fn wait_for_poweroff(
     backend: &ProxmoxBackend,
     vmid: i64,
@@ -398,6 +409,7 @@ async fn wait_for_poweroff(
     let path = format!("/nodes/{}/qemu/{vmid}/status/current", backend.node);
     let deadline = Instant::now() + PROVISION_TIMEOUT;
     let mut polls = 0u32;
+    let mut seen_running = false;
     loop {
         let body = api_get(backend, &path).await?;
         let status = body
@@ -405,7 +417,9 @@ async fn wait_for_poweroff(
             .and_then(|d| d.get("status"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        if status == "stopped" {
+        if status == "running" {
+            seen_running = true;
+        } else if status == "stopped" && seen_running {
             return Ok(());
         }
         anyhow::ensure!(
