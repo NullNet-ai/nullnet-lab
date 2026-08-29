@@ -1271,6 +1271,7 @@ dependencies = [
  "diesel_migrations",
  "libsqlite3-sys",
  "mime_guess",
+ "percent-encoding",
  "rand 0.9.5",
  "rand_core 0.6.4",
  "reqwest",

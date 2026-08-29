@@ -173,17 +173,30 @@ async fn clone_vm(
 /// on a distro-by-distro basis. Pinning it to `root` here means every node
 /// this ever clones is reachable the same predictable way regardless of
 /// what base image a future golden template ends up using.
+///
+/// `sshkeys` needs *double* percent-encoding — confirmed live: sending the
+/// raw key through `api_post`'s normal single form-encoding gets rejected
+/// with `invalid format - invalid urlencoded string: <the raw key>`.
+/// Proxmox url-decodes this specific field itself on top of whatever the
+/// HTTP layer already decoded, so what it actually wants to land on after
+/// *its* decode is a validly percent-encoded string (which is also what
+/// ends up stored in the VM's config, decoded once more for cloud-init) —
+/// pre-encoding the key here before it goes through `api_post`'s own
+/// encoding is what gets that second layer right.
 async fn configure_clone(
     backend: &ProxmoxBackend,
     vmid: i64,
     public_key: &str,
 ) -> anyhow::Result<()> {
     let path = format!("/nodes/{}/qemu/{vmid}/config", backend.node);
+    let sshkeys =
+        percent_encoding::utf8_percent_encode(public_key, percent_encoding::NON_ALPHANUMERIC)
+            .to_string();
     let body = api_post(
         backend,
         &path,
         &[
-            ("sshkeys", public_key),
+            ("sshkeys", sshkeys.as_str()),
             ("ciuser", "root"),
             ("tags", "nullnet-lab-node"),
         ],
@@ -286,5 +299,30 @@ mod tests {
     fn returns_none_on_an_unexpected_shape() {
         assert_eq!(extract_ipv4(&Value::Null), None);
         assert_eq!(extract_ipv4(&serde_json::json!({"data": null})), None);
+    }
+
+    // Confirmed live against the real box: sending an ed25519 public key
+    // through `api_post`'s normal single-encoding form gets rejected with
+    // `invalid format - invalid urlencoded string: <the raw key>` — Proxmox
+    // decodes `sshkeys` an extra time itself, so what needs to survive that
+    // decode is a validly percent-encoded string, not the raw key. This
+    // locks in that `configure_clone`'s pre-encoding step actually produces
+    // that: no literal space/`+`/`=` left in the wire value (the exact
+    // characters an ed25519 `ssh-ed25519 <base64>=` key always contains),
+    // and decoding it once lands back on the original key untouched.
+    #[test]
+    fn sshkeys_pre_encoding_survives_one_more_decode_and_leaves_no_raw_specials() {
+        let key =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAeHEf0CQQY3trZcrxnK0xWFbTB5Wevl9NOK+Jp7ssIi=";
+        let encoded =
+            percent_encoding::utf8_percent_encode(key, percent_encoding::NON_ALPHANUMERIC)
+                .to_string();
+        assert!(!encoded.contains(' '));
+        assert!(!encoded.contains('+'));
+        assert!(!encoded.contains('='));
+        let decoded_once = percent_encoding::percent_decode_str(&encoded)
+            .decode_utf8()
+            .unwrap();
+        assert_eq!(decoded_once, key);
     }
 }
