@@ -1,6 +1,7 @@
+use axum::Json;
 use axum::extract::State;
 use axum::response::IntoResponse;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::error::to_response;
 use crate::db;
@@ -33,4 +34,44 @@ pub(crate) async fn list_entries(State(db): State<db::Db>) -> impl IntoResponse 
             .await
             .map(|rows| rows.into_iter().map(EntryView::from).collect::<Vec<_>>()),
     )
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CreateEntryRequest {
+    name: String,
+}
+
+/// Just enough to attach nodes to — a real Entry needs a name, secrets (see
+/// `db::secrets`, generated here the same way `entries().create` already
+/// does it) and, later, a build. Full Entry management (edit, delete,
+/// trigger deploy) is still Phase 9's to build.
+pub(crate) async fn create_entry(
+    State(db): State<db::Db>,
+    Json(body): Json<CreateEntryRequest>,
+) -> impl IntoResponse {
+    let name = body.name.trim();
+    if name.is_empty() {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            "name must not be blank",
+        )
+            .into_response();
+    }
+
+    match db.entries().create(name).await {
+        Ok(entry) => {
+            // Best-effort: an Entry is still usable without its secrets
+            // freshly generated (nothing reads them until a real deploy
+            // happens in Phase 6), but generate them now rather than lazily
+            // so they're never missing later — mirrors the entry_id-keyed
+            // shape `db::secrets` already exists in.
+            let _ = db.secrets().generate_for_entry(&entry.id).await;
+            (
+                axum::http::StatusCode::CREATED,
+                Json(EntryView::from(entry)),
+            )
+                .into_response()
+        }
+        Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }

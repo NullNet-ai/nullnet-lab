@@ -1,16 +1,17 @@
 # Test scenarios: Proxmox backend registration & status
 
-Manual/exploratory test scenarios for the `Backend` trait's first slice
-(`src/backend/`, `src/backend/proxmox/`) and `POST`/`GET /api/backends`.
-Node lifecycle (create/destroy/deploy/revoke a VM) isn't implemented yet —
-this phase only proves a `Backend` row is a real, reachable thing. Scenarios
-in §1–§2 were run for real against a live Proxmox VE 8 box
-(`10.88.111.10:8006`, single node `proxmox`) on 2026-08-28, not simulated;
-§3 lists what's still open.
+Manual/exploratory test scenarios for the `Backend` trait
+(`src/backend/`, `src/backend/proxmox/`), `POST`/`GET /api/backends`, and
+(as of §7) node create/destroy/power. Scenarios in §1–§2 and §7 were run for
+real against a live Proxmox VE 8 box (`10.88.111.10:8006`, single node
+`proxmox`) on 2026-08-28/29, not simulated; §6 lists what's still open.
 
 Related code: `src/backend/mod.rs`, `src/backend/proxmox/mod.rs`,
-`src/api/backends.rs`, `ui/src/components/backends/AddBackendForm.tsx`,
-`ui/src/components/overview/BackendsSection.tsx`.
+`src/api/backends.rs`, `src/api/nodes.rs`, `src/api/entries.rs`,
+`ui/src/components/backends/AddBackendForm.tsx`,
+`ui/src/components/nodes/AddNodeForm.tsx`,
+`ui/src/components/overview/BackendsSection.tsx`,
+`ui/src/components/overview/NodesSection.tsx`.
 
 ## 1. Registration (`POST /api/backends`)
 
@@ -112,12 +113,95 @@ the delete would silently take every node record down with it).
   proving the underlying node count is accurate, not just the arithmetic
   around it.
 
+## 7. Node lifecycle (`POST`/`DELETE /api/nodes`, `POST /api/nodes/{id}/power`,
+   added 2026-08-29, `phase-5-node-lifecycle` branch)
+
+Live-verified end-to-end against the same real box (VMID 102 for the golden
+template, 103 reused across attempts for the node) — every scenario below
+was actually run, not just reasoned about, including four real bugs found
+and fixed purely by watching real behavior diverge from what the code
+assumed.
+
+- **7.1 Create a node → clones the golden template, boots, gets a real
+  IP.** `POST /api/nodes` against a `ready` golden template → `pending` →
+  `provisioning` → `running`, with the node's `ip` matching a real DHCP
+  lease on the lab's own subnet (`10.88.111.x`) — independently confirmed
+  via `qm guest exec 103 -- ip -4 -br a` on the box itself, not just the
+  app's own report. `qm config` also confirmed `ciuser: root`,
+  `ipconfig0: ip=dhcp`, the correct (double-encoded on the wire, single
+  round-trip decodes back to the real key) `sshkeys`, and `tags:
+  nullnet-lab-node`.
+- **7.2 Start/stop/restart.** All three `POST /api/nodes/{id}/power`
+  actions verified individually against the running node — `qm status`
+  matched the app's own `NodeView.status` after each one (`stopped` →
+  `running` → `running` again after restart).
+- **7.3 Delete a `running` node → VM destroyed, row gone, nothing else
+  touched.** Confirmed via `qm list` before/after: VMID 103 gone, the
+  box's other VMs (100, 101, 102, 122, 322) and the golden template
+  untouched.
+- **7.4 Delete a node mid-provisioning → job cancelled, VM torn down.**
+  Deleted a node ~12s into provisioning (VM already cloned and booting,
+  no IP reported yet) — `qm list` confirmed the VM gone afterward, same
+  `AbortHandle`/`cleanup` mechanism `api::backends::delete_backend`
+  already used for golden-template jobs, now shared via `NodeJobs`.
+- **7.5 Deleting a backend still refuses while a node exists on it** (the
+  existing §5 guard, re-confirmed with a real node in place this time, not
+  just a hand-inserted DB row) — `409`, then succeeds once the node is
+  gone, and tears down the golden template's own VM too (§6.5's original
+  cleanup path, still working).
+
+**Four real bugs found and fixed along the way, each confirmed independently
+against the real box (`qm`/`qm guest exec`), not inferred from the app's own
+logs alone:**
+
+1. **`wait_for_poweroff` (golden template) accepted a stale `stopped`
+   reading.** Right after `qmstart`'s task itself reports `OK`,
+   `status/current` can still momentarily reflect the *pre-start* stopped
+   state — the very first poll could read that and declare the golden
+   template done before it had even booted, racing ahead into
+   `qmtemplate` while the VM was still installing, which then failed for
+   real once the VM actually came up (`you can't convert a VM to template
+   if VM is running`). Fixed by requiring an observed `running` reading
+   before a later `stopped` counts.
+2. **`destroy_vm`'s purge-delete could silently no-op right after
+   `stop_vm`.** A `DELETE .../qemu/{vmid}?purge=1` issued immediately
+   after `stop_vm`'s own task reports done occasionally created no
+   `qmdestroy` task at all (confirmed via `pvenode task list` showing a
+   `qmstop` with nothing after it) — Proxmox doesn't always finish
+   releasing the VM's lock in the same instant the stop task is marked
+   complete. Fixed with a short retry (up to 3 attempts, 2s apart).
+3. **Proxmox's `sshkeys` config parameter needs *double* percent-encoding.**
+   Sending the raw public key through the normal single-encoding form (as
+   every other parameter uses) got `400 Parameter verification failed` /
+   `invalid format - invalid urlencoded string: <the raw key>` — Proxmox
+   url-decodes this one field an extra time on top of the HTTP layer's own
+   decode, so what needs to survive *that* decode is a validly
+   percent-encoded string. Fixed by pre-encoding the key once before
+   `api_post`'s own encoding runs.
+4. **A cloned node's real NIC was indistinguishable from `docker0` by name
+   alone, and separately never got a DHCP lease at all until `ipconfig0`
+   was set explicitly.** Two compounding issues found via `qm guest exec
+   103 -- ip a`/`cloud-init status --long`: (a) the golden template
+   installs Docker, so every clone also has a `docker0` bridge with its
+   own non-loopback IPv4 (`172.17.0.1`) — a "just skip lo" interface
+   filter happily returned that instead of waiting for the real NIC.
+   Fixed by matching the guest agent's reported interface against the
+   clone's actual `net0` MAC (read back from its config, retried a few
+   times for the same "task done, side effect not yet visible" reason as
+   bug #2) instead of guessing by name. (b) Proxmox's own auto-generated
+   cloud-init drive sets `dsmode: net` in its meta-data, under which
+   cloud-init does not configure networking itself at all — leaving
+   `ipconfig0` unset (which does mean "DHCP" for the golden template's own
+   *hand-built* NoCloud ISO, a genuinely different mechanism) left the
+   real NIC administratively **down**, not just unleased. Fixed by
+   explicitly setting `ipconfig0=ip=dhcp` on every clone.
+
 ## 6. Not yet covered / open
 
-- **6.1 Node lifecycle.** Create/destroy/clone-from-template/cloud-init are
-  explicitly out of scope for this slice (per the user, deferred until a
-  golden VM template exists — see TODO.md's standing "golden image"
-  item). `Backend` the trait only has `status` today.
+- **6.1 Node lifecycle.** ~~Create/destroy/clone-from-template/cloud-init
+  are explicitly out of scope for this slice~~ — implemented and
+  live-verified 2026-08-29, see §7. Still open: a per-node static-IP
+  override (DHCP-only for now), and Phase 6's actual deploy-onto-node step.
 - **6.2 TLS verification is unconditionally disabled.**
   `ProxmoxBackend::new` always sets `danger_accept_invalid_certs(true)` —
   correct for this self-signed homelab box, but means a *compromised*

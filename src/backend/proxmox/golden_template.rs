@@ -40,6 +40,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use super::api::{
+    DEFAULT_TASK_TIMEOUT, api_delete, api_get, api_post, api_put, api_upload, next_vmid,
+    run_and_wait, start_vm, stop_vm,
+};
 use super::{GoldenTemplateNetwork, ProxmoxBackend};
 use crate::db::Db;
 use crate::db::enums::GoldenTemplateStatus;
@@ -56,9 +60,7 @@ const TEMPLATE_NAME: &str = "nullnet-lab-golden";
 /// take several minutes, and this only ever runs once per backend.
 const PROVISION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const POWEROFF_POLL_INTERVAL: Duration = Duration::from_secs(10);
-const DEFAULT_TASK_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_TASK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-const TASK_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// `#cloud-config` for the one-off provisioning boot. Static — nothing
 /// here depends on a specific backend, so it's a plain constant rather than
@@ -184,16 +186,13 @@ pub(super) async fn provision(
 /// finished job already cleaned up its own cidata ISO, so that delete is
 /// expected to no-op too.
 pub(super) async fn cancel_and_cleanup(backend: &ProxmoxBackend, vmid: i64) {
-    // Proxmox refuses to destroy a running VM outright ("VM is running -
-    // destroy failed") — confirmed live: a job cancelled mid-flight leaves
-    // the VM running (it's still installing packages), so `qm destroy`
-    // alone silently no-ops here every time without this. Best-effort: it
-    // might already be stopped (a `ready` template always is — `qm
-    // template` itself requires that — and so would a job that failed
-    // after its own poweroff), or never even started, both fine.
-    let _ = stop_vm(backend, vmid).await;
-    let path = format!("/nodes/{}/qemu/{vmid}?purge=1", backend.node);
-    let _ = api_delete(backend, &path).await;
+    // `api::destroy_vm` stops the VM before destroying it — Proxmox refuses
+    // to destroy a running VM outright ("VM is running - destroy failed"),
+    // confirmed live: a job cancelled mid-flight leaves the VM running
+    // (it's still installing packages). Best-effort either way: it might
+    // already be stopped (a `ready` template always is — `qm template`
+    // itself requires that), or never even started.
+    super::api::destroy_vm(backend, vmid).await;
     let filename = format!("{CIDATA_PREFIX}-{vmid}.iso");
     let _ = delete_cidata(backend, &filename).await;
 }
@@ -202,156 +201,7 @@ async fn log(db: &Db, template_id: &str, line: &str) {
     let _ = db.golden_templates().append_log(template_id, line).await;
 }
 
-// ---- Proxmox HTTP plumbing -------------------------------------------------
-
-async fn check_response(response: reqwest::Response) -> anyhow::Result<Value> {
-    let status = response.status();
-    let body: Value = response.json().await.unwrap_or(Value::Null);
-    if !status.is_success() {
-        let message = body
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("request failed");
-        anyhow::bail!("proxmox API error (HTTP {status}): {message}");
-    }
-    Ok(body)
-}
-
-/// Proxmox's actual REST API lives under `/api2/json`, not at the plain
-/// host root — `backend.api_url` is just the bare `https://host:8006` base
-/// (see `ProxmoxBackend::new`), so every request built here needs this
-/// prefix added explicitly. Missed here originally (this module's own
-/// `api_get`/`api_post`/etc. built bare-root URLs while `status()` in
-/// `mod.rs` correctly included the prefix) — caught the first time this
-/// code actually ran against a live Proxmox instance rather than only
-/// unit tests, where every request 500'd at the very first step.
-fn api_path(backend: &ProxmoxBackend, path: &str) -> String {
-    format!("{}/api2/json{path}", backend.api_url)
-}
-
-async fn api_get(backend: &ProxmoxBackend, path: &str) -> anyhow::Result<Value> {
-    let response = backend
-        .client
-        .get(api_path(backend, path))
-        .header("Authorization", &backend.auth_header)
-        .send()
-        .await?;
-    check_response(response).await
-}
-
-async fn api_post(
-    backend: &ProxmoxBackend,
-    path: &str,
-    form: &[(&str, &str)],
-) -> anyhow::Result<Value> {
-    let response = backend
-        .client
-        .post(api_path(backend, path))
-        .header("Authorization", &backend.auth_header)
-        .form(form)
-        .send()
-        .await?;
-    check_response(response).await
-}
-
-async fn api_put(
-    backend: &ProxmoxBackend,
-    path: &str,
-    form: &[(&str, &str)],
-) -> anyhow::Result<Value> {
-    let response = backend
-        .client
-        .put(api_path(backend, path))
-        .header("Authorization", &backend.auth_header)
-        .form(form)
-        .send()
-        .await?;
-    check_response(response).await
-}
-
-async fn api_delete(backend: &ProxmoxBackend, path: &str) -> anyhow::Result<Value> {
-    let response = backend
-        .client
-        .delete(api_path(backend, path))
-        .header("Authorization", &backend.auth_header)
-        .send()
-        .await?;
-    check_response(response).await
-}
-
-async fn api_upload(
-    backend: &ProxmoxBackend,
-    path: &str,
-    content: &str,
-    filename: &str,
-    bytes: Vec<u8>,
-) -> anyhow::Result<Value> {
-    // Proxmox's upload endpoint is unusual: the multipart field carrying the
-    // bytes is itself named "filename" (its own `Content-Disposition`
-    // filename attribute becomes the target name in storage) — verified
-    // live, this isn't a separate "filename" text field alongside it.
-    let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_string());
-    let form = reqwest::multipart::Form::new()
-        .text("content", content.to_string())
-        .part("filename", part);
-    let response = backend
-        .client
-        .post(api_path(backend, path))
-        .header("Authorization", &backend.auth_header)
-        .multipart(form)
-        .send()
-        .await?;
-    check_response(response).await
-}
-
-/// Most Proxmox write endpoints hand back either a UPID (async task — wait
-/// for it) or `null` (already applied synchronously) — this makes the two
-/// cases uniform for callers.
-async fn run_and_wait(
-    backend: &ProxmoxBackend,
-    data: Value,
-    timeout: Duration,
-) -> anyhow::Result<()> {
-    match data.as_str() {
-        Some(upid) if upid.starts_with("UPID:") => poll_task(backend, upid, timeout).await,
-        _ => Ok(()),
-    }
-}
-
-async fn poll_task(backend: &ProxmoxBackend, upid: &str, timeout: Duration) -> anyhow::Result<()> {
-    let path = format!("/nodes/{}/tasks/{upid}/status", backend.node);
-    let deadline = Instant::now() + timeout;
-    loop {
-        let body = api_get(backend, &path).await?;
-        let data = body.get("data").cloned().unwrap_or(Value::Null);
-        let status = data.get("status").and_then(Value::as_str).unwrap_or("");
-        if status == "stopped" {
-            return match data.get("exitstatus").and_then(Value::as_str) {
-                Some("OK") => Ok(()),
-                Some(other) => anyhow::bail!("proxmox task failed: {other}"),
-                None => anyhow::bail!("proxmox task stopped with no exit status"),
-            };
-        }
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "timed out waiting for proxmox task {upid} to finish"
-        );
-        tokio::time::sleep(TASK_POLL_INTERVAL).await;
-    }
-}
-
 // ---- Provisioning steps -----------------------------------------------------
-
-async fn next_vmid(backend: &ProxmoxBackend) -> anyhow::Result<i64> {
-    let body = api_get(backend, "/cluster/nextid").await?;
-    let id_str = body
-        .get("data")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("unexpected /cluster/nextid response shape"))?;
-    id_str
-        .parse()
-        .map_err(|e| anyhow::anyhow!("invalid vmid '{id_str}' from proxmox: {e}"))
-}
 
 /// Checks (never changes) whether `backend.image_storage` already allows
 /// `import` content — required for `download-url`/`import-from` to work at
@@ -537,30 +387,19 @@ async fn attach_cidata(backend: &ProxmoxBackend, vmid: i64, filename: &str) -> a
     .await
 }
 
-async fn start_vm(backend: &ProxmoxBackend, vmid: i64) -> anyhow::Result<()> {
-    let path = format!("/nodes/{}/qemu/{vmid}/status/start", backend.node);
-    let body = api_post(backend, &path, &[]).await?;
-    run_and_wait(
-        backend,
-        body.get("data").cloned().unwrap_or(Value::Null),
-        DEFAULT_TASK_TIMEOUT,
-    )
-    .await
-}
-
-async fn stop_vm(backend: &ProxmoxBackend, vmid: i64) -> anyhow::Result<()> {
-    let path = format!("/nodes/{}/qemu/{vmid}/status/stop", backend.node);
-    let body = api_post(backend, &path, &[]).await?;
-    run_and_wait(
-        backend,
-        body.get("data").cloned().unwrap_or(Value::Null),
-        DEFAULT_TASK_TIMEOUT,
-    )
-    .await
-}
-
 /// Polls until the VM reports `stopped` (see this module's doc comment for
 /// why that's the success signal) or `PROVISION_TIMEOUT` elapses.
+///
+/// Requires having observed `running` at least once before a `stopped`
+/// reading counts — confirmed live that `status/current` can still
+/// momentarily reflect the pre-start "stopped" state for a brief window
+/// right after `qmstart`'s own task reports `OK` (the task completing
+/// doesn't guarantee `pvestatd` has already caught up). Without this guard,
+/// the very first poll right after boot can read that stale value and
+/// declare success before the VM has done anything at all — caught for
+/// real: the job raced ahead into `qmtemplate` while the VM was still
+/// booting, which failed with "you can't convert a VM to template if VM is
+/// running" once it actually came up a moment later.
 async fn wait_for_poweroff(
     backend: &ProxmoxBackend,
     vmid: i64,
@@ -570,6 +409,7 @@ async fn wait_for_poweroff(
     let path = format!("/nodes/{}/qemu/{vmid}/status/current", backend.node);
     let deadline = Instant::now() + PROVISION_TIMEOUT;
     let mut polls = 0u32;
+    let mut seen_running = false;
     loop {
         let body = api_get(backend, &path).await?;
         let status = body
@@ -577,7 +417,9 @@ async fn wait_for_poweroff(
             .and_then(|d| d.get("status"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        if status == "stopped" {
+        if status == "running" {
+            seen_running = true;
+        } else if status == "stopped" && seen_running {
             return Ok(());
         }
         anyhow::ensure!(

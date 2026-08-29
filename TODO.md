@@ -222,10 +222,98 @@ just no longer the opening screen.
       live by inserting a real node row directly and confirming the delete
       is refused, then succeeds once the node is removed. See
       `tests/proxmox-backend-scenarios.md` §3–5.
-- [ ] Node lifecycle: create/destroy node, deploy artifact to node,
-      lifecycle control, revoke node access.
-- [ ] Implement the Proxmox side of the above — clone from the golden
-      template below, boot, cloud-init IP/hostname/SSH key injection.
+- [x] **Node lifecycle: create/destroy, start/stop/restart — implemented
+      and verified end-to-end** (2026-08-28/29, `phase-5-node-lifecycle`
+      branch). Deliberately scoped to VM-level lifecycle only: deploying/running an
+      actual nullnet build on a node is Phase 6's job once a node exists,
+      not this slice's. `nodes` gained `ssh_public_key`/`ssh_private_key_enc`
+      (AES-GCM at rest, same convention as `backends.credential_enc`) and a
+      `log`/`error_message` pair mirroring `golden_templates`' own
+      step-by-step job reporting. `Backend` gained
+      `provision_node`/`destroy_node`/`set_node_power` (start/stop/restart —
+      "revoke access" folds into destroy for V1, per README's own open
+      question: no separate credential/auth channel to a node exists before
+      Phase 6 anyway); `backend::proxmox::node` implements all three purely
+      through the REST API, same no-SSH-to-the-host convention as
+      `golden_template`. Key design point: unlike the golden-template job
+      itself, a cloned node genuinely has `qemu-guest-agent` running (the
+      template's own provisioning script installed and enabled it), so
+      success is decided by polling `agent/network-get-interfaces` for a
+      real IP, not a poweroff-or-timeout guess — a strictly better signal
+      than the golden template gets to use. Each node also gets its own
+      fresh ed25519 keypair (`ssh-key` crate, not a shelled-out
+      `ssh-keygen`) injected via cloud-init's `sshkeys=`, with `ciuser=root`
+      pinned explicitly so Phase 6's deploy step has one predictable login
+      regardless of what distro a future golden template ends up using.
+      `POST/DELETE /api/nodes`, `POST /api/nodes/{id}/power` (start/stop/
+      restart) added, following the same background-job/`AbortHandle`-
+      registry pattern `api::backends`'s golden-template job already
+      established; a minimal `POST /api/entries` was also added since
+      nothing could create one before now, and nodes need somewhere to
+      attach. Also refactored `golden_template.rs`'s HTTP plumbing
+      (`api_path`/`api_get`/... /`poll_task`/`start_vm`/`stop_vm`/
+      `destroy_vm`/`next_vmid`) out into a shared `proxmox::api` module,
+      since `node.rs` needed the exact same helpers. UI: minimal
+      `AddNodeForm`/`AddEntryForm`, start/stop/restart buttons, and a
+      `NodeStatusCell` showing live status/log/error — `NodesSection`
+      polls the whole node list while any row is still pending/
+      provisioning (no dedicated per-node status endpoint needed, unlike
+      the golden template's, since `list_nodes` already returns everything
+      a row needs). Unit-tested (guest-agent response parsing, keypair
+      generation, NIC-MAC matching) and **live-verified end-to-end against
+      the real box** — create (clone → boot → real DHCP-leased IP,
+      independently confirmed via `qm guest exec`/`ip a`, not just the
+      app's own report), start/stop/restart, delete-when-running, and
+      delete-mid-provisioning-cancellation all exercised for real, plus the
+      existing "can't delete a backend with a node on it" guard re-checked
+      with an actual node in place. Caught and fixed four more real bugs in
+      the process — see `tests/proxmox-backend-scenarios.md` §7 for the
+      full list: a stale-`stopped` race in the golden template's own
+      `wait_for_poweroff` (pre-existing, only surfaced now because this was
+      the first time `provision()` ran again after the earlier refactor),
+      a destroy-right-after-stop race needing a short retry, Proxmox's
+      `sshkeys` parameter needing *double* percent-encoding, and a cloned
+      node's real NIC being indistinguishable from its own `docker0`
+      bridge by name alone (fixed by matching on MAC) combined with
+      Proxmox's auto-generated cloud-init drive not defaulting to DHCP the
+      way the golden template's own hand-built cidata ISO does (fixed by
+      setting `ipconfig0=ip=dhcp` explicitly on every clone).
+- [x] **Decoupled nodes from Entries; reworked status and role** (2026-08-29,
+      found by the user testing the above — they'd assumed a node could be
+      added to a backend without an Entry exising first). `nodes.entry_id`
+      is now nullable (`ON DELETE SET NULL`, not `CASCADE` — a node is a
+      resource pooled on a backend first, not owned by an Entry, so
+      deleting the Entry frees it back to the pool rather than destroying
+      it). `NodeStatus` moves from pending/provisioning/running/stopped/
+      error/destroyed to **preparing/idle/occupied/offline/error** —
+      `idle`/`occupied` are always derived from whether `entry_id` is set
+      (`db::enums::active_status_for`), never tracked as an independent
+      flag that could drift out of sync with it. `role` (a single
+      server|proxy|client value) is replaced by two independent
+      `runs_server`/`runs_proxy` flags — never mutually exclusive, a single
+      node can genuinely run both at once; every node always also runs
+      nullnet-client, which is universal and isn't its own column. Standing
+      topology rule, documented but **not yet enforced anywhere** (a
+      deliberate choice — blocking it at node-assignment time would fight a
+      normal incrementally-built-up topology; the natural place is Phase
+      6's actual deploy trigger, once that exists): an Entry's topology
+      needs at least one node with `runs_server` and at least one with
+      `runs_proxy` among its assigned nodes before it's really deployable.
+      Assigning/reassigning a node to an Entry after creation is
+      deliberately **not** built yet (per the user, not needed until
+      Phase 6's deployment work exists) — for now `entry_id` can only be
+      set at node-creation time. Migration rebuilds the whole `nodes` table
+      (SQLite can't relax a `NOT NULL`/change a FK's `ON DELETE` action in
+      place) with a hand-written data-preserving `INSERT ... SELECT` —
+      covered by a real test (`db::tests::
+      node_rework_migration_preserves_data_from_the_old_role_and_status_shape`)
+      that applies every prior migration, inserts old-shape rows via raw
+      SQL, runs this migration, and checks the mapping — not just a
+      fresh-DB "does it open" check, which would never have exercised the
+      mapping logic at all. That test itself caught a real, wrong assumption
+      in its first draft (that a raw connection wouldn't enforce FK
+      constraints without an explicit `PRAGMA foreign_keys = ON` — this
+      bundled SQLite build does anyway).
 - [x] **Golden template automation — implemented and verified end-to-end**
       (2026-08-28). New
       `golden_templates` table (one row per backend: `status` — pending/
@@ -431,3 +519,11 @@ just no longer the opening screen.
 - [ ] Exact semantics of "remove access to a node."
 - [ ] Backends beyond Proxmox.
 - [ ] Multi-Entry network isolation on a shared backend.
+- [ ] Assign/reassign an existing node to an Entry after creation (today
+      `entry_id` can only be set at node-creation time) — build this
+      alongside Phase 6's deployment work, per the user.
+- [ ] Enforce the node-topology rule (an Entry needs ≥1 `runs_server` node
+      and ≥1 `runs_proxy` node among its assigned nodes) at Phase 6's actual
+      deploy trigger — deliberately not enforced any earlier (e.g. at node
+      assignment), since a topology being momentarily incomplete while it's
+      being built up isn't an error.

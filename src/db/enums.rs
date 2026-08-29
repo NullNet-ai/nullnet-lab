@@ -31,20 +31,35 @@ macro_rules! text_enum {
     };
 }
 
-text_enum!(NodeRole {
-    Server => "server",
-    Proxy => "proxy",
-    Client => "client",
+// Preparing: row created, clone/boot in progress — not usable yet.
+// Idle: up and healthy, no Entry assigned.
+// Occupied: up and healthy, assigned to an Entry. Always derive this via
+//   `active_status_for` rather than constructing it directly — it must
+//   agree with whether `entry_id` is actually set, or the two can drift
+//   out of sync.
+// Offline: powered off (via an explicit stop, or a failed provisioning
+//   run leaving the VM off).
+// Error: a provisioning or power step failed — see the row's `error_message`.
+text_enum!(NodeStatus {
+    Preparing => "preparing",
+    Idle => "idle",
+    Occupied => "occupied",
+    Offline => "offline",
+    Error => "error",
 });
 
-text_enum!(NodeStatus {
-    Pending => "pending",
-    Provisioning => "provisioning",
-    Running => "running",
-    Stopped => "stopped",
-    Error => "error",
-    Destroyed => "destroyed",
-});
+/// The right status for a node that just came up (finished provisioning,
+/// or was started/restarted) — `Occupied` if `entry_id` is set, `Idle`
+/// otherwise. Centralizes this so "is this node occupied" always agrees
+/// with `entry_id` instead of being a second, independently-set flag that
+/// could drift out of sync with it.
+pub(crate) fn active_status_for(entry_id: Option<&str>) -> NodeStatus {
+    if entry_id.is_some() {
+        NodeStatus::Occupied
+    } else {
+        NodeStatus::Idle
+    }
+}
 
 text_enum!(BuildStatus {
     Pending => "pending",

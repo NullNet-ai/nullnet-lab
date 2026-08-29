@@ -99,14 +99,24 @@ pub(crate) struct NewEntry<'a> {
 pub(crate) struct Node {
     pub(crate) id: String,
     pub(crate) backend_id: String,
-    pub(crate) entry_id: String,
+    /// `None` until assigned to an Entry — a node is a resource pooled on a
+    /// backend first, occupied by an Entry only once actually assigned.
+    pub(crate) entry_id: Option<String>,
     pub(crate) name: String,
-    pub(crate) role: String,
+    /// Independent, not mutually exclusive — a single node can genuinely
+    /// run both a server and a proxy at once. Every node always also runs
+    /// nullnet-client; that's universal, so it isn't its own column.
+    pub(crate) runs_server: bool,
+    pub(crate) runs_proxy: bool,
     pub(crate) status: String,
     pub(crate) remote_ref: Option<String>,
     pub(crate) ip: Option<String>,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
+    pub(crate) ssh_public_key: Option<String>,
+    pub(crate) ssh_private_key_enc: Option<String>,
+    pub(crate) log: String,
+    pub(crate) error_message: Option<String>,
 }
 
 #[derive(Insertable, Debug, Clone)]
@@ -115,9 +125,10 @@ pub(crate) struct Node {
 pub(crate) struct NewNode<'a> {
     pub(crate) id: &'a str,
     pub(crate) backend_id: &'a str,
-    pub(crate) entry_id: &'a str,
+    pub(crate) entry_id: Option<&'a str>,
     pub(crate) name: &'a str,
-    pub(crate) role: &'a str,
+    pub(crate) runs_server: bool,
+    pub(crate) runs_proxy: bool,
     pub(crate) status: &'a str,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
@@ -131,6 +142,10 @@ pub(crate) struct NodeUpdate<'a> {
     pub(crate) remote_ref: Option<&'a str>,
     pub(crate) ip: Option<&'a str>,
     pub(crate) updated_at: Option<i64>,
+    pub(crate) ssh_public_key: Option<&'a str>,
+    pub(crate) ssh_private_key_enc: Option<&'a str>,
+    pub(crate) log: Option<&'a str>,
+    pub(crate) error_message: Option<&'a str>,
 }
 
 #[derive(Queryable, Selectable, Identifiable, Debug, Clone)]

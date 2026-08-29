@@ -12,11 +12,15 @@ const COLORS: Record<string, string> = {
   error: 'text-red-400',
   destroyed: 'text-slate-600',
   online: 'text-emerald-400',
-  offline: 'text-slate-400',
   authorization_rejected: 'text-red-400',
   misconfigured: 'text-amber-400',
   unreachable: 'text-red-400',
   ready: 'text-emerald-400',
+  // NodeStatus (current): preparing/idle/occupied/offline/error.
+  preparing: 'text-amber-400',
+  idle: 'text-sky-400',
+  occupied: 'text-emerald-400',
+  offline: 'text-slate-400',
 }
 
 export function StatusBadge({ status }: { status: string }) {
