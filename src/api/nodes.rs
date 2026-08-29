@@ -1,9 +1,50 @@
-use axum::extract::State;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::error::to_response;
-use crate::db;
+use crate::backend::{self, NodePowerAction};
+use crate::db::enums::NodeRole;
+use crate::{crypto, db};
+
+/// Tracks each node's in-flight provisioning background task by `node_id`,
+/// purely so `delete_node` can cancel it — same shape and same reasoning as
+/// `backends::GoldenTemplateJobs` (kept as its own small type rather than a
+/// shared generic registry, consistent with this codebase's per-purpose
+/// repository/type style elsewhere). Nothing here persists: a job still
+/// `pending`/`provisioning` after a restart is simply no longer cancellable
+/// this way, same as it would be un-resumable either.
+#[derive(Clone, Default)]
+pub(crate) struct NodeJobs {
+    handles: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+}
+
+impl NodeJobs {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn register(&self, node_id: String, handle: tokio::task::AbortHandle) {
+        self.handles.lock().unwrap().insert(node_id, handle);
+    }
+
+    fn remove(&self, node_id: &str) {
+        self.handles.lock().unwrap().remove(node_id);
+    }
+
+    /// Aborts this node's job if one is still running, and forgets it
+    /// either way — a no-op if it already finished or never existed.
+    fn abort(&self, node_id: &str) {
+        if let Some(handle) = self.handles.lock().unwrap().remove(node_id) {
+            handle.abort();
+        }
+    }
+}
 
 /// Public view of a `Node` row. Deliberately excludes `ssh_private_key_enc`
 /// — that's an encrypted secret Phase 6's deploy step will need, and must
@@ -57,4 +98,228 @@ pub(crate) async fn list_nodes(State(db): State<db::Db>) -> impl IntoResponse {
             .await
             .map(|rows| rows.into_iter().map(NodeView::from).collect::<Vec<_>>()),
     )
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CreateNodeRequest {
+    entry_id: String,
+    backend_id: String,
+    name: String,
+    role: String,
+}
+
+/// Creates a node and spawns its provisioning job in the background — never
+/// on the request that creates it, same "don't block on a slow job"
+/// convention as `api::backends::create_backend`. Refuses up front (before
+/// even inserting the `pending` row) if the backend has no `ready` golden
+/// template yet, or if the role/entry/backend references don't resolve —
+/// `Backend::provision_node` re-checks the golden template regardless, but
+/// there's no reason to create a row doomed to fail immediately.
+pub(crate) async fn create_node(
+    State(db): State<db::Db>,
+    State(jobs): State<NodeJobs>,
+    Json(body): Json<CreateNodeRequest>,
+) -> impl IntoResponse {
+    let name = body.name.trim();
+    if name.is_empty() {
+        return (StatusCode::BAD_REQUEST, "name must not be blank").into_response();
+    }
+    let role: NodeRole = match body.role.parse() {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+
+    let backend_row = match db.backends().get(&body.backend_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return (StatusCode::BAD_REQUEST, "no such backend").into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    match db.entries().get(&body.entry_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return (StatusCode::BAD_REQUEST, "no such entry").into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+    match db.golden_templates().get_by_backend(&backend_row.id).await {
+        Ok(Some(t)) if t.status == "ready" => {}
+        Ok(Some(t)) => {
+            return (
+                StatusCode::CONFLICT,
+                format!(
+                    "this backend's golden template isn't ready yet (status: {})",
+                    t.status
+                ),
+            )
+                .into_response();
+        }
+        Ok(None) => {
+            return (
+                StatusCode::CONFLICT,
+                "this backend has no golden template yet",
+            )
+                .into_response();
+        }
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+
+    let node = match db
+        .nodes()
+        .create(&backend_row.id, &body.entry_id, name, role)
+        .await
+    {
+        Ok(n) => n,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    spawn_node_job(db, jobs, node.id.clone(), backend_row);
+
+    (StatusCode::CREATED, Json(NodeView::from(node))).into_response()
+}
+
+/// Registers the spawned task's `AbortHandle` in `jobs` so `delete_node` can
+/// cancel it later — same convention as
+/// `api::backends::spawn_golden_template_job`, see there for the full
+/// reasoning.
+fn spawn_node_job(db: db::Db, jobs: NodeJobs, node_id: String, backend_row: db::models::Backend) {
+    let jobs_for_task = jobs.clone();
+    let node_id_for_task = node_id.clone();
+    let handle = tokio::spawn(async move {
+        run_node_job(&db, &node_id_for_task, &backend_row).await;
+        jobs_for_task.remove(&node_id_for_task);
+    });
+    jobs.register(node_id, handle.abort_handle());
+}
+
+async fn run_node_job(db: &db::Db, node_id: &str, backend_row: &db::models::Backend) {
+    let credential = match crypto::cipher().decrypt(&backend_row.credential_enc) {
+        Ok(c) => c,
+        Err(e) => {
+            fail_node(db, node_id, &e.to_string()).await;
+            return;
+        }
+    };
+    let adapter = match backend::from_kind(
+        &backend_row.kind,
+        &backend_row.api_url,
+        &credential,
+        &backend_row.config,
+    ) {
+        Ok(a) => a,
+        Err(e) => {
+            fail_node(db, node_id, &e.to_string()).await;
+            return;
+        }
+    };
+
+    if let Err(e) = adapter.provision_node(db, node_id).await {
+        fail_node(db, node_id, &e.to_string()).await;
+    }
+}
+
+async fn fail_node(db: &db::Db, node_id: &str, message: &str) {
+    let _ = db
+        .nodes()
+        .set_status(node_id, db::enums::NodeStatus::Error, Some(message))
+        .await;
+}
+
+/// Deletes a node: cancels its in-flight provisioning job (if any) and
+/// tears down whatever it created on the real backend, regardless of the
+/// job's final status — same "any recorded remote_ref is worth destroying"
+/// reasoning as `api::backends::delete_backend`'s golden-template cleanup.
+pub(crate) async fn delete_node(
+    State(db): State<db::Db>,
+    State(jobs): State<NodeJobs>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let row = match db.nodes().get(&id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    jobs.abort(&id);
+    if let Some(remote_ref) = &row.remote_ref
+        && let Some(adapter) = live_adapter(&db, &row.backend_id).await
+    {
+        adapter.destroy_node(remote_ref).await;
+    }
+
+    match db.nodes().delete(&id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PowerRequest {
+    action: PowerActionRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PowerActionRequest {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl From<PowerActionRequest> for NodePowerAction {
+    fn from(a: PowerActionRequest) -> Self {
+        match a {
+            PowerActionRequest::Start => NodePowerAction::Start,
+            PowerActionRequest::Stop => NodePowerAction::Stop,
+            PowerActionRequest::Restart => NodePowerAction::Restart,
+        }
+    }
+}
+
+/// Starts, stops, or restarts an already-provisioned node — refuses with
+/// `409` if the node has no `remote_ref` yet (still provisioning, or
+/// provisioning never got far enough to create anything).
+pub(crate) async fn set_node_power(
+    State(db): State<db::Db>,
+    Path(id): Path<String>,
+    Json(body): Json<PowerRequest>,
+) -> impl IntoResponse {
+    let row = match db.nodes().get(&id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(remote_ref) = &row.remote_ref else {
+        return (
+            StatusCode::CONFLICT,
+            "this node has nothing provisioned yet",
+        )
+            .into_response();
+    };
+    let Some(adapter) = live_adapter(&db, &row.backend_id).await else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not reach this node's backend",
+        )
+            .into_response();
+    };
+
+    let action: NodePowerAction = body.action.into();
+    if let Err(e) = adapter.set_node_power(remote_ref, action).await {
+        return (StatusCode::BAD_GATEWAY, e.to_string()).into_response();
+    }
+
+    let new_status = match action {
+        NodePowerAction::Start | NodePowerAction::Restart => db::enums::NodeStatus::Running,
+        NodePowerAction::Stop => db::enums::NodeStatus::Stopped,
+    };
+    let _ = db.nodes().set_status(&id, new_status, None).await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Decrypts `backend_id`'s stored credential and constructs its adapter.
+/// `None` on any failure along the way (backend gone, bad credential,
+/// unknown kind) — every caller here treats that as "can't reach the
+/// backend right now", not a distinct error worth its own message.
+async fn live_adapter(db: &db::Db, backend_id: &str) -> Option<Box<dyn backend::Backend>> {
+    let row = db.backends().get(backend_id).await.ok()??;
+    let credential = crypto::cipher().decrypt(&row.credential_enc).ok()?;
+    backend::from_kind(&row.kind, &row.api_url, &credential, &row.config).ok()
 }
