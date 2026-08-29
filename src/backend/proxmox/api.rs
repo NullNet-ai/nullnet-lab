@@ -190,5 +190,20 @@ pub(super) async fn stop_vm(backend: &ProxmoxBackend, vmid: i64) -> anyhow::Resu
 pub(super) async fn destroy_vm(backend: &ProxmoxBackend, vmid: i64) {
     let _ = stop_vm(backend, vmid).await;
     let path = format!("/nodes/{}/qemu/{vmid}?purge=1", backend.node);
-    let _ = api_delete(backend, &path).await;
+    // Retried a couple of times, not just attempted once: confirmed live
+    // that a destroy issued immediately after `stop_vm`'s own task reports
+    // `OK` can still fail (no `qmdestroy` task even gets queued) — Proxmox
+    // apparently doesn't always finish releasing the VM's lock/lockfile in
+    // the same instant the stop task itself is marked done. A short retry
+    // window is cheap and harmless when it isn't needed; still silently
+    // gives up after this many attempts, same best-effort contract as
+    // before.
+    for attempt in 0..3 {
+        if api_delete(backend, &path).await.is_ok() {
+            return;
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
 }
