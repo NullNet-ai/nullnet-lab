@@ -1,12 +1,5 @@
-// `kind`/`hardware_minimums`/`preflight`/`from_kind`/`from_db` are all live
-// in main.rs's startup gate. Only `build` — the part that actually clones
-// and compiles — has no production caller yet, since there's no HTTP
-// trigger until a later phase wires one up; it's exercised by
-// `builder/local/tests.rs` only. Re-check before removing this allow once a
-// real build-trigger caller lands.
-#![allow(dead_code)]
-
 mod local;
+pub(crate) mod queue;
 
 pub(crate) use local::{LocalBuilder, LocalBuilderConfig};
 

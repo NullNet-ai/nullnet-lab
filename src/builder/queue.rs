@@ -1,0 +1,245 @@
+//! Serializes builds through a single persistent worker task, sized by the
+//! configured builder's own `Builder::max_concurrent_builds()` — needed
+//! because `LocalBuilder` shares one mutable git checkout across every
+//! build (see `local::git::checkout`'s `--force --detach` in place); two
+//! builds running concurrently against it can silently produce a binary
+//! that's a mix of two commits. `api::entries::trigger_build` submits here
+//! instead of spawning its own task directly.
+//!
+//! This is this codebase's first persistent background task — every other
+//! job (`api::nodes::NodeJobs`, `api::backends::GoldenTemplateJobs`,
+//! `api::entries::DeployJobs`) is a one-shot task spawned per request, with
+//! no queueing. `BuildStatus::Pending` already means "queued" (set the
+//! instant a `Build` row is created, before this queue even sees it) — no
+//! new status was needed, just a mechanism that makes that window real.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::{Semaphore, mpsc};
+
+use super::Builder;
+use crate::db::Db;
+use crate::db::enums::BuildStatus;
+
+/// Tracks each Entry's in-flight (queued-or-running) build by `entry_id` —
+/// a presence set, not an `AbortHandle` registry like `api::nodes::
+/// NodeJobs`/`api::backends::GoldenTemplateJobs`: with no `DELETE /api/
+/// entries/{id}` endpoint yet, nothing ever needs to cancel a build, only
+/// ask "is one already in flight for this Entry" (the `409` guard in
+/// `api::entries::trigger_build`). `register` is called at *submit* time
+/// (right after `db.builds().create`), not once the worker actually starts
+/// the build, so two rapid triggers for the same Entry can't both queue
+/// before the flag is set. Revisit as a real registry if/when Entry
+/// deletion needs to cancel a queued-but-not-yet-started build.
+#[derive(Clone, Default)]
+pub(crate) struct BuildJobs {
+    running: Arc<Mutex<HashSet<String>>>,
+}
+
+impl BuildJobs {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn register(&self, entry_id: String) {
+        self.running.lock().unwrap().insert(entry_id);
+    }
+
+    fn remove(&self, entry_id: &str) {
+        self.running.lock().unwrap().remove(entry_id);
+    }
+
+    pub(crate) fn is_running(&self, entry_id: &str) -> bool {
+        self.running.lock().unwrap().contains(entry_id)
+    }
+}
+
+pub(crate) struct BuildTask {
+    pub(crate) entry_id: String,
+    pub(crate) build_id: String,
+    pub(crate) git_ref: String,
+}
+
+/// A `Clone`-able handle for submitting builds to the queue — the
+/// `mpsc::Sender` itself already is, this just gives the "submit" verb a
+/// name at call sites instead of a bare `.send(...).await`.
+#[derive(Clone)]
+pub(crate) struct BuildQueueHandle {
+    tx: mpsc::Sender<BuildTask>,
+}
+
+impl BuildQueueHandle {
+    /// Non-blocking in practice — the channel is generously bounded (§
+    /// `spawn`), so a caller (an HTTP handler) never waits on a full queue.
+    pub(crate) async fn submit(&self, task: BuildTask) {
+        // The only way this can fail is if the worker task itself panicked
+        // and dropped the receiver — nothing a caller can do about that
+        // beyond what's already true of every other job type here (a
+        // process-level bug, not a per-request error to surface).
+        let _ = self.tx.send(task).await;
+    }
+}
+
+/// Spawns the queue's worker task once and returns the two handles callers
+/// need: `BuildJobs` for the per-Entry "already running" guard, and
+/// `BuildQueueHandle` to submit new builds. `builder` sizes the worker's
+/// concurrency limiter once, at startup — matching how the hardware/
+/// software gate in `main.rs` is also a startup-time-only read of the
+/// configured builder; changing the builder kind via `/api/builder-config`
+/// while running won't retroactively resize this until a restart.
+pub(crate) fn spawn(db: Db, builder: Option<Box<dyn Builder>>) -> (BuildJobs, BuildQueueHandle) {
+    let jobs = BuildJobs::new();
+    let concurrency = builder.as_ref().map_or(1, |b| b.max_concurrent_builds());
+    let (tx, rx) = mpsc::channel(64);
+
+    tokio::spawn(run_queue(db, rx, jobs.clone(), concurrency));
+
+    (jobs, BuildQueueHandle { tx })
+}
+
+async fn run_queue(db: Db, mut rx: mpsc::Receiver<BuildTask>, jobs: BuildJobs, concurrency: usize) {
+    let semaphore = Arc::new(Semaphore::new(concurrency));
+    while let Some(task) = rx.recv().await {
+        // `unwrap` is safe: this semaphore is never closed while this loop
+        // (which alone holds the only `Arc` clones handed out) is running.
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
+        let db = db.clone();
+        let jobs_for_task = jobs.clone();
+        tokio::spawn(async move {
+            let _permit = permit; // held until this task finishes
+            run_build_job(&db, &task.entry_id, &task.build_id, &task.git_ref).await;
+            jobs_for_task.remove(&task.entry_id);
+        });
+    }
+}
+
+/// Unchanged from `api::entries`'s original per-request version — only
+/// *where* it's called from changed (the queue's worker, not a direct
+/// `tokio::spawn` in the HTTP handler).
+async fn run_build_job(db: &Db, entry_id: &str, build_id: &str, git_ref: &str) {
+    let b = match super::from_db(db).await {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            let _ = db
+                .builds()
+                .set_status(
+                    build_id,
+                    BuildStatus::Failed,
+                    None,
+                    None,
+                    Some("no builder kind chosen"),
+                )
+                .await;
+            return;
+        }
+        Err(e) => {
+            let _ = db
+                .builds()
+                .set_status(
+                    build_id,
+                    BuildStatus::Failed,
+                    None,
+                    None,
+                    Some(&e.to_string()),
+                )
+                .await;
+            return;
+        }
+    };
+
+    if let Err(e) = b.build(db, build_id, git_ref).await {
+        let _ = db
+            .builds()
+            .set_status(
+                build_id,
+                BuildStatus::Failed,
+                None,
+                None,
+                Some(&e.to_string()),
+            )
+            .await;
+        return;
+    }
+
+    // `Builder::build` already recorded success/failure on the build row
+    // itself; only actually link it to the Entry on success.
+    match db.builds().get(build_id).await {
+        Ok(Some(row)) if row.status == BuildStatus::Success.as_str() => {
+            let _ = db.entries().set_current_build(entry_id, build_id).await;
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    async fn test_db() -> Db {
+        crate::crypto::init_from_env().ok();
+        let path = std::env::temp_dir().join(format!(
+            "nullnet-lab-queue-test-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        Db::open(path.to_str().unwrap()).await.unwrap()
+    }
+
+    /// No builder is configured in this test's DB, so every submitted
+    /// build fails fast with a known message — that's exactly what makes
+    /// this a good test of the queue's *dispatch* itself (every submission
+    /// actually gets drained and run, not just the first one) and of
+    /// `BuildJobs`'s register/is_running/remove lifecycle, without needing
+    /// a real git checkout or toolchain. The queue's concurrency limiting
+    /// is a plain `tokio::sync::Semaphore` used in the standard acquire-
+    /// before-spawn/hold-for-task-duration pattern — not separately proven
+    /// here with a fake slow builder, since that primitive's own behavior
+    /// isn't this codebase's to re-verify.
+    #[tokio::test]
+    async fn queue_processes_every_submitted_build_and_clears_its_job_flag() {
+        let db = test_db().await;
+        let entry = db.entries().create("dev").await.unwrap();
+        let (jobs, queue) = spawn(db.clone(), None);
+
+        let mut entry_ids = Vec::new();
+        for i in 0..3 {
+            let build = db.builds().create("main").await.unwrap();
+            let entry_id = format!("{}-{i}", entry.id);
+            jobs.register(entry_id.clone());
+            queue
+                .submit(BuildTask {
+                    entry_id: entry_id.clone(),
+                    build_id: build.id,
+                    git_ref: "main".to_string(),
+                })
+                .await;
+            entry_ids.push(entry_id);
+        }
+
+        // No completion signal to await directly (the queue is fire-and-
+        // forget from a caller's perspective, matching every other job
+        // type in this codebase) — poll with a generous timeout instead of
+        // one fixed sleep, so this isn't flaky under heavy parallel-test
+        // CPU contention.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while entry_ids.iter().any(|id| jobs.is_running(id)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queue did not process every submitted build in time"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let builds = db.builds().list().await.unwrap();
+        assert_eq!(builds.len(), 3);
+        assert!(builds.iter().all(|b| b.status == "failed"));
+        assert!(
+            builds
+                .iter()
+                .all(|b| b.error_message.as_deref() == Some("no builder kind chosen"))
+        );
+        // The wait loop above already proved every job flag cleared —
+        // nothing further to assert here.
+    }
+}

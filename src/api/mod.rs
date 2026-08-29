@@ -17,6 +17,7 @@ use axum::Router;
 use axum::extract::FromRef;
 use axum::routing::{delete, get, patch, post};
 
+use crate::builder::queue::BuildQueueHandle;
 use crate::db;
 use crate::static_files::static_handler;
 
@@ -25,12 +26,16 @@ use crate::static_files::static_handler;
 /// impls beneath) — `golden_template_jobs` exists solely so
 /// `backends::{create,delete}_backend` can register/cancel a backend's
 /// in-flight golden-template task, see `backends::GoldenTemplateJobs`.
+/// `build_jobs`/`build_queue` come in from `main.rs` rather than being
+/// constructed here, since the build queue's worker task must be spawned
+/// exactly once (see `builder::queue::spawn`), not per-router-build.
 #[derive(Clone)]
 struct AppState {
     db: db::Db,
     golden_template_jobs: backends::GoldenTemplateJobs,
     node_jobs: nodes::NodeJobs,
     build_jobs: entries::BuildJobs,
+    build_queue: BuildQueueHandle,
     deploy_jobs: entries::DeployJobs,
 }
 
@@ -58,18 +63,29 @@ impl FromRef<AppState> for entries::BuildJobs {
     }
 }
 
+impl FromRef<AppState> for BuildQueueHandle {
+    fn from_ref(state: &AppState) -> Self {
+        state.build_queue.clone()
+    }
+}
+
 impl FromRef<AppState> for entries::DeployJobs {
     fn from_ref(state: &AppState) -> Self {
         state.deploy_jobs.clone()
     }
 }
 
-pub(crate) fn router(db: db::Db) -> Router {
+pub(crate) fn router(
+    db: db::Db,
+    build_jobs: entries::BuildJobs,
+    build_queue: BuildQueueHandle,
+) -> Router {
     let state = AppState {
         db,
         golden_template_jobs: backends::GoldenTemplateJobs::new(),
         node_jobs: nodes::NodeJobs::new(),
-        build_jobs: entries::BuildJobs::new(),
+        build_jobs,
+        build_queue,
         deploy_jobs: entries::DeployJobs::new(),
     };
     Router::new()
