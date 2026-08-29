@@ -1,0 +1,396 @@
+//! Turns an Entry (a build + an assigned set of nodes) into an actually
+//! running nullnet deployment, over SSH — see `ssh` for the transport and
+//! `env_template` for what gets written to each node's `.env`.
+//!
+//! Deliberately backend-agnostic: everything here only needs a node's `ip`
+//! and its stored SSH keypair (both already populated by Phase 5's
+//! provisioning, regardless of which `Backend` created the node), so this
+//! never touches `backend::Backend` at all.
+
+pub(crate) mod env_template;
+pub(crate) mod ssh;
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use ssh::TempKeyFile;
+
+use crate::db::Db;
+use crate::db::enums::{BuildStatus, DeployStatus, NodeStatus};
+use crate::db::models::Node;
+
+const CA_POLL_TIMEOUT: Duration = Duration::from_secs(60);
+const CA_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Runs a full deploy for `entry_id` — the sole entry point `api::entries`'
+/// deploy-trigger job calls. Always finalizes `entries().finish_deploy`
+/// with the right status/error before returning, whichever way it ends.
+pub(crate) async fn run(db: &Db, entry_id: &str) -> anyhow::Result<()> {
+    let result = run_inner(db, entry_id).await;
+    match &result {
+        Ok(()) => {
+            log(db, entry_id, "deploy finished successfully").await;
+            let _ = db
+                .entries()
+                .finish_deploy(entry_id, DeployStatus::Success, None)
+                .await;
+        }
+        Err(e) => {
+            log(db, entry_id, &format!("deploy failed: {e}")).await;
+            let _ = db
+                .entries()
+                .finish_deploy(entry_id, DeployStatus::Failed, Some(&e.to_string()))
+                .await;
+        }
+    }
+    result
+}
+
+async fn log(db: &Db, entry_id: &str, line: &str) {
+    let _ = db.entries().append_deploy_log(entry_id, line).await;
+}
+
+async fn run_inner(db: &Db, entry_id: &str) -> anyhow::Result<()> {
+    log(db, entry_id, "validating topology").await;
+    let nodes = db.nodes().list_by_entry(entry_id).await?;
+    let (server_node, proxy_node) = validate_topology(&nodes)?;
+
+    log(db, entry_id, "resolving the entry's build").await;
+    let entry = db
+        .entries()
+        .get(entry_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("entry not found"))?;
+    let build_id = entry
+        .current_build_id
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("this entry has no build yet — trigger one first"))?;
+    let build = db
+        .builds()
+        .get(build_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("build not found"))?;
+    anyhow::ensure!(
+        build.status == BuildStatus::Success.as_str(),
+        "the entry's current build did not succeed (status: {})",
+        build.status
+    );
+    let artifact_dir = build
+        .artifact_path
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("build has no artifact"))?;
+    let artifact_dir = Path::new(artifact_dir);
+
+    log(db, entry_id, "loading entry secrets").await;
+    let mut secrets = db
+        .secrets()
+        .get_for_entry(entry_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("entry has no secrets"))?;
+    if secrets.admin_password.is_none() {
+        secrets.admin_password = Some(db.secrets().ensure_admin_password(entry_id).await?);
+    }
+
+    let server_ip = server_node
+        .ip
+        .as_deref()
+        .expect("validated by validate_topology");
+    let proxy_ip = proxy_node
+        .ip
+        .as_deref()
+        .expect("validated by validate_topology");
+    let server_key = node_key(db, server_node).await?;
+
+    log(
+        db,
+        entry_id,
+        &format!("deploying nullnet-server on {}", server_node.name),
+    )
+    .await;
+    let server_env = env_template::render_server_env(&secrets, proxy_ip);
+    deploy_role(
+        server_ip,
+        server_key.path(),
+        artifact_dir,
+        "nullnet-server",
+        &server_env,
+    )
+    .await?;
+
+    log(db, entry_id, "waiting for the server to generate its CA").await;
+    let ca_cert_pem = wait_for_ca(server_ip, server_key.path()).await?;
+    db.entries().set_ca_cert(entry_id, &ca_cert_pem).await?;
+    log(db, entry_id, "fetched the server's CA").await;
+
+    // Every node (including the server's own) also runs client, and
+    // whichever node is flagged `runs_proxy` also runs proxy — deploy those
+    // only now that the CA actually exists to push. The server node reuses
+    // `server_key` instead of opening a second SSH keypair to itself.
+    for node in &nodes {
+        let ip = node
+            .ip
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("node '{}' has no IP yet", node.name))?;
+        let own_key = if node.id == server_node.id {
+            None
+        } else {
+            Some(node_key(db, node).await?)
+        };
+        let key_path = own_key.as_ref().map_or(server_key.path(), |k| k.path());
+
+        log(db, entry_id, &format!("pushing the CA to {}", node.name)).await;
+        ssh::write_remote_file(ip, key_path, "/root/nullnet/ca-cert.pem", &ca_cert_pem).await?;
+
+        if node.runs_proxy {
+            log(
+                db,
+                entry_id,
+                &format!("deploying nullnet-proxy on {}", node.name),
+            )
+            .await;
+            let env = env_template::render_proxy_env(server_ip);
+            deploy_role(ip, key_path, artifact_dir, "nullnet-proxy", &env).await?;
+        }
+
+        log(
+            db,
+            entry_id,
+            &format!("deploying nullnet-client on {}", node.name),
+        )
+        .await;
+        let env = env_template::render_client_env(server_ip);
+        deploy_role(ip, key_path, artifact_dir, "nullnet-client", &env).await?;
+    }
+
+    Ok(())
+}
+
+async fn node_key(db: &Db, node: &Node) -> anyhow::Result<TempKeyFile> {
+    let private_key = db
+        .nodes()
+        .ssh_private_key(&node.id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("node '{}' has no SSH key yet", node.name))?;
+    TempKeyFile::write(&private_key).await
+}
+
+/// Lands one role's binary + `.service` unit + rendered `.env` at the exact
+/// paths `nullnet-{server,proxy,client}.service` already hardcode (verified
+/// against the real unit files — see the Phase 6 plan's Context section),
+/// then installs and starts it. Deliberately does **not** run nullnet's own
+/// `setup-*.sh` — those compile nullnet *on the node itself*, which defeats
+/// the entire point of building once via `Builder` elsewhere.
+async fn deploy_role(
+    ip: &str,
+    key_path: &Path,
+    artifact_dir: &Path,
+    role: &str,
+    env_content: &str,
+) -> anyhow::Result<()> {
+    ssh::exec(
+        ip,
+        key_path,
+        &format!("mkdir -p /root/nullnet/target/release /root/nullnet/members/{role}"),
+    )
+    .await?;
+    ssh::upload(
+        ip,
+        key_path,
+        &artifact_dir.join(role),
+        &format!("/root/nullnet/target/release/{role}"),
+    )
+    .await?;
+    ssh::exec(
+        ip,
+        key_path,
+        &format!("chmod +x /root/nullnet/target/release/{role}"),
+    )
+    .await?;
+    ssh::upload(
+        ip,
+        key_path,
+        &artifact_dir.join(format!("{role}.service")),
+        &format!("/root/nullnet/members/{role}/{role}.service"),
+    )
+    .await?;
+    ssh::write_remote_file(
+        ip,
+        key_path,
+        &format!("/root/nullnet/members/{role}/.env"),
+        env_content,
+    )
+    .await?;
+    ssh::exec(
+        ip,
+        key_path,
+        &format!(
+            "cp /root/nullnet/members/{role}/{role}.service /etc/systemd/system/{role}.service \
+             && systemctl daemon-reload && systemctl enable --now {role}"
+        ),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Polls for the CA `nullnet-server` generates on its own first boot —
+/// nullnet-lab never generates this itself (see
+/// `members/nullnet-server/src/grpc_tls.rs` in the `nullnet` checkout).
+async fn wait_for_ca(ip: &str, key_path: &Path) -> anyhow::Result<String> {
+    let deadline = Instant::now() + CA_POLL_TIMEOUT;
+    loop {
+        if let Ok(content) = ssh::exec(
+            ip,
+            key_path,
+            "cat /root/nullnet/members/nullnet-server/grpc-tls/ca-cert.pem",
+        )
+        .await
+            && !content.trim().is_empty()
+        {
+            return Ok(content);
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for the server to generate its CA"
+        );
+        tokio::time::sleep(CA_POLL_INTERVAL).await;
+    }
+}
+
+/// nullnet's own design is single-server, single-proxy (`PROXY_IP`/
+/// `CONTROL_SERVICE_ADDR` are both single values, not lists — see the Phase
+/// 6 plan's Context section) — requires exactly one `runs_server` node and
+/// exactly one `runs_proxy` node among `nodes` (may be the same node), each
+/// already up with a real IP.
+fn validate_topology(nodes: &[Node]) -> anyhow::Result<(&Node, &Node)> {
+    let server_nodes: Vec<&Node> = nodes.iter().filter(|n| n.runs_server).collect();
+    let proxy_nodes: Vec<&Node> = nodes.iter().filter(|n| n.runs_proxy).collect();
+
+    match server_nodes.len() {
+        0 => anyhow::bail!("no server node assigned to this entry"),
+        1 => {}
+        n => anyhow::bail!("{n} server nodes assigned to this entry; nullnet supports exactly one"),
+    }
+    match proxy_nodes.len() {
+        0 => anyhow::bail!("no proxy node assigned to this entry"),
+        1 => {}
+        n => anyhow::bail!("{n} proxy nodes assigned to this entry; nullnet supports exactly one"),
+    }
+
+    let server_node = server_nodes[0];
+    let proxy_node = proxy_nodes[0];
+    for node in [server_node, proxy_node] {
+        anyhow::ensure!(
+            node.status == NodeStatus::Occupied.as_str(),
+            "node '{}' is not up yet (status: {})",
+            node.name,
+            node.status
+        );
+        anyhow::ensure!(node.ip.is_some(), "node '{}' has no IP yet", node.name);
+    }
+    Ok((server_node, proxy_node))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(
+        name: &str,
+        runs_server: bool,
+        runs_proxy: bool,
+        status: &str,
+        ip: Option<&str>,
+    ) -> Node {
+        Node {
+            id: name.to_string(),
+            backend_id: "b1".to_string(),
+            entry_id: Some("e1".to_string()),
+            name: name.to_string(),
+            runs_server,
+            runs_proxy,
+            status: status.to_string(),
+            remote_ref: Some("103".to_string()),
+            ip: ip.map(str::to_string),
+            created_at: 0,
+            updated_at: 0,
+            ssh_public_key: None,
+            ssh_private_key_enc: None,
+            log: String::new(),
+            error_message: None,
+        }
+    }
+
+    #[test]
+    fn accepts_one_server_and_one_proxy_up_with_ips() {
+        let nodes = vec![
+            node("server-1", true, false, "occupied", Some("10.0.0.1")),
+            node("proxy-1", false, true, "occupied", Some("10.0.0.2")),
+            node("client-1", false, false, "occupied", Some("10.0.0.3")),
+        ];
+        let (server, proxy) = validate_topology(&nodes).unwrap();
+        assert_eq!(server.name, "server-1");
+        assert_eq!(proxy.name, "proxy-1");
+    }
+
+    #[test]
+    fn accepts_one_node_running_both_server_and_proxy() {
+        let nodes = vec![node("combo", true, true, "occupied", Some("10.0.0.1"))];
+        let (server, proxy) = validate_topology(&nodes).unwrap();
+        assert_eq!(server.name, "combo");
+        assert_eq!(proxy.name, "combo");
+    }
+
+    #[test]
+    fn rejects_no_server_node() {
+        let nodes = vec![node("proxy-1", false, true, "occupied", Some("10.0.0.2"))];
+        assert!(
+            validate_topology(&nodes)
+                .unwrap_err()
+                .to_string()
+                .contains("no server node")
+        );
+    }
+
+    #[test]
+    fn rejects_more_than_one_proxy_node() {
+        let nodes = vec![
+            node("server-1", true, false, "occupied", Some("10.0.0.1")),
+            node("proxy-1", false, true, "occupied", Some("10.0.0.2")),
+            node("proxy-2", false, true, "occupied", Some("10.0.0.3")),
+        ];
+        assert!(
+            validate_topology(&nodes)
+                .unwrap_err()
+                .to_string()
+                .contains("nullnet supports exactly one")
+        );
+    }
+
+    #[test]
+    fn rejects_a_server_node_that_is_not_up_yet() {
+        let nodes = vec![
+            node("server-1", true, false, "preparing", Some("10.0.0.1")),
+            node("proxy-1", false, true, "occupied", Some("10.0.0.2")),
+        ];
+        assert!(
+            validate_topology(&nodes)
+                .unwrap_err()
+                .to_string()
+                .contains("not up yet")
+        );
+    }
+
+    #[test]
+    fn rejects_a_designated_node_with_no_ip_yet() {
+        let nodes = vec![
+            node("server-1", true, false, "occupied", None),
+            node("proxy-1", false, true, "occupied", Some("10.0.0.2")),
+        ];
+        assert!(
+            validate_topology(&nodes)
+                .unwrap_err()
+                .to_string()
+                .contains("no IP yet")
+        );
+    }
+}
