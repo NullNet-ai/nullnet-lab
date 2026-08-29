@@ -477,33 +477,62 @@ just no longer the opening screen.
       contains that substring, so this stays true on purpose.
 
 ## Phase 6 — Entry deployment orchestration
-- [ ] Assign/reassign an existing node to an Entry (today `entry_id` is only
+- [x] Assign/reassign an existing node to an Entry (today `entry_id` is only
       set at node-creation time) — the standing item deferred here from
-      Phase 5. New endpoint (e.g. `PATCH /api/nodes/{id}/entry`), recomputing
-      the node's status via `active_status_for` on change.
-- [ ] Enforce the topology rule (≥1 `runs_server` + ≥1 `runs_proxy` node
-      assigned to the Entry) as a precondition on the deploy trigger below —
-      the standing item deferred here from Phase 5. Not enforced any
-      earlier, since a topology mid-assembly isn't an error.
-- [ ] Verify live against nullnet's actual `setup-*.sh` scripts (not just
-      SETUP.md/AGENTS.md prose) which `.env` vars each role really reads —
-      SETUP.md's per-role lists and AGENTS.md's Gate 3 disagree on whether
-      proxy/client hosts need `JWT_SIGNING_KEY`/`MFA_ENCRYPTION_KEY` too.
-- [ ] Generate/template each active role's `.env` per node (a node with both
-      `runs_server` and `runs_proxy` set gets both, plus client always) and
-      the default port allowlists for known gotchas (SSH `22`, Swarm
-      `2377,7946,4789`).
-- [ ] Land a deployable checkout on each node (binaries + `setup-*.sh` +
-      `.service` units, under `/root/nullnet` per SETUP.md's own convention)
-      over SSH, using the per-node keypair already generated and stored in
-      Phase 5 (`ssh_public_key`/`ssh_private_key_enc`).
-- [ ] Deploy the server role first, wait for and fetch its self-generated CA
+      Phase 5. `PATCH /api/nodes/{id}/entry` (`db::nodes::assign_entry`),
+      recomputing the node's status via `active_status_for` only when it's
+      currently `Idle`/`Occupied` (a `Preparing`/`Offline`/`Error` node
+      stays that way — assignment alone must never make an offline node
+      look "occupied and healthy").
+- [x] Enforce the topology rule — turned out stricter than originally
+      planned: verified against nullnet's own source (`CONTROL_SERVICE_ADDR`/
+      `PROXY_IP` are both single values, not lists) that it needs *exactly*
+      one `runs_server` node and exactly one `runs_proxy` node (may be the
+      same node), not merely "≥1 each". Enforced both as a `409` precheck on
+      `POST /api/entries/{id}/deploy` and again inside `deploy::
+      validate_topology` before the job does anything.
+- [x] Checked live against nullnet's actual source (not just SETUP.md/
+      AGENTS.md prose): `JWT_SIGNING_KEY`/`MFA_ENCRYPTION_KEY`/
+      `CERT_ENCRYPTION_KEY` and the port allowlists are read *only* by
+      `nullnet-server`'s own code (grepped all three members' `src/`) —
+      settles the SETUP.md-vs-Gate-3 discrepancy in SETUP.md's favor; only
+      the server's `.env` needs them, allowlists included (nullnet-server
+      pushes them to every client/proxy at runtime over gRPC's
+      `NetworkType`).
+- [x] Generate/template each active role's `.env` per node (a node with both
+      `runs_server` and `runs_proxy` set gets both, plus client always;
+      `deploy::env_template`) and the default port allowlists for known
+      gotchas (SSH `22`, Swarm `2377,7946,4789`) — V1 default, not yet
+      operator-configurable.
+- [x] Landing a deployable checkout turned out to mean something narrower
+      than planned: `setup-*.sh` compiles nullnet *on the node itself*,
+      which defeats the entire point of building once via `Builder`
+      elsewhere — so `deploy::run` does **not** run those scripts. Instead
+      it lands just the binaries + `.service` units at the exact paths
+      those units already hardcode (`/root/nullnet/target/release/<name>`,
+      `/root/nullnet/members/<name>/.env`) over SSH (`deploy::ssh`, shells
+      out to the system `ssh`/`scp` — see `openssh-client` in both
+      Dockerfiles), using the per-node keypair Phase 5 already generates.
+      Also added, not originally planned: a build-trigger endpoint (`POST
+      /api/entries/{id}/build`) and admin-bootstrap credentials
+      (`auth/bootstrap.rs` has no "admin/admin" fallback) — nothing
+      previously ever called `Builder::build`/`db.builds().create()`, so
+      there was no real build to deploy without this.
+- [x] Deploy the server role first, wait for and fetch its self-generated CA
       (`members/nullnet-server/grpc-tls/ca-cert.pem`) — nullnet-lab does not
-      generate this CA itself — then push it to every other node in the
-      Entry before starting their proxy/client services.
-- [ ] Start each node's active role service(s) and confirm reachability;
-      record deploy status/log per Entry (new tracking, same job-registry
-      pattern as `NodeJobs`/`GoldenTemplateStatus`).
+      generate this CA itself — then push it to every node in the Entry
+      (including the server's own, which also always runs client) before
+      starting their proxy/client services.
+- [x] Start each node's active role service(s) via `systemctl enable --now`;
+      record deploy status/log per Entry (`entries.deploy_status`/
+      `deploy_log`/`deploy_error`/`deployed_at`, same job-registry pattern
+      as `NodeJobs`/`GoldenTemplateStatus`).
+- [ ] **Not yet live-verified** against the real Proxmox box — implemented
+      and unit/integration-tested (env rendering, topology validation, the
+      full DB deploy lifecycle), but a real build→deploy→running-service
+      run hasn't happened yet. Deliberately deferred at the user's request
+      (builder changes planned first) — do this before relying on Phase 6
+      for anything real.
 
 ## Phase 7 — Idempotent redeploy
 - [ ] Add convergence logic: redeploying an existing Entry diffs current vs.
@@ -544,7 +573,14 @@ just no longer the opening screen.
 - [ ] Exact semantics of "remove access to a node."
 - [ ] Backends beyond Proxmox.
 - [ ] Multi-Entry network isolation on a shared backend.
-- [ ] nullnet's own design assumes one `PROXY_IP` per deployment (singular,
-      per SETUP.md) — nullnet-lab's data model allows multiple `runs_proxy`
-      nodes per Entry. Decide whether Phase 6 rejects >1 proxy node per
-      Entry outright or whether nullnet gains multi-proxy support first.
+- [ ] The `runs_server`/`runs_proxy` data model still technically allows
+      *creating* more than one server-flagged or proxy-flagged node per
+      Entry (nothing stops it at node-assignment time) — Phase 6 only
+      rejects it at the deploy trigger, per nullnet's own single-server/
+      single-proxy design. Revisit if that's ever felt as a papercut (e.g.
+      surface it earlier, at node-assignment time, instead of only at
+      deploy).
+- [ ] Phase 6's `.env`/port-allowlist defaults (`deploy::env_template`) are
+      hardcoded, not operator-configurable yet — fine for V1's single known
+      topology shape, but will need a real settings surface once more than
+      one kind of deployment exists.
