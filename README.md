@@ -78,9 +78,10 @@ A locally-run (single service, can run in Docker) system that:
   picked one.
 - **Persistent state** — backends, nodes, and Entries survive restarts; an
   Entry's own secrets/CA are generated once and persisted with it.
-- **Entry deployment** — generate/template each node's `.env` and push it
-  along with the built binaries and the Entry's CA cert, start the right
-  services, and perform the post-deploy container/Swarm restart step.
+- **Entry deployment** — generate/template each node's `.env`, land a
+  deployable checkout and the built binaries on each node, deploy the
+  server first and fetch its self-generated CA, then push that CA and start
+  the remaining nodes' services.
 - **Idempotent redeploy** — redeploying an existing Entry converges it to the
   target build/config (restarting only what actually changed) instead of only
   supporting a first-time deploy.

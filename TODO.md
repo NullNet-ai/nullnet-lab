@@ -477,17 +477,42 @@ just no longer the opening screen.
       contains that substring, so this stays true on purpose.
 
 ## Phase 6 — Entry deployment orchestration
-- [ ] Generate/template each node's `.env` (role-specific: server / proxy /
-      client) and the Entry's CA, including sane default port allowlists for
-      known gotchas (e.g. Swarm's `2377,7946,4789`).
-- [ ] Push the build artifact + config + CA to each node, start the
-      corresponding service, and run the post-deploy step (restart dependent
-      containers / `docker service update --force` the Swarm stack).
+- [ ] Assign/reassign an existing node to an Entry (today `entry_id` is only
+      set at node-creation time) — the standing item deferred here from
+      Phase 5. New endpoint (e.g. `PATCH /api/nodes/{id}/entry`), recomputing
+      the node's status via `active_status_for` on change.
+- [ ] Enforce the topology rule (≥1 `runs_server` + ≥1 `runs_proxy` node
+      assigned to the Entry) as a precondition on the deploy trigger below —
+      the standing item deferred here from Phase 5. Not enforced any
+      earlier, since a topology mid-assembly isn't an error.
+- [ ] Verify live against nullnet's actual `setup-*.sh` scripts (not just
+      SETUP.md/AGENTS.md prose) which `.env` vars each role really reads —
+      SETUP.md's per-role lists and AGENTS.md's Gate 3 disagree on whether
+      proxy/client hosts need `JWT_SIGNING_KEY`/`MFA_ENCRYPTION_KEY` too.
+- [ ] Generate/template each active role's `.env` per node (a node with both
+      `runs_server` and `runs_proxy` set gets both, plus client always) and
+      the default port allowlists for known gotchas (SSH `22`, Swarm
+      `2377,7946,4789`).
+- [ ] Land a deployable checkout on each node (binaries + `setup-*.sh` +
+      `.service` units, under `/root/nullnet` per SETUP.md's own convention)
+      over SSH, using the per-node keypair already generated and stored in
+      Phase 5 (`ssh_public_key`/`ssh_private_key_enc`).
+- [ ] Deploy the server role first, wait for and fetch its self-generated CA
+      (`members/nullnet-server/grpc-tls/ca-cert.pem`) — nullnet-lab does not
+      generate this CA itself — then push it to every other node in the
+      Entry before starting their proxy/client services.
+- [ ] Start each node's active role service(s) and confirm reachability;
+      record deploy status/log per Entry (new tracking, same job-registry
+      pattern as `NodeJobs`/`GoldenTemplateStatus`).
 
 ## Phase 7 — Idempotent redeploy
 - [ ] Add convergence logic: redeploying an existing Entry diffs current vs.
       target build/config and applies only the necessary changes/restarts,
       rather than only supporting a first deploy.
+- [ ] Post-deploy step for an already-running topology: restart dependent
+      containers / `docker service update --force` the Swarm stack (moved
+      here from Phase 6 — this is the already-running-workload convergence
+      case, not a first deploy).
 
 ## Phase 8 — Status & verification surface
 - [ ] Add health checks per node/Entry: reachability, control-channel TLS
@@ -519,11 +544,7 @@ just no longer the opening screen.
 - [ ] Exact semantics of "remove access to a node."
 - [ ] Backends beyond Proxmox.
 - [ ] Multi-Entry network isolation on a shared backend.
-- [ ] Assign/reassign an existing node to an Entry after creation (today
-      `entry_id` can only be set at node-creation time) — build this
-      alongside Phase 6's deployment work, per the user.
-- [ ] Enforce the node-topology rule (an Entry needs ≥1 `runs_server` node
-      and ≥1 `runs_proxy` node among its assigned nodes) at Phase 6's actual
-      deploy trigger — deliberately not enforced any earlier (e.g. at node
-      assignment), since a topology being momentarily incomplete while it's
-      being built up isn't an error.
+- [ ] nullnet's own design assumes one `PROXY_IP` per deployment (singular,
+      per SETUP.md) — nullnet-lab's data model allows multiple `runs_proxy`
+      nodes per Entry. Decide whether Phase 6 rejects >1 proxy node per
+      Entry outright or whether nullnet gains multi-proxy support first.
