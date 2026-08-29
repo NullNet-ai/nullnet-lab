@@ -1,35 +1,115 @@
-import { API } from '../../api/client'
-import type { Node } from '../../api/types'
+import { useEffect, useRef, useState } from 'react'
+import { API, fetchJson } from '../../api/client'
+import type { Backend, CreateNodeRequest, Entry, Node } from '../../api/types'
 import { useFetch } from '../../hooks/useFetch'
-import { formatTimestamp } from '../../lib/format'
+import { AddNodeForm } from '../nodes/AddNodeForm'
+import { DeleteNodeButton } from '../nodes/DeleteNodeButton'
+import { NodePowerButtons } from '../nodes/NodePowerButtons'
+import { NodeStatusCell } from '../nodes/NodeStatusCell'
+import { Card } from '../layout/Card'
 import { Section } from '../layout/Section'
+import { formatTimestamp } from '../../lib/format'
 import { ResourceTable } from './ResourceTable'
-import { StatusBadge } from './StatusBadge'
+
+const ACTIVE_STATUSES = new Set(['pending', 'provisioning'])
 
 export function NodesSection() {
-  const { data, error, loading } = useFetch<Node[]>(API.nodes)
+  const { data, error, loading, reload } = useFetch<Node[]>(API.nodes)
+  const { data: entries } = useFetch<Entry[]>(API.entries)
+  const { data: backends } = useFetch<Backend[]>(API.backends)
+  const [adding, setAdding] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
+
+  // Nodes provision in the background (see api::nodes::spawn_node_job) —
+  // while any row is still pending/provisioning, poll the whole list every
+  // few seconds so its status/log/IP update live, same as
+  // `GoldenTemplateStatusCell` does per-backend. Unlike that cell, this
+  // needs no dedicated endpoint: `list_nodes` already returns everything a
+  // row needs to render.
+  useEffect(() => {
+    const anyActive = (data ?? []).some((n) => ACTIVE_STATUSES.has(n.status))
+    if (anyActive && intervalRef.current === null) {
+      intervalRef.current = setInterval(reload, 3000)
+    } else if (!anyActive && intervalRef.current !== null) {
+      clearInterval(intervalRef.current)
+      intervalRef.current = null
+    }
+    return () => {
+      if (intervalRef.current !== null) {
+        clearInterval(intervalRef.current)
+        intervalRef.current = null
+      }
+    }
+  }, [data, reload])
+
+  const save = async (fields: { entryId: string; backendId: string; name: string; role: string }) => {
+    setSaving(true)
+    setSaveError(null)
+    try {
+      const body: CreateNodeRequest = {
+        entry_id: fields.entryId,
+        backend_id: fields.backendId,
+        name: fields.name,
+        role: fields.role,
+      }
+      await fetchJson(API.nodes, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      setAdding(false)
+      reload()
+    } catch (e) {
+      setSaveError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setSaving(false)
+    }
+  }
 
   return (
-    <Section
-      title="Nodes"
-      data={data}
-      error={error}
-      loading={loading}
-      emptyMessage="no nodes yet — created once an Entry is deployed (Phase 6)"
-    >
-      {(nodes) => (
-        <ResourceTable
-          rows={nodes}
-          rowKey={(n) => n.id}
-          columns={[
-            { header: 'name', render: (n) => n.name },
-            { header: 'role', render: (n) => n.role },
-            { header: 'status', render: (n) => <StatusBadge status={n.status} /> },
-            { header: 'IP', render: (n) => n.ip ?? <span className="text-slate-600">—</span> },
-            { header: 'created', render: (n) => formatTimestamp(n.created_at) },
-          ]}
-        />
-      )}
-    </Section>
+    <div className="space-y-4">
+      <Card>
+        {adding ? (
+          <AddNodeForm
+            entries={entries ?? []}
+            backends={backends ?? []}
+            saving={saving}
+            error={saveError}
+            onCancel={() => setAdding(false)}
+            onSave={save}
+          />
+        ) : (
+          <button
+            onClick={() => setAdding(true)}
+            className="rounded-lg border border-slate-700 px-4 py-2 font-medium text-slate-300 hover:border-slate-500"
+          >
+            + add node
+          </button>
+        )}
+      </Card>
+
+      <Section title="Nodes" data={data} error={error} loading={loading} emptyMessage="no nodes yet">
+        {(nodes) => (
+          <ResourceTable
+            rows={nodes}
+            rowKey={(n) => n.id}
+            columns={[
+              { header: 'name', render: (n) => n.name },
+              { header: 'role', render: (n) => n.role },
+              { header: 'status', render: (n) => <NodeStatusCell node={n} /> },
+              { header: 'IP', render: (n) => n.ip ?? <span className="text-slate-600">—</span> },
+              { header: 'power', render: (n) => <NodePowerButtons node={n} onChanged={reload} /> },
+              { header: 'created', render: (n) => formatTimestamp(n.created_at) },
+              {
+                header: '',
+                render: (n) => <DeleteNodeButton nodeId={n.id} onDeleted={reload} />,
+              },
+            ]}
+          />
+        )}
+      </Section>
+    </div>
   )
 }

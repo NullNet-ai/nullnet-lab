@@ -1,0 +1,111 @@
+import { useState } from 'react'
+import type { Backend, Entry } from '../../api/types'
+
+type Props = {
+  entries: Entry[]
+  backends: Backend[]
+  saving: boolean
+  error: string | null
+  onCancel: () => void
+  onSave: (fields: { entryId: string; backendId: string; name: string; role: string }) => void
+}
+
+const ROLES = ['server', 'proxy', 'client'] as const
+
+/** Clones a node off the chosen backend's golden template. The backend
+ * itself validates the golden template is `ready` (409 if not) — this form
+ * doesn't pre-filter the backend list down to only-ready ones, since the
+ * error from a real attempt is just as clear and avoids a second query. */
+export function AddNodeForm({ entries, backends, saving, error, onCancel, onSave }: Props) {
+  const [entryId, setEntryId] = useState('')
+  const [backendId, setBackendId] = useState('')
+  const [name, setName] = useState('')
+  const [role, setRole] = useState<string>(ROLES[0])
+
+  const canSave = entryId && backendId && name.trim() && !saving
+
+  return (
+    <form
+      className="space-y-3"
+      onSubmit={(e) => {
+        e.preventDefault()
+        if (canSave) onSave({ entryId, backendId, name, role })
+      }}
+    >
+      <label className="block">
+        <span className="mb-1 block text-sm text-slate-400">entry</span>
+        <select
+          value={entryId}
+          onChange={(e) => setEntryId(e.target.value)}
+          className={selectClass}
+        >
+          <option value="">select an entry…</option>
+          {entries.map((entry) => (
+            <option key={entry.id} value={entry.id}>
+              {entry.name}
+            </option>
+          ))}
+        </select>
+      </label>
+
+      <label className="block">
+        <span className="mb-1 block text-sm text-slate-400">backend</span>
+        <select
+          value={backendId}
+          onChange={(e) => setBackendId(e.target.value)}
+          className={selectClass}
+        >
+          <option value="">select a backend…</option>
+          {backends.map((backend) => (
+            <option key={backend.id} value={backend.id}>
+              {backend.name}
+            </option>
+          ))}
+        </select>
+      </label>
+
+      <label className="block">
+        <span className="mb-1 block text-sm text-slate-400">role</span>
+        <select value={role} onChange={(e) => setRole(e.target.value)} className={selectClass}>
+          {ROLES.map((r) => (
+            <option key={r} value={r}>
+              {r}
+            </option>
+          ))}
+        </select>
+      </label>
+
+      <label className="block">
+        <span className="mb-1 block text-sm text-slate-400">name</span>
+        <input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="server-1"
+          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 placeholder:text-slate-600 focus:border-slate-500 focus:outline-none"
+        />
+      </label>
+
+      <div className="flex gap-2 pt-1">
+        <button
+          type="submit"
+          disabled={!canSave}
+          className="flex-1 rounded-lg bg-blue-600 px-4 py-2 font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+        >
+          {saving ? 'creating…' : 'create'}
+        </button>
+        <button
+          type="button"
+          onClick={onCancel}
+          disabled={saving}
+          className="rounded-lg border border-slate-700 px-4 py-2 font-medium text-slate-300 hover:border-slate-500 disabled:opacity-50"
+        >
+          cancel
+        </button>
+      </div>
+      {error && <p className="text-red-400">{error}</p>}
+    </form>
+  )
+}
+
+const selectClass =
+  'w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 focus:border-slate-500 focus:outline-none'

@@ -88,6 +88,11 @@ export type Entry = {
   updated_at: number
 }
 
+/** Body for `POST /api/entries`. */
+export type CreateEntryRequest = {
+  name: string
+}
+
 export type Build = {
   id: string
   git_ref: string
@@ -108,6 +113,20 @@ export type Node = {
   status: string
   remote_ref: string | null
   ip: string | null
+  ssh_public_key: string | null
+  log: string
+  error_message: string | null
   created_at: number
   updated_at: number
 }
+
+/** Body for `POST /api/nodes`. */
+export type CreateNodeRequest = {
+  entry_id: string
+  backend_id: string
+  name: string
+  role: string
+}
+
+/** Body for `POST /api/nodes/{id}/power`. */
+export type NodePowerAction = 'start' | 'stop' | 'restart'
