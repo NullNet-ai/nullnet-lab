@@ -298,12 +298,15 @@ pub(crate) async fn delete_backend(
         return (StatusCode::CONFLICT, message).into_response();
     }
 
-    // Cancel and best-effort clean up an in-flight golden-template job, if
-    // any — otherwise it'd keep running against a backend that's about to
-    // be deleted, and any half-built VM it created would be orphaned on the
-    // real backend with nothing left in nullnet-lab to even show it exists.
+    // Cancel a still-running golden-template job (if any) and, either way,
+    // best-effort tear down whatever it built on the real backend — a
+    // finished `ready` template is just as real an artifact there as a
+    // half-built `provisioning` VM, and deleting the backend means
+    // nullnet-lab has no further business managing either: left alone,
+    // it'd be an orphaned VM/template on Proxmox with nothing left in
+    // nullnet-lab to even show it exists.
     jobs.abort(&id);
-    cleanup_in_flight_golden_template(&db, &row).await;
+    cleanup_golden_template_resources(&db, &row).await;
 
     match db.backends().delete(&id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -311,20 +314,21 @@ pub(crate) async fn delete_backend(
     }
 }
 
-/// If `backend`'s golden-template job is still `pending`/`provisioning`
-/// (i.e. wasn't already `ready`/`failed` before the delete request even
-/// arrived), tears down whatever it may have created on the real backend so
-/// far. Best-effort throughout — a job cancelled early may never have
-/// gotten far enough to create anything (see `next_vmid`'s early
-/// `set_vmid` in `golden_template::provision`), and one cancelled late may
-/// already have cleaned up after itself; either way there's nothing worth
-/// surfacing back to the delete request over it. The `golden_templates` row
-/// itself needs no update — deleting the backend cascades it away next.
-async fn cleanup_in_flight_golden_template(db: &db::Db, backend: &db::models::Backend) {
+/// Tears down whatever `backend`'s golden-template job created on the real
+/// backend, regardless of what state that job ended up in — `ready` (a real
+/// converted template), `provisioning`/`pending` (cancelled mid-flight, see
+/// `jobs.abort` above), or `failed` after a `vmid` was already allocated all
+/// leave something worth destroying, decided purely by whether a `vmid` was
+/// ever recorded (see `golden_template::provision`'s early `set_vmid`) — not
+/// by status. Best-effort throughout via `Backend::cleanup_golden_template`:
+/// "nothing there yet", "already gone", and "a real running template" are
+/// all handled the same way. The `golden_templates` row itself needs no
+/// update — deleting the backend cascades it away next.
+async fn cleanup_golden_template_resources(db: &db::Db, backend: &db::models::Backend) {
     let Ok(Some(template)) = db.golden_templates().get_by_backend(&backend.id).await else {
         return;
     };
-    let Some(vmid) = template.vmid.filter(|_| is_in_flight(&template.status)) else {
+    let Some(vmid) = template.vmid else {
         return;
     };
     let Ok(credential) = crypto::cipher().decrypt(&backend.credential_enc) else {
@@ -379,21 +383,6 @@ pub(crate) async fn get_golden_template(
     }
 }
 
-/// Whether a `golden_templates` row's `status` means its job might still be
-/// running (and therefore worth cancelling/cleaning up on delete) — `ready`
-/// and `failed` are both already-finished, nothing to cancel. Pulled out of
-/// `cleanup_in_flight_golden_template` so this rule is unit-testable without
-/// a DB; an unrecognized status is treated as not in flight rather than
-/// panicking, since "don't try to clean up" is the safe default if this
-/// column ever holds something this binary's own enum doesn't know.
-fn is_in_flight(status: &str) -> bool {
-    matches!(
-        status.parse::<db::enums::GoldenTemplateStatus>(),
-        Ok(db::enums::GoldenTemplateStatus::Pending
-            | db::enums::GoldenTemplateStatus::Provisioning)
-    )
-}
-
 /// Pulled out of `delete_backend` so the rule itself ("no nodes may still
 /// reference this backend") is unit-testable without spinning up a DB/router.
 fn check_deletable(node_count: i64) -> Result<(), String> {
@@ -436,23 +425,6 @@ async fn live_status(row: &db::models::Backend) -> BackendStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pending_and_provisioning_are_in_flight() {
-        assert!(is_in_flight("pending"));
-        assert!(is_in_flight("provisioning"));
-    }
-
-    #[test]
-    fn ready_and_failed_are_not_in_flight() {
-        assert!(!is_in_flight("ready"));
-        assert!(!is_in_flight("failed"));
-    }
-
-    #[test]
-    fn an_unrecognized_status_is_not_in_flight() {
-        assert!(!is_in_flight("some-future-status-this-binary-predates"));
-    }
 
     #[test]
     fn refuses_to_delete_a_backend_with_nodes_on_it() {

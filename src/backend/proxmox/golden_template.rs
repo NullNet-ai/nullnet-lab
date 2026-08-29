@@ -172,14 +172,17 @@ pub(super) async fn provision(
     Ok(())
 }
 
-/// Best-effort teardown for a golden-template job cancelled mid-flight (see
-/// `Backend::cleanup_golden_template`): destroys `vmid` (with `purge=1`, so
-/// its disks go too) and any cidata ISO that job would have uploaded for
+/// Best-effort teardown for a golden-template job's VM on backend delete
+/// (see `Backend::cleanup_golden_template`) — whether that job is cancelled
+/// mid-flight or already finished with a real converted template: destroys
+/// `vmid` (with `purge=1`, so its disks go too — this works the same on a
+/// plain VM or a template, Proxmox draws no distinction for `DELETE
+/// .../qemu/{vmid}`) and any cidata ISO that job would have uploaded for
 /// it. Every step ignores its own errors on purpose — a job cancelled early
 /// may never have gotten as far as creating the VM at all (a plain 404 from
-/// Proxmox here is the expected, fine outcome, not a real failure), and one
-/// cancelled later may already be past the point where the cidata ISO was
-/// cleaned up by the job itself.
+/// Proxmox here is the expected, fine outcome, not a real failure), and a
+/// finished job already cleaned up its own cidata ISO, so that delete is
+/// expected to no-op too.
 pub(super) async fn cancel_and_cleanup(backend: &ProxmoxBackend, vmid: i64) {
     let path = format!("/nodes/{}/qemu/{vmid}?purge=1", backend.node);
     let _ = api_delete(backend, &path).await;
