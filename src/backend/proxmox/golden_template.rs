@@ -184,6 +184,14 @@ pub(super) async fn provision(
 /// finished job already cleaned up its own cidata ISO, so that delete is
 /// expected to no-op too.
 pub(super) async fn cancel_and_cleanup(backend: &ProxmoxBackend, vmid: i64) {
+    // Proxmox refuses to destroy a running VM outright ("VM is running -
+    // destroy failed") — confirmed live: a job cancelled mid-flight leaves
+    // the VM running (it's still installing packages), so `qm destroy`
+    // alone silently no-ops here every time without this. Best-effort: it
+    // might already be stopped (a `ready` template always is — `qm
+    // template` itself requires that — and so would a job that failed
+    // after its own poweroff), or never even started, both fine.
+    let _ = stop_vm(backend, vmid).await;
     let path = format!("/nodes/{}/qemu/{vmid}?purge=1", backend.node);
     let _ = api_delete(backend, &path).await;
     let filename = format!("{CIDATA_PREFIX}-{vmid}.iso");
