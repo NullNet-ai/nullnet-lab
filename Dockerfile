@@ -29,9 +29,11 @@ FROM debian:bookworm-slim
 
 # genisoimage: builds the NoCloud cidata ISO the golden-template job uploads
 # to Proxmox (see backend::proxmox::golden_template) — Proxmox's own upload
-# API has no way to accept a cloud-init snippet directly.
+# API has no way to accept a cloud-init snippet directly. openssh-client:
+# `deploy::ssh` shells out to `ssh`/`scp` to reach a node rather than
+# embedding an SSH client library (see src/deploy/ssh.rs).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl git unzip pkg-config libssl-dev cmake build-essential genisoimage \
+        ca-certificates curl git unzip pkg-config libssl-dev cmake build-essential genisoimage openssh-client \
     && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && curl -OL https://github.com/google/protobuf/releases/download/v3.20.3/protoc-3.20.3-linux-x86_64.zip \
