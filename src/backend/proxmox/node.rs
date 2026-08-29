@@ -210,17 +210,30 @@ async fn configure_clone(
 /// (e.g. `net0: virtio=BC:24:11:D6:43:DE,bridge=vmbr0`) — needed to pick the
 /// right interface out of the guest agent's report later (see
 /// `extract_ipv4`'s doc comment for why matching by name isn't enough).
+///
+/// Retries a few times before giving up: confirmed live that a `config` read
+/// run right after the clone task itself reports done can still momentarily
+/// come back without `net0` — the same class of "task marked complete
+/// slightly before every side effect is externally visible" race already
+/// hit (and fixed) in `wait_for_poweroff` and `destroy_vm`.
 async fn net0_mac(backend: &ProxmoxBackend, vmid: i64) -> anyhow::Result<String> {
     let path = format!("/nodes/{}/qemu/{vmid}/config", backend.node);
-    let body = api_get(backend, &path).await?;
-    let net0 = body
-        .get("data")
-        .and_then(|d| d.get("net0"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("clone has no net0 in its config"))?;
-    parse_net0_mac(net0)
-        .map(str::to_string)
-        .ok_or_else(|| anyhow::anyhow!("couldn't parse a MAC out of net0={net0}"))
+    for attempt in 0..5 {
+        let body = api_get(backend, &path).await?;
+        let net0 = body
+            .get("data")
+            .and_then(|d| d.get("net0"))
+            .and_then(Value::as_str);
+        if let Some(net0) = net0 {
+            return parse_net0_mac(net0)
+                .map(str::to_string)
+                .ok_or_else(|| anyhow::anyhow!("couldn't parse a MAC out of net0={net0}"));
+        }
+        if attempt < 4 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    anyhow::bail!("clone has no net0 in its config")
 }
 
 /// Pulled out of `net0_mac` so the parsing itself is unit-testable without a
