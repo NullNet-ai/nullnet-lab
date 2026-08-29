@@ -3,6 +3,7 @@
 //! `Authorization: PVEAPIToken=...` header. No ticket/cookie/CSRF flow, since
 //! token auth doesn't need one.
 
+mod api;
 mod golden_template;
 
 use async_trait::async_trait;
