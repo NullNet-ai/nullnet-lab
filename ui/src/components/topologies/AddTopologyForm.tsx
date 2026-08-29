@@ -7,9 +7,9 @@ type Props = {
   onSave: (name: string) => void
 }
 
-/** Just enough to give nodes somewhere to attach to — full Entry management
+/** Just enough to give nodes somewhere to attach to — full Topology management
  * (build selection, secrets/CA view, deploy) is still Phase 6/9's to build. */
-export function AddEntryForm({ saving, error, onCancel, onSave }: Props) {
+export function AddTopologyForm({ saving, error, onCancel, onSave }: Props) {
   const [name, setName] = useState('')
   const canSave = name.trim() && !saving
 

@@ -13,7 +13,7 @@ export function BuildsSection() {
   const { data, error, loading, reload } = useFetch<Build[]>(API.builds)
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
-  // Same whole-list polling `NodesSection`/`EntriesSection` already use —
+  // Same whole-list polling `NodesSection`/`TopologiesSection` already use —
   // a build can now sit `pending` for a real, visible duration (queued
   // behind another build), not just an instant, so this needs to actually
   // refresh on its own instead of requiring a manual reload.

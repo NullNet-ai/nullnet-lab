@@ -24,13 +24,13 @@ machine capability gate — see Phase 3/4 below.
       push each, tagged, to the GitHub Container Registry.
 
 ## Phase 1 — Core persistence & domain model
-- [x] Implement the data model: `Backend`, `Node`, `Entry`, `Secret`, `Build`
+- [x] Implement the data model: `Backend`, `Node`, `Topology`, `Secret`, `Build`
       — with migrations. Diesel + bundled SQLite, one shared async
       connection (mirrors nullnet-server's `Db`, no pool), 5 tables with FKs
-      + `ON DELETE CASCADE` (verified: deleting an Entry cascades its Nodes).
-- [x] Implement per-Entry secret generation and at-rest encryption (own key
+      + `ON DELETE CASCADE` (verified: deleting a Topology cascades its Nodes).
+- [x] Implement per-Topology secret generation and at-rest encryption (own key
       class, mirroring `CERT_ENCRYPTION_KEY` in nullnet-server). `secrets`
-      generates fresh JWT/MFA/cert keys per Entry, AES-256-GCM encrypted
+      generates fresh JWT/MFA/cert keys per Topology, AES-256-GCM encrypted
       under `LAB_ENCRYPTION_KEY`; verified the stored ciphertext never
       contains the plaintext and round-trips back through decryption.
 
@@ -55,7 +55,7 @@ machine capability gate — see Phase 3/4 below.
       moved from an env var to a persisted DB choice the same day — see
       Phase 4's builder-kind picker below.
 - [x] **Build queue** (2026-08-30), added once Phase 6 gave `Builder::build`
-      a real caller (`POST /api/entries/{id}/build`): `LocalBuilder` shares
+      a real caller (`POST /api/topologies/{id}/build`): `LocalBuilder` shares
       one mutable git checkout across every build, so two running
       concurrently could genuinely race (one build's `git checkout --force
       --detach` rewriting the tree under another's still-running `cargo
@@ -147,7 +147,7 @@ else runs, not fail confusingly partway through a build.
 Its first real content ended up being interactive, not read-only: the
 operator's one-time builder-kind choice (below) needed a place to be made,
 and that's a more useful "first thing to see" than an empty table dump —
-the read-only state view (backends/Entries/builds/nodes) is still coming,
+the read-only state view (backends/Topologies/builds/nodes) is still coming,
 just no longer the opening screen.
 
 - [x] **Builder-kind picker + persistence** (2026-08-28, pulled forward
@@ -164,11 +164,11 @@ just no longer the opening screen.
       `LocalBuilder`'s real (stricter) thresholds — confirmed against the
       actual served HTML/JS bundle, not just the API.
 - [x] **Read-only JSON API + dashboard page** (2026-08-28). `GET
-      /api/backends|entries|builds|nodes`, one per resource (mirrors `db`'s
+      /api/backends|topologies|builds|nodes`, one per resource (mirrors `db`'s
       per-table file layout) — each returns a `*View` DTO, never the raw DB
       row, so `Backend.credential_enc` in particular can never leak over
       the read-only surface. Handlers moved out of `main.rs` into a proper
-      `api` module (`api/{backends,entries,builds,nodes,builder_config,
+      `api` module (`api/{backends,topologies,builds,nodes,builder_config,
       capability,health}.rs` + a shared `to_response` helper), so `main.rs`
       goes back to just startup/wiring. UI restructured the same way — no
       more one god `App.tsx`: `App.tsx` is a composition root over
@@ -181,7 +181,7 @@ just no longer the opening screen.
       picking `local` flips `/api/capability` to the real locked-toolchain
       report, and the served JS bundle (fetched back over HTTP, not just
       the build log) contains the new dashboard's real strings ("no
-      backends configured yet", "machine capability", the Builds/Entries/
+      backends configured yet", "machine capability", the Builds/Topologies/
       Nodes empty-state copy).
 
 ## Phase 5 — Backend abstraction + Proxmox adapter
@@ -265,13 +265,13 @@ just no longer the opening screen.
       `POST/DELETE /api/nodes`, `POST /api/nodes/{id}/power` (start/stop/
       restart) added, following the same background-job/`AbortHandle`-
       registry pattern `api::backends`'s golden-template job already
-      established; a minimal `POST /api/entries` was also added since
+      established; a minimal `POST /api/topologies` was also added since
       nothing could create one before now, and nodes need somewhere to
       attach. Also refactored `golden_template.rs`'s HTTP plumbing
       (`api_path`/`api_get`/... /`poll_task`/`start_vm`/`stop_vm`/
       `destroy_vm`/`next_vmid`) out into a shared `proxmox::api` module,
       since `node.rs` needed the exact same helpers. UI: minimal
-      `AddNodeForm`/`AddEntryForm`, start/stop/restart buttons, and a
+      `AddNodeForm`/`AddTopologyForm`, start/stop/restart buttons, and a
       `NodeStatusCell` showing live status/log/error — `NodesSection`
       polls the whole node list while any row is still pending/
       provisioning (no dedicated per-node status endpoint needed, unlike
@@ -295,15 +295,15 @@ just no longer the opening screen.
       Proxmox's auto-generated cloud-init drive not defaulting to DHCP the
       way the golden template's own hand-built cidata ISO does (fixed by
       setting `ipconfig0=ip=dhcp` explicitly on every clone).
-- [x] **Decoupled nodes from Entries; reworked status and role** (2026-08-29,
+- [x] **Decoupled nodes from Topologies; reworked status and role** (2026-08-29,
       found by the user testing the above — they'd assumed a node could be
-      added to a backend without an Entry exising first). `nodes.entry_id`
+      added to a backend without a Topology exising first). `nodes.topology_id`
       is now nullable (`ON DELETE SET NULL`, not `CASCADE` — a node is a
-      resource pooled on a backend first, not owned by an Entry, so
-      deleting the Entry frees it back to the pool rather than destroying
+      resource pooled on a backend first, not owned by a Topology, so
+      deleting the Topology frees it back to the pool rather than destroying
       it). `NodeStatus` moves from pending/provisioning/running/stopped/
       error/destroyed to **preparing/idle/occupied/offline/error** —
-      `idle`/`occupied` are always derived from whether `entry_id` is set
+      `idle`/`occupied` are always derived from whether `topology_id` is set
       (`db::enums::active_status_for`), never tracked as an independent
       flag that could drift out of sync with it. `role` (a single
       server|proxy|client value) is replaced by two independent
@@ -313,12 +313,12 @@ just no longer the opening screen.
       topology rule, documented but **not yet enforced anywhere** (a
       deliberate choice — blocking it at node-assignment time would fight a
       normal incrementally-built-up topology; the natural place is Phase
-      6's actual deploy trigger, once that exists): an Entry's topology
-      needs at least one node with `runs_server` and at least one with
-      `runs_proxy` among its assigned nodes before it's really deployable.
-      Assigning/reassigning a node to an Entry after creation is
+      6's actual deploy trigger, once that exists): a Topology needs at
+      least one node with `runs_server` and at least one with `runs_proxy`
+      among its assigned nodes before it's really deployable.
+      Assigning/reassigning a node to a Topology after creation is
       deliberately **not** built yet (per the user, not needed until
-      Phase 6's deployment work exists) — for now `entry_id` can only be
+      Phase 6's deployment work exists) — for now `topology_id` can only be
       set at node-creation time. Migration rebuilds the whole `nodes` table
       (SQLite can't relax a `NOT NULL`/change a FK's `ON DELETE` action in
       place) with a hand-written data-preserving `INSERT ... SELECT` —
@@ -493,10 +493,10 @@ just no longer the opening screen.
       asserting our filename (`nullnet-lab-golden-cidata-<vmid>.iso`) never
       contains that substring, so this stays true on purpose.
 
-## Phase 6 — Entry deployment orchestration
-- [x] Assign/reassign an existing node to an Entry (today `entry_id` is only
+## Phase 6 — Topology deployment orchestration
+- [x] Assign/reassign an existing node to a Topology (today `topology_id` is only
       set at node-creation time) — the standing item deferred here from
-      Phase 5. `PATCH /api/nodes/{id}/entry` (`db::nodes::assign_entry`),
+      Phase 5. `PATCH /api/nodes/{id}/topology` (`db::nodes::assign_topology`),
       recomputing the node's status via `active_status_for` only when it's
       currently `Idle`/`Occupied` (a `Preparing`/`Offline`/`Error` node
       stays that way — assignment alone must never make an offline node
@@ -506,7 +506,7 @@ just no longer the opening screen.
       `PROXY_IP` are both single values, not lists) that it needs *exactly*
       one `runs_server` node and exactly one `runs_proxy` node (may be the
       same node), not merely "≥1 each". Enforced both as a `409` precheck on
-      `POST /api/entries/{id}/deploy` and again inside `deploy::
+      `POST /api/topologies/{id}/deploy` and again inside `deploy::
       validate_topology` before the job does anything.
 - [x] Checked live against nullnet's actual source (not just SETUP.md/
       AGENTS.md prose): `JWT_SIGNING_KEY`/`MFA_ENCRYPTION_KEY`/
@@ -531,17 +531,17 @@ just no longer the opening screen.
       out to the system `ssh`/`scp` — see `openssh-client` in both
       Dockerfiles), using the per-node keypair Phase 5 already generates.
       Also added, not originally planned: a build-trigger endpoint (`POST
-      /api/entries/{id}/build`) and admin-bootstrap credentials
+      /api/topologies/{id}/build`) and admin-bootstrap credentials
       (`auth/bootstrap.rs` has no "admin/admin" fallback) — nothing
       previously ever called `Builder::build`/`db.builds().create()`, so
       there was no real build to deploy without this.
 - [x] Deploy the server role first, wait for and fetch its self-generated CA
       (`members/nullnet-server/grpc-tls/ca-cert.pem`) — nullnet-lab does not
-      generate this CA itself — then push it to every node in the Entry
+      generate this CA itself — then push it to every node in the Topology
       (including the server's own, which also always runs client) before
       starting their proxy/client services.
 - [x] Start each node's active role service(s) via `systemctl enable --now`;
-      record deploy status/log per Entry (`entries.deploy_status`/
+      record deploy status/log per Topology (`topologies.deploy_status`/
       `deploy_log`/`deploy_error`/`deployed_at`, same job-registry pattern
       as `NodeJobs`/`GoldenTemplateStatus`).
 - [x] **Live-verified against the real Proxmox box** (2026-08-29): rebuilt
@@ -549,14 +549,14 @@ just no longer the opening screen.
       (the running Docker container had been stale since before Phase
       5/6/the build queue), reusing its existing data volume — migrations
       applied cleanly, the pre-existing `proxmox-lab` backend/`dev-topology`
-      Entry carried over. Provisioned a real node (`runs_server` +
+      Topology carried over. Provisioned a real node (`runs_server` +
       `runs_proxy` both on one node, per the enforced topology) — cloned
       from the golden template, got a real DHCP lease (`10.88.111.62`) —
       then triggered a real build (`git_ref: main`, resolved to
       `e5f6a4f2`), which really cloned nullnet, compiled the full stack
       (`cargo xtask build` + `nullnet-server`/`nullnet-proxy`, ~8.5 minutes,
       confirmed via the container's own compile log) and succeeded. The
-      subsequent deploy trigger's log (`entries.deploy_log`) shows every
+      subsequent deploy trigger's log (`topologies.deploy_log`) shows every
       real step completing over actual SSH: topology validated, server
       deployed, its self-generated CA fetched and pushed to the node,
       proxy and client deployed, ending `deploy finished successfully` —
@@ -571,9 +571,32 @@ just no longer the opening screen.
       chose not to do once before. Worth a closer look before trusting
       Phase 6 for anything beyond "the deploy commands all reported
       success."
+- [x] **Renamed `Entry` → `Topology`** (2026-08-30): a build's already
+      shareable across more than one `Entry` (the artifact cache is keyed by
+      commit/rustc/target, not by which Entry triggered it), so calling the
+      thing-you-deploy-to an "Entry" while also calling its nodes+config its
+      "topology" was actively confusing — collapsed to one name for both.
+      Renamed everywhere: DB table (`entries` → `topologies`, plus
+      `nodes.entry_id`/`secrets.entry_id` → `topology_id`, via a new
+      migration — SQLite auto-updates the FK definitions on rename, no
+      table rebuild needed), API routes (`/api/entries` → `/api/topologies`,
+      `/api/nodes/{id}/entry` → `/api/nodes/{id}/topology`), every Rust
+      type/fn/module (`EntryView`→`TopologyView`,
+      `CreateEntryRequest`→`CreateTopologyRequest`, `db::entries`→
+      `db::topologies`, `api::entries`→`api::topologies`, etc.) and the UI
+      (`components/entries/`→`components/topologies/`,
+      `EntriesSection`→`TopologiesSection`, etc.). `cargo test`/`fmt`/
+      `clippy` and `tsc -b`/`eslint`/`vite build` all clean after. Historical
+      migration directories/SQL are untouched (renaming an already-applied
+      migration's identity would be a real risk to the currently-deployed
+      volume) — only a new migration performs the rename, and one existing
+      test (`node_rework_migration_preserves_data_from_the_old_role_and_status_shape`)
+      deliberately still asserts against the old `entries`/`entry_id` names,
+      since it exercises a point in migration history that predates this
+      rename.
 
 ## Phase 7 — Idempotent redeploy
-- [ ] Add convergence logic: redeploying an existing Entry diffs current vs.
+- [ ] Add convergence logic: redeploying an existing Topology diffs current vs.
       target build/config and applies only the necessary changes/restarts,
       rather than only supporting a first deploy.
 - [ ] Post-deploy step for an already-running topology: restart dependent
@@ -582,19 +605,19 @@ just no longer the opening screen.
       case, not a first deploy).
 
 ## Phase 8 — Status & verification surface
-- [ ] Add health checks per node/Entry: reachability, control-channel TLS
+- [ ] Add health checks per node/Topology: reachability, control-channel TLS
       handshake result, `/api/graph/{stack}` state — exposed through the API
       so it can back both the UI and (later) automated assertions.
 
 ## Phase 9 — Full UI
 - [ ] Extend Phase 4's read-only UI into full management: create/edit
-      backends/nodes/Entries, trigger deploy/redeploy, view live status from
+      backends/nodes/Topologies, trigger deploy/redeploy, view live status from
       Phase 8.
 
 **— V1 complete —**
 
 ## Phase 10 — Topology deployment API (V2)
-- [ ] Add a programmatic API to deploy a full topology (an Entry's nodes +
+- [ ] Add a programmatic API to deploy a full topology (a Topology's nodes +
       config) in one call and tear it down in one call, built for automated
       callers.
 - [ ] Provide an example integration-test harness against it: deploy a
@@ -610,10 +633,10 @@ just no longer the opening screen.
 - [ ] Golden image build/maintenance strategy.
 - [ ] Exact semantics of "remove access to a node."
 - [ ] Backends beyond Proxmox.
-- [ ] Multi-Entry network isolation on a shared backend.
+- [ ] Multi-Topology network isolation on a shared backend.
 - [ ] The `runs_server`/`runs_proxy` data model still technically allows
       *creating* more than one server-flagged or proxy-flagged node per
-      Entry (nothing stops it at node-assignment time) — Phase 6 only
+      Topology (nothing stops it at node-assignment time) — Phase 6 only
       rejects it at the deploy trigger, per nullnet's own single-server/
       single-proxy design. Revisit if that's ever felt as a papercut (e.g.
       surface it earlier, at node-assignment time, instead of only at

@@ -14,15 +14,15 @@ pub(crate) struct SecretRepository {
     conn: Arc<Mutex<AsyncSqlite>>,
 }
 
-/// Plaintext secret material for one Entry. Only the encrypted form is ever
+/// Plaintext secret material for one Topology. Only the encrypted form is ever
 /// persisted — this is handed back so a later phase can drop it straight
 /// into a node's `.env`.
-pub(crate) struct EntrySecrets {
+pub(crate) struct TopologySecrets {
     pub(crate) jwt_signing_key: String,
     pub(crate) mfa_encryption_key: String,
     pub(crate) cert_encryption_key: String,
     pub(crate) admin_username: String,
-    /// `None` for an Entry created before `admin_password_enc` existed and
+    /// `None` for a Topology created before `admin_password_enc` existed and
     /// never deployed since — `deploy::run` generates and persists one via
     /// `ensure_admin_password` the first time it's actually needed.
     pub(crate) admin_password: Option<String>,
@@ -33,11 +33,14 @@ impl SecretRepository {
         Self { conn }
     }
 
-    /// Generates fresh key material for `entry_id` and stores it encrypted.
-    /// Never shared across Entries — each call mints its own keys. Includes
+    /// Generates fresh key material for `topology_id` and stores it encrypted.
+    /// Never shared across Topologies — each call mints its own keys. Includes
     /// a real, random admin bootstrap password — `auth/bootstrap.rs` has no
     /// "admin/admin" fallback, so this has to be persisted, not left unset.
-    pub(crate) async fn generate_for_entry(&self, entry_id: &str) -> anyhow::Result<EntrySecrets> {
+    pub(crate) async fn generate_for_topology(
+        &self,
+        topology_id: &str,
+    ) -> anyhow::Result<TopologySecrets> {
         let jwt_signing_key = crypto::random_hex_32();
         let mfa_encryption_key = crypto::random_hex_32();
         let cert_encryption_key = crypto::random_hex_32();
@@ -50,7 +53,7 @@ impl SecretRepository {
         let cert_encryption_key_enc = cipher.encrypt(&cert_encryption_key)?;
         let admin_password_enc = cipher.encrypt(&admin_password)?;
         let new = NewSecret {
-            entry_id,
+            topology_id,
             jwt_signing_key_enc: &jwt_signing_key_enc,
             mfa_encryption_key_enc: &mfa_encryption_key_enc,
             cert_encryption_key_enc: &cert_encryption_key_enc,
@@ -65,7 +68,7 @@ impl SecretRepository {
             .execute(&mut *conn)
             .await?;
 
-        Ok(EntrySecrets {
+        Ok(TopologySecrets {
             jwt_signing_key,
             mfa_encryption_key,
             cert_encryption_key,
@@ -74,15 +77,15 @@ impl SecretRepository {
         })
     }
 
-    /// Fetches and decrypts the stored secrets for `entry_id`, if any.
-    pub(crate) async fn get_for_entry(
+    /// Fetches and decrypts the stored secrets for `topology_id`, if any.
+    pub(crate) async fn get_for_topology(
         &self,
-        entry_id: &str,
-    ) -> anyhow::Result<Option<EntrySecrets>> {
+        topology_id: &str,
+    ) -> anyhow::Result<Option<TopologySecrets>> {
         let row: Option<Secret> = {
             let mut conn = self.conn.lock().await;
             dsl::secrets
-                .filter(dsl::entry_id.eq(entry_id))
+                .filter(dsl::topology_id.eq(topology_id))
                 .select(Secret::as_select())
                 .get_result(&mut *conn)
                 .await
@@ -93,7 +96,7 @@ impl SecretRepository {
             return Ok(None);
         };
         let cipher = crypto::cipher();
-        Ok(Some(EntrySecrets {
+        Ok(Some(TopologySecrets {
             jwt_signing_key: cipher.decrypt(&row.jwt_signing_key_enc)?,
             mfa_encryption_key: cipher.decrypt(&row.mfa_encryption_key_enc)?,
             cert_encryption_key: cipher.decrypt(&row.cert_encryption_key_enc)?,
@@ -106,15 +109,15 @@ impl SecretRepository {
         }))
     }
 
-    /// Generates and persists an admin password for an Entry whose secrets
+    /// Generates and persists an admin password for a Topology whose secrets
     /// predate `admin_password_enc` — a lazy backfill so pre-migration
-    /// Entries don't need a data migration, just get one the first time
+    /// Topologies don't need a data migration, just get one the first time
     /// `deploy::run` actually needs it.
-    pub(crate) async fn ensure_admin_password(&self, entry_id: &str) -> anyhow::Result<String> {
+    pub(crate) async fn ensure_admin_password(&self, topology_id: &str) -> anyhow::Result<String> {
         let admin_password = crypto::random_hex_32();
         let admin_password_enc = crypto::cipher().encrypt(&admin_password)?;
         let mut conn = self.conn.lock().await;
-        diesel::update(dsl::secrets.filter(dsl::entry_id.eq(entry_id)))
+        diesel::update(dsl::secrets.filter(dsl::topology_id.eq(topology_id)))
             .set(dsl::admin_password_enc.eq(&admin_password_enc))
             .execute(&mut *conn)
             .await?;

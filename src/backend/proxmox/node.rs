@@ -99,7 +99,11 @@ pub(super) async fn provision(
     db.nodes().set_ip(node_id, &ip).await?;
 
     db.nodes()
-        .set_status(node_id, active_status_for(node.entry_id.as_deref()), None)
+        .set_status(
+            node_id,
+            active_status_for(node.topology_id.as_deref()),
+            None,
+        )
         .await?;
     log(db, node_id, &format!("node is up at {ip}")).await;
     Ok(())

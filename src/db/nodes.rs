@@ -22,13 +22,13 @@ impl NodeRepository {
         Self { conn }
     }
 
-    /// `entry_id` is optional — a node is a resource pooled on a backend
-    /// first, not owned by an Entry from creation; leave it `None` to add
+    /// `topology_id` is optional — a node is a resource pooled on a backend
+    /// first, not owned by a Topology from creation; leave it `None` to add
     /// it to the pool unassigned, or pass one to assign it immediately.
     pub(crate) async fn create(
         &self,
         backend_id: &str,
-        entry_id: Option<&str>,
+        topology_id: Option<&str>,
         name: &str,
         runs_server: bool,
         runs_proxy: bool,
@@ -38,7 +38,7 @@ impl NodeRepository {
         let new = NewNode {
             id: &id,
             backend_id,
-            entry_id,
+            topology_id,
             name,
             runs_server,
             runs_proxy,
@@ -71,18 +71,18 @@ impl NodeRepository {
             .map_err(Into::into)
     }
 
-    pub(crate) async fn list_by_entry(&self, entry_id: &str) -> anyhow::Result<Vec<Node>> {
+    pub(crate) async fn list_by_topology(&self, topology_id: &str) -> anyhow::Result<Vec<Node>> {
         let mut conn = self.conn.lock().await;
         dsl::nodes
-            .filter(dsl::entry_id.eq(entry_id))
+            .filter(dsl::topology_id.eq(topology_id))
             .select(Node::as_select())
             .load(&mut *conn)
             .await
             .map_err(Into::into)
     }
 
-    /// All nodes across every Entry — for the read-only overview API, which
-    /// has no per-Entry scoping (yet).
+    /// All nodes across every Topology — for the read-only overview API, which
+    /// has no per-Topology scoping (yet).
     pub(crate) async fn list(&self) -> anyhow::Result<Vec<Node>> {
         let mut conn = self.conn.lock().await;
         dsl::nodes
@@ -236,17 +236,17 @@ impl NodeRepository {
         Ok(())
     }
 
-    /// Assigns (or unassigns, if `entry_id` is `None`) this node to an
-    /// Entry after it already exists — Phase 5 only let `entry_id` be set
+    /// Assigns (or unassigns, if `topology_id` is `None`) this node to an
+    /// Topology after it already exists — Phase 5 only let `topology_id` be set
     /// at node-creation time. Only recomputes `status` via
     /// `active_status_for` when the node is currently `Idle`/`Occupied` (up
     /// either way) — a `Preparing`/`Offline`/`Error` node stays that way;
     /// assignment alone must never make an offline node look "occupied and
     /// healthy".
-    pub(crate) async fn assign_entry(
+    pub(crate) async fn assign_topology(
         &self,
         id: &str,
-        entry_id: Option<&str>,
+        topology_id: Option<&str>,
     ) -> anyhow::Result<Node> {
         let mut conn = self.conn.lock().await;
         let current: Node = dsl::nodes
@@ -259,13 +259,13 @@ impl NodeRepository {
             Ok(NodeStatus::Idle) | Ok(NodeStatus::Occupied)
         );
         let new_status = if currently_up {
-            active_status_for(entry_id).as_str()
+            active_status_for(topology_id).as_str()
         } else {
             current.status.as_str()
         };
         diesel::update(dsl::nodes.filter(dsl::id.eq(id)))
             .set((
-                dsl::entry_id.eq(entry_id),
+                dsl::topology_id.eq(topology_id),
                 dsl::status.eq(new_status),
                 dsl::updated_at.eq(now()),
             ))

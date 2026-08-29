@@ -205,10 +205,10 @@ pub(crate) async fn create_backend(
 ///
 /// Registers the spawned task's `AbortHandle` in `jobs` under `backend_id`
 /// so `delete_backend` can cancel it later if the backend is removed while
-/// this is still running; the task removes its own entry again once it's
+/// this is still running; the task removes its own topology again once it's
 /// done on its own (success or failure) so the registry never accumulates
 /// finished jobs. If it's cancelled instead, `delete_backend` removes the
-/// entry itself as part of aborting it — either way nothing leaks.
+/// topology itself as part of aborting it — either way nothing leaks.
 fn spawn_golden_template_job(
     db: db::Db,
     jobs: GoldenTemplateJobs,

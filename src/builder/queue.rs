@@ -3,12 +3,12 @@
 //! because `LocalBuilder` shares one mutable git checkout across every
 //! build (see `local::git::checkout`'s `--force --detach` in place); two
 //! builds running concurrently against it can silently produce a binary
-//! that's a mix of two commits. `api::entries::trigger_build` submits here
+//! that's a mix of two commits. `api::topologies::trigger_build` submits here
 //! instead of spawning its own task directly.
 //!
 //! This is this codebase's first persistent background task — every other
 //! job (`api::nodes::NodeJobs`, `api::backends::GoldenTemplateJobs`,
-//! `api::entries::DeployJobs`) is a one-shot task spawned per request, with
+//! `api::topologies::DeployJobs`) is a one-shot task spawned per request, with
 //! no queueing. `BuildStatus::Pending` already means "queued" (set the
 //! instant a `Build` row is created, before this queue even sees it) — no
 //! new status was needed, just a mechanism that makes that window real.
@@ -22,15 +22,15 @@ use super::Builder;
 use crate::db::Db;
 use crate::db::enums::BuildStatus;
 
-/// Tracks each Entry's in-flight (queued-or-running) build by `entry_id` —
+/// Tracks each Topology's in-flight (queued-or-running) build by `topology_id` —
 /// a presence set, not an `AbortHandle` registry like `api::nodes::
 /// NodeJobs`/`api::backends::GoldenTemplateJobs`: with no `DELETE /api/
-/// entries/{id}` endpoint yet, nothing ever needs to cancel a build, only
-/// ask "is one already in flight for this Entry" (the `409` guard in
-/// `api::entries::trigger_build`). `register` is called at *submit* time
+/// topologies/{id}` endpoint yet, nothing ever needs to cancel a build, only
+/// ask "is one already in flight for this Topology" (the `409` guard in
+/// `api::topologies::trigger_build`). `register` is called at *submit* time
 /// (right after `db.builds().create`), not once the worker actually starts
-/// the build, so two rapid triggers for the same Entry can't both queue
-/// before the flag is set. Revisit as a real registry if/when Entry
+/// the build, so two rapid triggers for the same Topology can't both queue
+/// before the flag is set. Revisit as a real registry if/when Topology
 /// deletion needs to cancel a queued-but-not-yet-started build.
 #[derive(Clone, Default)]
 pub(crate) struct BuildJobs {
@@ -42,21 +42,21 @@ impl BuildJobs {
         Self::default()
     }
 
-    pub(crate) fn register(&self, entry_id: String) {
-        self.running.lock().unwrap().insert(entry_id);
+    pub(crate) fn register(&self, topology_id: String) {
+        self.running.lock().unwrap().insert(topology_id);
     }
 
-    fn remove(&self, entry_id: &str) {
-        self.running.lock().unwrap().remove(entry_id);
+    fn remove(&self, topology_id: &str) {
+        self.running.lock().unwrap().remove(topology_id);
     }
 
-    pub(crate) fn is_running(&self, entry_id: &str) -> bool {
-        self.running.lock().unwrap().contains(entry_id)
+    pub(crate) fn is_running(&self, topology_id: &str) -> bool {
+        self.running.lock().unwrap().contains(topology_id)
     }
 }
 
 pub(crate) struct BuildTask {
-    pub(crate) entry_id: String,
+    pub(crate) topology_id: String,
     pub(crate) build_id: String,
     pub(crate) git_ref: String,
 }
@@ -82,7 +82,7 @@ impl BuildQueueHandle {
 }
 
 /// Spawns the queue's worker task once and returns the two handles callers
-/// need: `BuildJobs` for the per-Entry "already running" guard, and
+/// need: `BuildJobs` for the per-Topology "already running" guard, and
 /// `BuildQueueHandle` to submit new builds. `builder` sizes the worker's
 /// concurrency limiter once, at startup — matching how the hardware/
 /// software gate in `main.rs` is also a startup-time-only read of the
@@ -108,16 +108,16 @@ async fn run_queue(db: Db, mut rx: mpsc::Receiver<BuildTask>, jobs: BuildJobs, c
         let jobs_for_task = jobs.clone();
         tokio::spawn(async move {
             let _permit = permit; // held until this task finishes
-            run_build_job(&db, &task.entry_id, &task.build_id, &task.git_ref).await;
-            jobs_for_task.remove(&task.entry_id);
+            run_build_job(&db, &task.topology_id, &task.build_id, &task.git_ref).await;
+            jobs_for_task.remove(&task.topology_id);
         });
     }
 }
 
-/// Unchanged from `api::entries`'s original per-request version — only
+/// Unchanged from `api::topologies`'s original per-request version — only
 /// *where* it's called from changed (the queue's worker, not a direct
 /// `tokio::spawn` in the HTTP handler).
-async fn run_build_job(db: &Db, entry_id: &str, build_id: &str, git_ref: &str) {
+async fn run_build_job(db: &Db, topology_id: &str, build_id: &str, git_ref: &str) {
     let b = match super::from_db(db).await {
         Ok(Some(b)) => b,
         Ok(None) => {
@@ -163,10 +163,13 @@ async fn run_build_job(db: &Db, entry_id: &str, build_id: &str, git_ref: &str) {
     }
 
     // `Builder::build` already recorded success/failure on the build row
-    // itself; only actually link it to the Entry on success.
+    // itself; only actually link it to the Topology on success.
     match db.builds().get(build_id).await {
         Ok(Some(row)) if row.status == BuildStatus::Success.as_str() => {
-            let _ = db.entries().set_current_build(entry_id, build_id).await;
+            let _ = db
+                .topologies()
+                .set_current_build(topology_id, build_id)
+                .await;
         }
         _ => {}
     }
@@ -199,22 +202,22 @@ mod tests {
     #[tokio::test]
     async fn queue_processes_every_submitted_build_and_clears_its_job_flag() {
         let db = test_db().await;
-        let entry = db.entries().create("dev").await.unwrap();
+        let topology = db.topologies().create("dev").await.unwrap();
         let (jobs, queue) = spawn(db.clone(), None);
 
-        let mut entry_ids = Vec::new();
+        let mut topology_ids = Vec::new();
         for i in 0..3 {
             let build = db.builds().create("main").await.unwrap();
-            let entry_id = format!("{}-{i}", entry.id);
-            jobs.register(entry_id.clone());
+            let topology_id = format!("{}-{i}", topology.id);
+            jobs.register(topology_id.clone());
             queue
                 .submit(BuildTask {
-                    entry_id: entry_id.clone(),
+                    topology_id: topology_id.clone(),
                     build_id: build.id,
                     git_ref: "main".to_string(),
                 })
                 .await;
-            entry_ids.push(entry_id);
+            topology_ids.push(topology_id);
         }
 
         // No completion signal to await directly (the queue is fire-and-
@@ -223,7 +226,7 @@ mod tests {
         // one fixed sleep, so this isn't flaky under heavy parallel-test
         // CPU contention.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while entry_ids.iter().any(|id| jobs.is_running(id)) {
+        while topology_ids.iter().any(|id| jobs.is_running(id)) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "queue did not process every submitted build in time"

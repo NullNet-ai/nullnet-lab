@@ -80,11 +80,11 @@ export type GoldenTemplate = {
   updated_at: number
 }
 
-/** `entries.deploy_status` row status — see `db::enums::DeployStatus`.
- * `null` means a deploy has never been triggered for this Entry. */
+/** `topologies.deploy_status` row status — see `db::enums::DeployStatus`.
+ * `null` means a deploy has never been triggered for this Topology. */
 export type DeployStatusValue = 'deploying' | 'success' | 'failed'
 
-export type Entry = {
+export type Topology = {
   id: string
   name: string
   current_build_id: string | null
@@ -96,12 +96,12 @@ export type Entry = {
   deployed_at: number | null
 }
 
-/** Body for `POST /api/entries`. */
-export type CreateEntryRequest = {
+/** Body for `POST /api/topologies`. */
+export type CreateTopologyRequest = {
   name: string
 }
 
-/** Body for `POST /api/entries/{id}/build`. */
+/** Body for `POST /api/topologies/{id}/build`. */
 export type TriggerBuildRequest = {
   git_ref: string
 }
@@ -118,15 +118,15 @@ export type Build = {
   log: string
 }
 
-/** `entry_id` is `null` until assigned — a node is a resource pooled on a
- * backend first, not owned by an Entry from creation. `runs_server`/
+/** `topology_id` is `null` until assigned — a node is a resource pooled on a
+ * backend first, not owned by a Topology from creation. `runs_server`/
  * `runs_proxy` are independent, not mutually exclusive (a node can run
  * both); every node also always runs nullnet-client, which is universal
  * and isn't its own field. */
 export type Node = {
   id: string
   backend_id: string
-  entry_id: string | null
+  topology_id: string | null
   name: string
   runs_server: boolean
   runs_proxy: boolean
@@ -140,10 +140,10 @@ export type Node = {
   updated_at: number
 }
 
-/** Body for `POST /api/nodes`. `entry_id` is optional — leave it out to add
+/** Body for `POST /api/nodes`. `topology_id` is optional — leave it out to add
  * the node to the backend's pool unassigned. */
 export type CreateNodeRequest = {
-  entry_id?: string
+  topology_id?: string
   backend_id: string
   name: string
   runs_server: boolean
@@ -153,7 +153,7 @@ export type CreateNodeRequest = {
 /** Body for `POST /api/nodes/{id}/power`. */
 export type NodePowerAction = 'start' | 'stop' | 'restart'
 
-/** Body for `PATCH /api/nodes/{id}/entry`. `entry_id: null` unassigns. */
+/** Body for `PATCH /api/nodes/{id}/topology`. `topology_id: null` unassigns. */
 export type AssignNodeRequest = {
-  entry_id: string | null
+  topology_id: string | null
 }

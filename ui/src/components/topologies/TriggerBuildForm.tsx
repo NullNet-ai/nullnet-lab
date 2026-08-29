@@ -1,12 +1,12 @@
 import { useState } from 'react'
 import { API, fetchJson } from '../../api/client'
-import type { Entry, TriggerBuildRequest } from '../../api/types'
+import type { Topology, TriggerBuildRequest } from '../../api/types'
 
-/** Builds nullnet from a git ref and, once it succeeds, points this Entry's
+/** Builds nullnet from a git ref and, once it succeeds, points this Topology's
  * `current_build_id` at the result — same busy/error pattern as
  * `NodePowerButtons`, collapsed into an inline form since it only takes one
  * field. */
-export function TriggerBuildForm({ entry, onChanged }: { entry: Entry; onChanged: () => void }) {
+export function TriggerBuildForm({ topology, onChanged }: { topology: Topology; onChanged: () => void }) {
   const [gitRef, setGitRef] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -16,7 +16,7 @@ export function TriggerBuildForm({ entry, onChanged }: { entry: Entry; onChanged
     setError(null)
     try {
       const body: TriggerBuildRequest = { git_ref: gitRef }
-      await fetchJson(`${API.entries}/${entry.id}/build`, {
+      await fetchJson(`${API.topologies}/${topology.id}/build`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),

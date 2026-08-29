@@ -1,14 +1,14 @@
 import { useState } from 'react'
-import type { Backend, Entry } from '../../api/types'
+import type { Backend, Topology } from '../../api/types'
 
 type Props = {
-  entries: Entry[]
+  topologies: Topology[]
   backends: Backend[]
   saving: boolean
   error: string | null
   onCancel: () => void
   onSave: (fields: {
-    entryId: string
+    topologyId: string
     backendId: string
     name: string
     runsServer: boolean
@@ -21,13 +21,13 @@ type Props = {
  * doesn't pre-filter the backend list down to only-ready ones, since the
  * error from a real attempt is just as clear and avoids a second query.
  *
- * Entry is optional: a node is a resource pooled on a backend first, not
- * owned by an Entry from creation — leaving it unset adds the node to the
+ * Topology is optional: a node is a resource pooled on a backend first, not
+ * owned by a Topology from creation — leaving it unset adds the node to the
  * pool `idle`. Server/proxy are independent checkboxes, not a single role
  * pick — a node can run both at once; every node also always runs
  * nullnet-client, which is implied and not a choice here. */
-export function AddNodeForm({ entries, backends, saving, error, onCancel, onSave }: Props) {
-  const [entryId, setEntryId] = useState('')
+export function AddNodeForm({ topologies, backends, saving, error, onCancel, onSave }: Props) {
+  const [topologyId, setTopologyId] = useState('')
   const [backendId, setBackendId] = useState('')
   const [name, setName] = useState('')
   const [runsServer, setRunsServer] = useState(false)
@@ -40,7 +40,7 @@ export function AddNodeForm({ entries, backends, saving, error, onCancel, onSave
       className="space-y-3"
       onSubmit={(e) => {
         e.preventDefault()
-        if (canSave) onSave({ entryId, backendId, name, runsServer, runsProxy })
+        if (canSave) onSave({ topologyId, backendId, name, runsServer, runsProxy })
       }}
     >
       <label className="block">
@@ -61,17 +61,17 @@ export function AddNodeForm({ entries, backends, saving, error, onCancel, onSave
 
       <label className="block">
         <span className="mb-1 block text-sm text-slate-400">
-          entry <span className="text-slate-600">(optional — leave unassigned for now)</span>
+          topology <span className="text-slate-600">(optional — leave unassigned for now)</span>
         </span>
         <select
-          value={entryId}
-          onChange={(e) => setEntryId(e.target.value)}
+          value={topologyId}
+          onChange={(e) => setTopologyId(e.target.value)}
           className={selectClass}
         >
           <option value="">— unassigned —</option>
-          {entries.map((entry) => (
-            <option key={entry.id} value={entry.id}>
-              {entry.name}
+          {topologies.map((topology) => (
+            <option key={topology.id} value={topology.id}>
+              {topology.name}
             </option>
           ))}
         </select>

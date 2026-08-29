@@ -3,7 +3,7 @@ use aes_gcm::{Aes256Gcm, Key, Nonce};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::sync::OnceLock;
 
-/// Process-wide cipher used to encrypt Entry secrets (and backend
+/// Process-wide cipher used to encrypt Topology secrets (and backend
 /// credentials) at rest, mirroring nullnet-server's `CERT_ENCRYPTION_KEY`
 /// cipher (`crypto.rs`), but keyed by nullnet-lab's own `LAB_ENCRYPTION_KEY`
 /// so it never shares blast radius with anything nullnet-server encrypts.
@@ -95,7 +95,7 @@ pub(crate) fn cipher() -> &'static Encryptor {
     CIPHER.get().expect("lab cipher not initialized")
 }
 
-/// A fresh random 32-byte secret, hex-encoded — the format Entry secrets
+/// A fresh random 32-byte secret, hex-encoded — the format Topology secrets
 /// (JWT signing key, MFA/cert encryption keys) are generated in, matching
 /// the "32 raw bytes or 64 hex chars" convention they're read back as.
 pub(crate) fn random_hex_32() -> String {

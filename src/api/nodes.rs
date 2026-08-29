@@ -55,8 +55,8 @@ impl NodeJobs {
 pub(crate) struct NodeView {
     id: String,
     backend_id: String,
-    /// `None` until assigned to an Entry — see `db::models::Node::entry_id`.
-    entry_id: Option<String>,
+    /// `None` until assigned to a Topology — see `db::models::Node::topology_id`.
+    topology_id: Option<String>,
     name: String,
     /// Independent, not mutually exclusive — a node can run both. Every
     /// node also always runs nullnet-client; that's universal and isn't
@@ -78,7 +78,7 @@ impl From<db::models::Node> for NodeView {
         Self {
             id: n.id,
             backend_id: n.backend_id,
-            entry_id: n.entry_id,
+            topology_id: n.topology_id,
             name: n.name,
             runs_server: n.runs_server,
             runs_proxy: n.runs_proxy,
@@ -94,7 +94,7 @@ impl From<db::models::Node> for NodeView {
     }
 }
 
-/// All nodes across every Entry — there's no per-Entry scoping in this
+/// All nodes across every Topology — there's no per-Topology scoping in this
 /// read-only overview API (yet).
 pub(crate) async fn list_nodes(State(db): State<db::Db>) -> impl IntoResponse {
     to_response(
@@ -108,10 +108,10 @@ pub(crate) async fn list_nodes(State(db): State<db::Db>) -> impl IntoResponse {
 #[derive(Deserialize)]
 pub(crate) struct CreateNodeRequest {
     /// Optional — a node is a resource pooled on a backend first, not
-    /// owned by an Entry from creation. Leave unset to add it to the pool
+    /// owned by a Topology from creation. Leave unset to add it to the pool
     /// unassigned (`idle`), or set it to assign immediately (`occupied`).
     #[serde(default)]
-    entry_id: Option<String>,
+    topology_id: Option<String>,
     backend_id: String,
     name: String,
     #[serde(default)]
@@ -124,7 +124,7 @@ pub(crate) struct CreateNodeRequest {
 /// on the request that creates it, same "don't block on a slow job"
 /// convention as `api::backends::create_backend`. Refuses up front (before
 /// even inserting the `preparing` row) if the backend has no `ready` golden
-/// template yet, or if the entry/backend references don't resolve —
+/// template yet, or if the topology/backend references don't resolve —
 /// `Backend::provision_node` re-checks the golden template regardless, but
 /// there's no reason to create a row doomed to fail immediately.
 pub(crate) async fn create_node(
@@ -142,10 +142,10 @@ pub(crate) async fn create_node(
         Ok(None) => return (StatusCode::BAD_REQUEST, "no such backend").into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    if let Some(entry_id) = &body.entry_id {
-        match db.entries().get(entry_id).await {
+    if let Some(topology_id) = &body.topology_id {
+        match db.topologies().get(topology_id).await {
             Ok(Some(_)) => {}
-            Ok(None) => return (StatusCode::BAD_REQUEST, "no such entry").into_response(),
+            Ok(None) => return (StatusCode::BAD_REQUEST, "no such topology").into_response(),
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         }
     }
@@ -175,7 +175,7 @@ pub(crate) async fn create_node(
         .nodes()
         .create(
             &backend_row.id,
-            body.entry_id.as_deref(),
+            body.topology_id.as_deref(),
             name,
             body.runs_server,
             body.runs_proxy,
@@ -324,7 +324,7 @@ pub(crate) async fn set_node_power(
 
     let new_status = match action {
         NodePowerAction::Start | NodePowerAction::Restart => {
-            db::enums::active_status_for(row.entry_id.as_deref())
+            db::enums::active_status_for(row.topology_id.as_deref())
         }
         NodePowerAction::Stop => db::enums::NodeStatus::Offline,
     };
@@ -334,14 +334,14 @@ pub(crate) async fn set_node_power(
 
 #[derive(Deserialize)]
 pub(crate) struct AssignNodeRequest {
-    entry_id: Option<String>,
+    topology_id: Option<String>,
 }
 
-/// Assigns (or unassigns, if `entry_id` is `null`) an existing node to an
-/// Entry — Phase 5 only let this be set at node-creation time; Phase 6 needs
-/// it so a node can be added to (or moved out of) an Entry's topology
+/// Assigns (or unassigns, if `topology_id` is `null`) an existing node to an
+/// Topology — Phase 5 only let this be set at node-creation time; Phase 6 needs
+/// it so a node can be added to (or moved out of) a Topology's topology
 /// afterward, e.g. to fix up a topology that's missing a role.
-pub(crate) async fn assign_node_entry(
+pub(crate) async fn assign_node_topology(
     State(db): State<db::Db>,
     Path(id): Path<String>,
     Json(body): Json<AssignNodeRequest>,
@@ -351,15 +351,19 @@ pub(crate) async fn assign_node_entry(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
-    if let Some(entry_id) = &body.entry_id {
-        match db.entries().get(entry_id).await {
+    if let Some(topology_id) = &body.topology_id {
+        match db.topologies().get(topology_id).await {
             Ok(Some(_)) => {}
-            Ok(None) => return (StatusCode::BAD_REQUEST, "no such entry").into_response(),
+            Ok(None) => return (StatusCode::BAD_REQUEST, "no such topology").into_response(),
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         }
     }
 
-    match db.nodes().assign_entry(&id, body.entry_id.as_deref()).await {
+    match db
+        .nodes()
+        .assign_topology(&id, body.topology_id.as_deref())
+        .await
+    {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }

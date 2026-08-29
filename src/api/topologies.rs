@@ -16,7 +16,7 @@ pub(crate) use crate::builder::queue::BuildJobs;
 
 /// Same shape as [`BuildJobs`], for deploy jobs — kept separate since a
 /// build and a deploy are different operations that shouldn't share one
-/// "is something running for this Entry" flag.
+/// "is something running for this Topology" flag.
 #[derive(Clone, Default)]
 pub(crate) struct DeployJobs {
     handles: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
@@ -27,21 +27,21 @@ impl DeployJobs {
         Self::default()
     }
 
-    fn register(&self, entry_id: String, handle: tokio::task::AbortHandle) {
-        self.handles.lock().unwrap().insert(entry_id, handle);
+    fn register(&self, topology_id: String, handle: tokio::task::AbortHandle) {
+        self.handles.lock().unwrap().insert(topology_id, handle);
     }
 
-    fn remove(&self, entry_id: &str) {
-        self.handles.lock().unwrap().remove(entry_id);
+    fn remove(&self, topology_id: &str) {
+        self.handles.lock().unwrap().remove(topology_id);
     }
 
-    fn is_running(&self, entry_id: &str) -> bool {
-        self.handles.lock().unwrap().contains_key(entry_id)
+    fn is_running(&self, topology_id: &str) -> bool {
+        self.handles.lock().unwrap().contains_key(topology_id)
     }
 }
 
 #[derive(Serialize)]
-pub(crate) struct EntryView {
+pub(crate) struct TopologyView {
     id: String,
     name: String,
     current_build_id: Option<String>,
@@ -53,8 +53,8 @@ pub(crate) struct EntryView {
     deployed_at: Option<i64>,
 }
 
-impl From<db::models::Entry> for EntryView {
-    fn from(e: db::models::Entry) -> Self {
+impl From<db::models::Topology> for TopologyView {
+    fn from(e: db::models::Topology) -> Self {
         Self {
             id: e.id,
             name: e.name,
@@ -69,27 +69,27 @@ impl From<db::models::Entry> for EntryView {
     }
 }
 
-pub(crate) async fn list_entries(State(db): State<db::Db>) -> impl IntoResponse {
+pub(crate) async fn list_topologies(State(db): State<db::Db>) -> impl IntoResponse {
     to_response(
-        db.entries()
+        db.topologies()
             .list()
             .await
-            .map(|rows| rows.into_iter().map(EntryView::from).collect::<Vec<_>>()),
+            .map(|rows| rows.into_iter().map(TopologyView::from).collect::<Vec<_>>()),
     )
 }
 
 #[derive(Deserialize)]
-pub(crate) struct CreateEntryRequest {
+pub(crate) struct CreateTopologyRequest {
     name: String,
 }
 
-/// Just enough to attach nodes to — a real Entry needs a name, secrets (see
-/// `db::secrets`, generated here the same way `entries().create` already
-/// does it) and, later, a build. Full Entry management (edit, delete,
+/// Just enough to attach nodes to — a real Topology needs a name, secrets (see
+/// `db::secrets`, generated here the same way `topologies().create` already
+/// does it) and, later, a build. Full Topology management (edit, delete,
 /// trigger deploy) is still Phase 9's to build.
-pub(crate) async fn create_entry(
+pub(crate) async fn create_topology(
     State(db): State<db::Db>,
-    Json(body): Json<CreateEntryRequest>,
+    Json(body): Json<CreateTopologyRequest>,
 ) -> impl IntoResponse {
     let name = body.name.trim();
     if name.is_empty() {
@@ -100,17 +100,17 @@ pub(crate) async fn create_entry(
             .into_response();
     }
 
-    match db.entries().create(name).await {
-        Ok(entry) => {
-            // Best-effort: an Entry is still usable without its secrets
+    match db.topologies().create(name).await {
+        Ok(topology) => {
+            // Best-effort: a Topology is still usable without its secrets
             // freshly generated (nothing reads them until a real deploy
             // happens in Phase 6), but generate them now rather than lazily
-            // so they're never missing later — mirrors the entry_id-keyed
+            // so they're never missing later — mirrors the topology_id-keyed
             // shape `db::secrets` already exists in.
-            let _ = db.secrets().generate_for_entry(&entry.id).await;
+            let _ = db.secrets().generate_for_topology(&topology.id).await;
             (
                 axum::http::StatusCode::CREATED,
-                Json(EntryView::from(entry)),
+                Json(TopologyView::from(topology)),
             )
                 .into_response()
         }
@@ -126,30 +126,30 @@ pub(crate) struct TriggerBuildRequest {
 /// Submits a build for `git_ref` to the build queue (`builder::queue`,
 /// which serializes every build against `LocalBuilder`'s one shared git
 /// checkout — see there) using the operator's chosen `Builder` (`local`
-/// today); once it succeeds, the queue's worker points this Entry's
+/// today); once it succeeds, the queue's worker points this Topology's
 /// `current_build_id` at the result. Refuses (`409`) if no builder is
 /// chosen yet, or if a build is already running (queued or in progress)
-/// for this Entry.
+/// for this Topology.
 pub(crate) async fn trigger_build(
     State(db): State<db::Db>,
     State(jobs): State<BuildJobs>,
     State(queue): State<BuildQueueHandle>,
-    Path(entry_id): Path<String>,
+    Path(topology_id): Path<String>,
     Json(body): Json<TriggerBuildRequest>,
 ) -> impl IntoResponse {
     let git_ref = body.git_ref.trim();
     if git_ref.is_empty() {
         return (StatusCode::BAD_REQUEST, "git_ref must not be blank").into_response();
     }
-    match db.entries().get(&entry_id).await {
+    match db.topologies().get(&topology_id).await {
         Ok(Some(_)) => {}
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
-    if jobs.is_running(&entry_id) {
+    if jobs.is_running(&topology_id) {
         return (
             StatusCode::CONFLICT,
-            "a build is already running for this entry",
+            "a build is already running for this topology",
         )
             .into_response();
     }
@@ -168,11 +168,11 @@ pub(crate) async fn trigger_build(
 
     // Registered here, at submit time — not once the queue's worker
     // actually starts the build — so two rapid triggers for the same
-    // Entry can't both queue before this flag is set.
-    jobs.register(entry_id.clone());
+    // Topology can't both queue before this flag is set.
+    jobs.register(topology_id.clone());
     queue
         .submit(BuildTask {
-            entry_id,
+            topology_id,
             build_id: build.id.clone(),
             git_ref: git_ref.to_string(),
         })
@@ -181,7 +181,7 @@ pub(crate) async fn trigger_build(
     (StatusCode::CREATED, Json(BuildView::from(build))).into_response()
 }
 
-/// Triggers `deploy::run` for this Entry in the background — refuses
+/// Triggers `deploy::run` for this Topology in the background — refuses
 /// (`409`) up front if a deploy is already running, or if the precondition
 /// checks `deploy::run` would fail on anyway (no server/proxy node, a node
 /// not up yet, no successful build) are already knowably false, so the
@@ -190,43 +190,43 @@ pub(crate) async fn trigger_build(
 pub(crate) async fn trigger_deploy(
     State(db): State<db::Db>,
     State(jobs): State<DeployJobs>,
-    Path(entry_id): Path<String>,
+    Path(topology_id): Path<String>,
 ) -> impl IntoResponse {
-    if jobs.is_running(&entry_id) {
+    if jobs.is_running(&topology_id) {
         return (
             StatusCode::CONFLICT,
-            "a deploy is already running for this entry",
+            "a deploy is already running for this topology",
         )
             .into_response();
     }
-    match precheck_deploy(&db, &entry_id).await {
+    match precheck_deploy(&db, &topology_id).await {
         Ok(Ok(())) => {}
         Ok(Err(message)) => return (StatusCode::CONFLICT, message).into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 
-    if let Err(e) = db.entries().start_deploy(&entry_id).await {
+    if let Err(e) = db.topologies().start_deploy(&topology_id).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
-    spawn_deploy_job(db, jobs, entry_id);
+    spawn_deploy_job(db, jobs, topology_id);
     StatusCode::ACCEPTED.into_response()
 }
 
 /// Same checks `deploy::validate_topology`/`run_inner` make internally,
 /// duplicated here so a bad trigger fails the HTTP request immediately
-/// instead of only showing up later in the Entry's deploy log. The outer
+/// instead of only showing up later in the Topology's deploy log. The outer
 /// `Result` is a real error (500); the inner one is a precondition failure
 /// (409, `Err(message)`) vs. all clear (`Ok(())`).
-async fn precheck_deploy(db: &db::Db, entry_id: &str) -> anyhow::Result<Result<(), String>> {
-    let Some(entry) = db.entries().get(entry_id).await? else {
-        return Ok(Err("no such entry".to_string()));
+async fn precheck_deploy(db: &db::Db, topology_id: &str) -> anyhow::Result<Result<(), String>> {
+    let Some(topology) = db.topologies().get(topology_id).await? else {
+        return Ok(Err("no such topology".to_string()));
     };
-    if entry.current_build_id.is_none() {
+    if topology.current_build_id.is_none() {
         return Ok(Err(
-            "this entry has no build yet — trigger one first".to_string()
+            "this topology has no build yet — trigger one first".to_string()
         ));
     }
-    let nodes = db.nodes().list_by_entry(entry_id).await?;
+    let nodes = db.nodes().list_by_topology(topology_id).await?;
     let server_count = nodes.iter().filter(|n| n.runs_server).count();
     let proxy_count = nodes.iter().filter(|n| n.runs_proxy).count();
     if server_count != 1 {
@@ -242,12 +242,12 @@ async fn precheck_deploy(db: &db::Db, entry_id: &str) -> anyhow::Result<Result<(
     Ok(Ok(()))
 }
 
-fn spawn_deploy_job(db: db::Db, jobs: DeployJobs, entry_id: String) {
+fn spawn_deploy_job(db: db::Db, jobs: DeployJobs, topology_id: String) {
     let jobs_for_task = jobs.clone();
-    let entry_id_for_task = entry_id.clone();
+    let topology_id_for_task = topology_id.clone();
     let handle = tokio::spawn(async move {
-        let _ = deploy::run(&db, &entry_id_for_task).await;
-        jobs_for_task.remove(&entry_id_for_task);
+        let _ = deploy::run(&db, &topology_id_for_task).await;
+        jobs_for_task.remove(&topology_id_for_task);
     });
-    jobs.register(entry_id, handle.abort_handle());
+    jobs.register(topology_id, handle.abort_handle());
 }

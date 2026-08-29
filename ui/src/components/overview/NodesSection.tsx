@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { API, fetchJson } from '../../api/client'
-import type { Backend, CreateNodeRequest, Entry, Node } from '../../api/types'
+import type { Backend, CreateNodeRequest, Topology, Node } from '../../api/types'
 import { useFetch } from '../../hooks/useFetch'
 import { AddNodeForm } from '../nodes/AddNodeForm'
-import { AssignNodeEntryCell } from '../nodes/AssignNodeEntryCell'
+import { AssignNodeTopologyCell } from '../nodes/AssignNodeTopologyCell'
 import { DeleteNodeButton } from '../nodes/DeleteNodeButton'
 import { NodePowerButtons } from '../nodes/NodePowerButtons'
 import { NodeStatusCell } from '../nodes/NodeStatusCell'
@@ -25,7 +25,7 @@ function rolesLabel(n: Node): string {
 
 export function NodesSection() {
   const { data, error, loading, reload } = useFetch<Node[]>(API.nodes)
-  const { data: entries } = useFetch<Entry[]>(API.entries)
+  const { data: topologies } = useFetch<Topology[]>(API.topologies)
   const { data: backends } = useFetch<Backend[]>(API.backends)
   const [adding, setAdding] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -55,7 +55,7 @@ export function NodesSection() {
   }, [data, reload])
 
   const save = async (fields: {
-    entryId: string
+    topologyId: string
     backendId: string
     name: string
     runsServer: boolean
@@ -69,7 +69,7 @@ export function NodesSection() {
         name: fields.name,
         runs_server: fields.runsServer,
         runs_proxy: fields.runsProxy,
-        ...(fields.entryId ? { entry_id: fields.entryId } : {}),
+        ...(fields.topologyId ? { topology_id: fields.topologyId } : {}),
       }
       await fetchJson(API.nodes, {
         method: 'POST',
@@ -92,7 +92,7 @@ export function NodesSection() {
       <Card>
         {adding ? (
           <AddNodeForm
-            entries={entries ?? []}
+            topologies={topologies ?? []}
             backends={backends ?? []}
             saving={saving}
             error={saveError}
@@ -118,9 +118,9 @@ export function NodesSection() {
               { header: 'name', render: (n) => n.name },
               { header: 'backend', render: (n) => backendName(n.backend_id) },
               {
-                header: 'entry',
+                header: 'topology',
                 render: (n) => (
-                  <AssignNodeEntryCell node={n} entries={entries ?? []} onChanged={reload} />
+                  <AssignNodeTopologyCell node={n} topologies={topologies ?? []} onChanged={reload} />
                 ),
               },
               { header: 'roles', render: (n) => rolesLabel(n) },
