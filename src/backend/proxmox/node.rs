@@ -163,11 +163,23 @@ async fn clone_vm(
     run_and_wait(backend, body, CLONE_TASK_TIMEOUT).await
 }
 
-/// Injects this node's SSH public key and tags the clone for visibility in
-/// the Proxmox UI. `ipconfig0` is deliberately left unset — DHCP, same
-/// default-unless-overridden reasoning as the golden template's own
-/// provisioning boot (see `golden_template.rs`'s doc comment); a per-node
-/// static-IP override isn't part of this phase.
+/// Injects this node's SSH public key, requests DHCP, and tags the clone
+/// for visibility in the Proxmox UI.
+///
+/// `ipconfig0=ip=dhcp` is set *explicitly* — confirmed live this is not
+/// optional the way the golden template's own provisioning boot's "just
+/// omit it" default is. That boot uses our own hand-built NoCloud cidata
+/// ISO (see `golden_template.rs`), where omitting `network-config` really
+/// does mean "DHCP on every NIC", cloud-init's genuine default. A clone
+/// instead gets Proxmox's *own* auto-generated cloud-init drive, which sets
+/// `dsmode: net` in its meta-data — under that mode cloud-init does not
+/// configure networking itself at all, on the assumption something else
+/// already did. Leaving `ipconfig0` unset there doesn't fall back to DHCP;
+/// it leaves the NIC administratively down, full stop (`ens18: ... state
+/// DOWN`, confirmed via `qm guest exec`/`ip a`). Explicitly setting
+/// `ip=dhcp` is what actually makes Proxmox emit a real network-config for
+/// its own generator to apply. A per-node static-IP override isn't part of
+/// this phase.
 ///
 /// `ciuser=root`: Debian's cloud image otherwise defaults to a distro-named
 /// user (e.g. "debian") that Phase 6's deploy step would need to know about
@@ -199,6 +211,7 @@ async fn configure_clone(
         &[
             ("sshkeys", sshkeys.as_str()),
             ("ciuser", "root"),
+            ("ipconfig0", "ip=dhcp"),
             ("tags", "nullnet-lab-node"),
         ],
     )
