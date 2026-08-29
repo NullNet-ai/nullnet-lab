@@ -544,12 +544,33 @@ just no longer the opening screen.
       record deploy status/log per Entry (`entries.deploy_status`/
       `deploy_log`/`deploy_error`/`deployed_at`, same job-registry pattern
       as `NodeJobs`/`GoldenTemplateStatus`).
-- [ ] **Not yet live-verified** against the real Proxmox box — implemented
-      and unit/integration-tested (env rendering, topology validation, the
-      full DB deploy lifecycle), but a real build→deploy→running-service
-      run hasn't happened yet. Deliberately deferred at the user's request
-      (builder changes planned first) — do this before relying on Phase 6
-      for anything real.
+- [x] **Live-verified against the real Proxmox box** (2026-08-29): rebuilt
+      and redeployed `nullnet-lab:default`/`:latest` from current `main`
+      (the running Docker container had been stale since before Phase
+      5/6/the build queue), reusing its existing data volume — migrations
+      applied cleanly, the pre-existing `proxmox-lab` backend/`dev-topology`
+      Entry carried over. Provisioned a real node (`runs_server` +
+      `runs_proxy` both on one node, per the enforced topology) — cloned
+      from the golden template, got a real DHCP lease (`10.88.111.62`) —
+      then triggered a real build (`git_ref: main`, resolved to
+      `e5f6a4f2`), which really cloned nullnet, compiled the full stack
+      (`cargo xtask build` + `nullnet-server`/`nullnet-proxy`, ~8.5 minutes,
+      confirmed via the container's own compile log) and succeeded. The
+      subsequent deploy trigger's log (`entries.deploy_log`) shows every
+      real step completing over actual SSH: topology validated, server
+      deployed, its self-generated CA fetched and pushed to the node,
+      proxy and client deployed, ending `deploy finished successfully` —
+      `deploy_status` landed `success`. Not independently re-confirmed
+      beyond the app's own report: a raw TCP check from outside the lab
+      network to the node's control (`50051`) and Swarm (`2377`) ports came
+      back closed — plausibly a network boundary between this host and the
+      lab subnet unrelated to nullnet-lab itself (SSH to the same node on
+      `22` worked fine from the same vantage point), but not root-caused
+      further, since doing so would mean shelling the real Proxmox API
+      token/root password into a command again, which this session already
+      chose not to do once before. Worth a closer look before trusting
+      Phase 6 for anything beyond "the deploy commands all reported
+      success."
 
 ## Phase 7 — Idempotent redeploy
 - [ ] Add convergence logic: redeploying an existing Entry diffs current vs.
