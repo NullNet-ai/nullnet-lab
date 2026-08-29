@@ -181,6 +181,8 @@ async fn entry_secrets_are_generated_encrypted_and_recoverable() {
     assert_eq!(generated.cert_encryption_key.len(), 64);
     assert_ne!(generated.jwt_signing_key, generated.mfa_encryption_key);
     assert_ne!(generated.mfa_encryption_key, generated.cert_encryption_key);
+    assert_eq!(generated.admin_username, "admin");
+    assert_eq!(generated.admin_password.as_ref().unwrap().len(), 64);
 
     let fetched = db
         .secrets()
@@ -191,6 +193,26 @@ async fn entry_secrets_are_generated_encrypted_and_recoverable() {
     assert_eq!(fetched.jwt_signing_key, generated.jwt_signing_key);
     assert_eq!(fetched.mfa_encryption_key, generated.mfa_encryption_key);
     assert_eq!(fetched.cert_encryption_key, generated.cert_encryption_key);
+    assert_eq!(fetched.admin_username, generated.admin_username);
+    assert_eq!(fetched.admin_password, generated.admin_password);
+}
+
+#[tokio::test]
+async fn ensure_admin_password_backfills_a_pre_migration_entry() {
+    let db = temp_db().await;
+    let entry = db.entries().create("legacy-topology").await.unwrap();
+    db.secrets().generate_for_entry(&entry.id).await.unwrap();
+
+    let backfilled = db.secrets().ensure_admin_password(&entry.id).await.unwrap();
+    assert_eq!(backfilled.len(), 64);
+
+    let fetched = db
+        .secrets()
+        .get_for_entry(&entry.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.admin_password, Some(backfilled));
 }
 
 #[tokio::test]
@@ -234,9 +256,21 @@ fn node_rework_migration_preserves_data_from_the_old_role_and_status_shape() {
         std::env::temp_dir().join(format!("nullnet-lab-migration-test-{}.db", Uuid::new_v4()));
     let mut conn = SqliteConnection::establish(path.to_str().unwrap()).unwrap();
 
+    // Apply every migration up to (not including) the rework migration
+    // itself, found by name rather than assumed to be "the last one" — a
+    // later migration (e.g. Phase 6's `add_entry_deployment_fields`) can be
+    // added after it without breaking this test's own bookkeeping.
     let all_migrations =
         MigrationSource::<diesel::sqlite::Sqlite>::migrations(&super::MIGRATIONS).unwrap();
-    for _ in 0..all_migrations.len() - 1 {
+    let rework_index = all_migrations
+        .iter()
+        .position(|m| {
+            m.name()
+                .to_string()
+                .contains("rework_nodes_assignment_and_roles")
+        })
+        .expect("rework migration must exist");
+    for _ in 0..rework_index {
         conn.run_next_migration(super::MIGRATIONS).unwrap();
     }
 
@@ -303,4 +337,117 @@ fn node_rework_migration_preserves_data_from_the_old_role_and_status_shape() {
     assert!(rows.iter().all(|r| r.entry_id == "e1"));
 
     let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn assign_entry_recomputes_status_only_when_up() {
+    let db = temp_db().await;
+    let backend = db
+        .backends()
+        .create("pve", "proxmox", "https://pve.local", "tok", "{}")
+        .await
+        .unwrap();
+    let entry_a = db.entries().create("topology-a").await.unwrap();
+    let entry_b = db.entries().create("topology-b").await.unwrap();
+
+    // Created unassigned, still `Preparing` — assigning it now must not
+    // make a not-yet-up node look "occupied and healthy".
+    let node = db
+        .nodes()
+        .create(&backend.id, None, "node-1", true, false)
+        .await
+        .unwrap();
+    assert_eq!(node.status, "preparing");
+
+    let node = db
+        .nodes()
+        .assign_entry(&node.id, Some(&entry_a.id))
+        .await
+        .unwrap();
+    assert_eq!(node.entry_id.as_deref(), Some(entry_a.id.as_str()));
+    assert_eq!(node.status, "preparing"); // untouched — still not up
+
+    // Once actually up, assignment/reassignment/unassignment does flip
+    // between Idle/Occupied.
+    db.nodes()
+        .set_status(&node.id, super::enums::NodeStatus::Idle, None)
+        .await
+        .unwrap();
+    let node = db
+        .nodes()
+        .assign_entry(&node.id, Some(&entry_b.id))
+        .await
+        .unwrap();
+    assert_eq!(node.status, "occupied");
+
+    let node = db.nodes().assign_entry(&node.id, None).await.unwrap();
+    assert_eq!(node.entry_id, None);
+    assert_eq!(node.status, "idle");
+}
+
+#[tokio::test]
+async fn entry_deploy_lifecycle_tracks_status_log_and_ca_cert() {
+    let db = temp_db().await;
+    let entry = db.entries().create("dev-topology").await.unwrap();
+
+    // Never deployed yet.
+    let row = db.entries().get(&entry.id).await.unwrap().unwrap();
+    assert_eq!(row.deploy_status, None);
+
+    db.entries().start_deploy(&entry.id).await.unwrap();
+    db.entries()
+        .append_deploy_log(&entry.id, "validating topology")
+        .await
+        .unwrap();
+    db.entries()
+        .append_deploy_log(&entry.id, "deploying server node")
+        .await
+        .unwrap();
+    let row = db.entries().get(&entry.id).await.unwrap().unwrap();
+    assert_eq!(row.deploy_status.as_deref(), Some("deploying"));
+    assert_eq!(row.deploy_log, "validating topology\ndeploying server node");
+
+    db.entries()
+        .set_ca_cert(
+            &entry.id,
+            "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        db.entries()
+            .ca_cert_pem(&entry.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----")
+    );
+
+    db.entries()
+        .finish_deploy(&entry.id, super::enums::DeployStatus::Success, None)
+        .await
+        .unwrap();
+    let row = db.entries().get(&entry.id).await.unwrap().unwrap();
+    assert_eq!(row.deploy_status.as_deref(), Some("success"));
+    assert_eq!(row.deploy_error, None);
+    assert!(row.deployed_at.is_some());
+
+    // A second attempt resets the log/error rather than appending across
+    // attempts — a stale error from a prior run shouldn't linger.
+    db.entries().start_deploy(&entry.id).await.unwrap();
+    let row = db.entries().get(&entry.id).await.unwrap().unwrap();
+    assert_eq!(row.deploy_log, "");
+    assert_eq!(row.deploy_error, None);
+
+    db.entries()
+        .finish_deploy(
+            &entry.id,
+            super::enums::DeployStatus::Failed,
+            Some("node unreachable"),
+        )
+        .await
+        .unwrap();
+    let row = db.entries().get(&entry.id).await.unwrap().unwrap();
+    assert_eq!(row.deploy_status.as_deref(), Some("failed"));
+    assert_eq!(row.deploy_error.as_deref(), Some("node unreachable"));
 }

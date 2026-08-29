@@ -34,6 +34,11 @@ diesel::table! {
         current_build_id -> Nullable<Text>,
         created_at -> BigInt,
         updated_at -> BigInt,
+        deploy_status -> Nullable<Text>,
+        deploy_log -> Text,
+        deploy_error -> Nullable<Text>,
+        deployed_at -> Nullable<BigInt>,
+        ca_cert_pem_enc -> Nullable<Text>,
     }
 }
 
@@ -64,6 +69,8 @@ diesel::table! {
         mfa_encryption_key_enc -> Text,
         cert_encryption_key_enc -> Text,
         created_at -> BigInt,
+        admin_username -> Text,
+        admin_password_enc -> Nullable<Text>,
     }
 }
 
