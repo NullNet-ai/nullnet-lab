@@ -37,6 +37,17 @@ pub(crate) trait Builder: Send + Sync {
     /// (empty = ready to build).
     fn preflight(&self) -> Vec<String>;
 
+    /// How many builds this builder kind can genuinely run at once —
+    /// intrinsic to *how* it works, not an operator setting: `LocalBuilder`
+    /// shares one mutable git checkout (`workspace_dir`) across every
+    /// build, so it can only ever run one at a time; a future remote/
+    /// build-farm builder dispatching to independent hosts could safely
+    /// declare more. The build queue (`builder::queue`) sizes its
+    /// concurrency limiter from this, once, at startup.
+    fn max_concurrent_builds(&self) -> usize {
+        1
+    }
+
     /// Runs a complete build for `git_ref`, updating `build_id`'s row in
     /// `db` as it progresses.
     async fn build(&self, db: &Db, build_id: &str, git_ref: &str) -> anyhow::Result<()>;
@@ -73,5 +84,13 @@ mod tests {
     fn from_kind_accepts_local_and_rejects_unknown() {
         assert_eq!(from_kind("local").unwrap().kind(), "local");
         assert!(from_kind("remote-ssh").is_err());
+    }
+
+    /// `LocalBuilder` shares one mutable git checkout across every build —
+    /// it must not override this default up to something that would let
+    /// the build queue run more than one build against it at once.
+    #[test]
+    fn local_builder_only_supports_one_build_at_a_time() {
+        assert_eq!(from_kind("local").unwrap().max_concurrent_builds(), 1);
     }
 }

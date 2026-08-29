@@ -48,23 +48,27 @@ impl LocalBuilder {
     pub(crate) fn new(config: LocalBuilderConfig) -> Self {
         Self { config }
     }
-
-    /// `cargo xtask build` (client + ebpf) then the two plain-cargo builds —
-    /// the same three commands `setup-client.sh`/`setup-server.sh`/
-    /// `setup-proxy.sh` run, just against one shared checkout.
-    fn build_all(&self) -> anyhow::Result<()> {
-        run_cargo(&self.config.workspace_dir, &["xtask", "build", "--release"])?;
-        run_cargo(
-            &self.config.workspace_dir,
-            &["build", "-p", "nullnet-server", "--release"],
-        )?;
-        run_cargo(
-            &self.config.workspace_dir,
-            &["build", "-p", "nullnet-proxy", "--release"],
-        )?;
-        Ok(())
-    }
 }
+
+/// The three commands run for one build, in order — the same ones
+/// `setup-client.sh`/`setup-server.sh`/`setup-proxy.sh` each run, just
+/// against one shared checkout. Paired with a log line so a queued build's
+/// live log shows real progress, not just a single "building" status for
+/// however many minutes the whole thing takes.
+const CARGO_STEPS: &[(&str, &[&str])] = &[
+    (
+        "running cargo xtask build --release (client + ebpf)",
+        &["xtask", "build", "--release"],
+    ),
+    (
+        "running cargo build -p nullnet-server --release",
+        &["build", "-p", "nullnet-server", "--release"],
+    ),
+    (
+        "running cargo build -p nullnet-proxy --release",
+        &["build", "-p", "nullnet-proxy", "--release"],
+    ),
+];
 
 #[async_trait]
 impl Builder for LocalBuilder {
@@ -94,8 +98,15 @@ impl Builder for LocalBuilder {
     }
 
     /// Runs a complete build for `git_ref`, updating `build_id`'s row in
-    /// `db` as it progresses. Reuses a cached artifact if one already exists
-    /// for this (commit, rustc version, target triple).
+    /// `db` as it progresses (both `status` and, at each step boundary, an
+    /// incremental log line). Reuses a cached artifact if one already
+    /// exists for this (commit, rustc version, target triple).
+    ///
+    /// Every git/cargo call here is genuinely blocking (`std::process::
+    /// Command::status()`/`output()`, no `.await` in between) — each is run
+    /// inside its own `tokio::task::spawn_blocking` rather than directly in
+    /// this `async fn`'s body, so a build (which can run for many minutes)
+    /// doesn't tie up a tokio worker thread as if it were real async work.
     async fn build(&self, db: &Db, build_id: &str, git_ref: &str) -> anyhow::Result<()> {
         let missing = self.preflight();
         if !missing.is_empty() {
@@ -106,13 +117,41 @@ impl Builder for LocalBuilder {
             anyhow::bail!(message);
         }
 
-        git::ensure_cloned(&self.config.repo_url, &self.config.workspace_dir)?;
-        git::fetch(&self.config.workspace_dir)?;
-        let commit_sha = git::resolve_commit(&self.config.workspace_dir, git_ref)?;
+        let workspace = self.config.workspace_dir.clone();
+        let artifacts_dir = self.config.artifacts_dir.clone();
+        let repo_url = self.config.repo_url.clone();
+
+        db.builds()
+            .append_log(build_id, "cloning/fetching the nullnet checkout")
+            .await?;
+        {
+            let workspace = workspace.clone();
+            blocking(move || {
+                git::ensure_cloned(&repo_url, &workspace)?;
+                git::fetch(&workspace)
+            })
+            .await?;
+        }
+
+        db.builds()
+            .append_log(build_id, &format!("resolving git ref '{git_ref}'"))
+            .await?;
+        let git_ref_owned = git_ref.to_string();
+        let commit_sha = {
+            let workspace = workspace.clone();
+            blocking(move || git::resolve_commit(&workspace, &git_ref_owned)).await?
+        };
+
         let key = cache_key(&commit_sha);
-        let cached = self.config.artifacts_dir.join(&key);
+        let cached = artifacts_dir.join(&key);
 
         if artifact::is_complete(&cached) {
+            db.builds()
+                .append_log(
+                    build_id,
+                    "found a cached artifact for this commit — skipping the build",
+                )
+                .await?;
             db.builds()
                 .set_status(
                     build_id,
@@ -135,24 +174,41 @@ impl Builder for LocalBuilder {
             )
             .await?;
 
-        git::checkout(&self.config.workspace_dir, &commit_sha)?;
-
-        if let Err(e) = self.build_all() {
-            let message = e.to_string();
-            db.builds()
-                .set_status(
-                    build_id,
-                    BuildStatus::Failed,
-                    Some(&commit_sha),
-                    None,
-                    Some(&message),
-                )
-                .await?;
-            return Err(e);
+        db.builds()
+            .append_log(build_id, &format!("checking out {commit_sha}"))
+            .await?;
+        {
+            let workspace = workspace.clone();
+            let sha = commit_sha.clone();
+            if let Err(e) = blocking(move || git::checkout(&workspace, &sha)).await {
+                return fail(db, build_id, &commit_sha, e).await;
+            }
         }
 
-        let artifact_path =
-            artifact::package(&self.config.workspace_dir, &self.config.artifacts_dir, &key)?;
+        for (message, args) in CARGO_STEPS {
+            db.builds().append_log(build_id, message).await?;
+            let workspace = workspace.clone();
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let result = blocking(move || {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                run_cargo(&workspace, &args)
+            })
+            .await;
+            if let Err(e) = result {
+                return fail(db, build_id, &commit_sha, e).await;
+            }
+        }
+
+        db.builds()
+            .append_log(build_id, "packaging the build artifact")
+            .await?;
+        let artifact_path = {
+            let workspace = workspace.clone();
+            match blocking(move || artifact::package(&workspace, &artifacts_dir, &key)).await {
+                Ok(path) => path,
+                Err(e) => return fail(db, build_id, &commit_sha, e).await,
+            }
+        };
         db.builds()
             .set_status(
                 build_id,
@@ -164,6 +220,36 @@ impl Builder for LocalBuilder {
             .await?;
         Ok(())
     }
+}
+
+/// Runs a blocking closure on tokio's blocking-task pool, flattening the
+/// `JoinError` (only possible if the closure panics — this codebase has no
+/// other caller that needs to distinguish that from the closure's own
+/// `Err`) into the same `anyhow::Result` the closure itself returns.
+async fn blocking<F, T>(f: F) -> anyhow::Result<T>
+where
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| anyhow::anyhow!("build step panicked: {e}"))?
+}
+
+/// Records a build's failure (status + the same message as its last log
+/// line) and returns it as the `Err` this function's callers propagate.
+async fn fail(db: &Db, build_id: &str, commit_sha: &str, e: anyhow::Error) -> anyhow::Result<()> {
+    let message = e.to_string();
+    db.builds()
+        .set_status(
+            build_id,
+            BuildStatus::Failed,
+            Some(commit_sha),
+            None,
+            Some(&message),
+        )
+        .await?;
+    Err(e)
 }
 
 fn path_string(path: &Path) -> String {
