@@ -21,6 +21,9 @@ const COLORS: Record<string, string> = {
   idle: 'text-sky-400',
   occupied: 'text-emerald-400',
   offline: 'text-slate-400',
+  // DeployStatus: deploying/success/failed ('success'/'failed' already
+  // covered above, shared with BuildStatus).
+  deploying: 'text-amber-400',
 }
 
 export function StatusBadge({ status }: { status: string }) {
