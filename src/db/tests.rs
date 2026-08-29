@@ -102,9 +102,11 @@ async fn entry_build_and_node_relationships() {
     assert_eq!(node.status, "pending");
 
     db.nodes()
-        .set_status(&node.id, NodeStatus::Running, Some("103"), Some("10.0.0.5"))
+        .set_status(&node.id, NodeStatus::Running, None)
         .await
         .unwrap();
+    db.nodes().set_remote_ref(&node.id, "103").await.unwrap();
+    db.nodes().set_ip(&node.id, "10.0.0.5").await.unwrap();
     let nodes = db.nodes().list_by_entry(&entry.id).await.unwrap();
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].status, "running");

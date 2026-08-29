@@ -107,6 +107,10 @@ pub(crate) struct Node {
     pub(crate) ip: Option<String>,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
+    pub(crate) ssh_public_key: Option<String>,
+    pub(crate) ssh_private_key_enc: Option<String>,
+    pub(crate) log: String,
+    pub(crate) error_message: Option<String>,
 }
 
 #[derive(Insertable, Debug, Clone)]
@@ -131,6 +135,10 @@ pub(crate) struct NodeUpdate<'a> {
     pub(crate) remote_ref: Option<&'a str>,
     pub(crate) ip: Option<&'a str>,
     pub(crate) updated_at: Option<i64>,
+    pub(crate) ssh_public_key: Option<&'a str>,
+    pub(crate) ssh_private_key_enc: Option<&'a str>,
+    pub(crate) log: Option<&'a str>,
+    pub(crate) error_message: Option<&'a str>,
 }
 
 #[derive(Queryable, Selectable, Identifiable, Debug, Clone)]

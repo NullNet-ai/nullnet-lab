@@ -64,7 +64,10 @@ pub(crate) fn router(db: db::Db) -> Router {
             "/api/backends/{id}/golden-template",
             get(backends::get_golden_template),
         )
-        .route("/api/entries", get(entries::list_entries))
+        .route(
+            "/api/entries",
+            get(entries::list_entries).post(entries::create_entry),
+        )
         .route("/api/builds", get(builds::list_builds))
         .route("/api/nodes", get(nodes::list_nodes))
         .fallback(static_handler)

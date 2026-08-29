@@ -10,6 +10,7 @@ use super::enums::{NodeRole, NodeStatus};
 use super::models::{NewNode, Node, NodeUpdate};
 use super::schema::nodes::dsl;
 use super::{AsyncSqlite, now};
+use crate::crypto;
 
 pub(crate) struct NodeRepository {
     conn: Arc<Mutex<AsyncSqlite>>,
@@ -99,18 +100,21 @@ impl NodeRepository {
             .map_err(Into::into)
     }
 
+    /// Moves `status` forward (and, only on failure, records why) — never
+    /// touches `remote_ref`/`ip`/the SSH keypair, which each have their own
+    /// setter below and change at a different point in the provisioning
+    /// flow.
     pub(crate) async fn set_status(
         &self,
         id: &str,
         status: NodeStatus,
-        remote_ref: Option<&str>,
-        ip: Option<&str>,
+        error_message: Option<&str>,
     ) -> anyhow::Result<()> {
         let update = NodeUpdate {
             status: Some(status.as_str()),
-            remote_ref,
-            ip,
+            error_message,
             updated_at: Some(now()),
+            ..Default::default()
         };
         let mut conn = self.conn.lock().await;
         diesel::update(dsl::nodes.filter(dsl::id.eq(id)))
@@ -118,6 +122,104 @@ impl NodeRepository {
             .execute(&mut *conn)
             .await?;
         Ok(())
+    }
+
+    /// Records the backend-specific handle (for Proxmox: the cloned VM's
+    /// VMID, as text) as soon as it's allocated — mirrors
+    /// `golden_templates`' early `set_vmid`, so a node cancelled or failed
+    /// mid-provisioning still leaves behind exactly what needs tearing down.
+    pub(crate) async fn set_remote_ref(&self, id: &str, remote_ref: &str) -> anyhow::Result<()> {
+        let update = NodeUpdate {
+            remote_ref: Some(remote_ref),
+            updated_at: Some(now()),
+            ..Default::default()
+        };
+        let mut conn = self.conn.lock().await;
+        diesel::update(dsl::nodes.filter(dsl::id.eq(id)))
+            .set(&update)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    /// Records the node's discovered IP (via the golden template's own
+    /// baked-in `qemu-guest-agent`, once the clone has booted).
+    pub(crate) async fn set_ip(&self, id: &str, ip: &str) -> anyhow::Result<()> {
+        let update = NodeUpdate {
+            ip: Some(ip),
+            updated_at: Some(now()),
+            ..Default::default()
+        };
+        let mut conn = self.conn.lock().await;
+        diesel::update(dsl::nodes.filter(dsl::id.eq(id)))
+            .set(&update)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    /// Stores this node's SSH keypair — the public half is injected into the
+    /// clone via cloud-init, the private half (already encrypted by the
+    /// caller, same convention as `backends.credential_enc`) is what a later
+    /// deploy step needs to actually reach the node.
+    pub(crate) async fn set_ssh_key(
+        &self,
+        id: &str,
+        public_key: &str,
+        private_key_enc: &str,
+    ) -> anyhow::Result<()> {
+        let update = NodeUpdate {
+            ssh_public_key: Some(public_key),
+            ssh_private_key_enc: Some(private_key_enc),
+            updated_at: Some(now()),
+            ..Default::default()
+        };
+        let mut conn = self.conn.lock().await;
+        diesel::update(dsl::nodes.filter(dsl::id.eq(id)))
+            .set(&update)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    /// Appends one line to the step log — same read-modify-write-under-lock
+    /// shape as `golden_templates::append_log`, for the same reason (one
+    /// provisioning task per row, but this makes that an invariant rather
+    /// than an assumption).
+    pub(crate) async fn append_log(&self, id: &str, line: &str) -> anyhow::Result<()> {
+        let mut conn = self.conn.lock().await;
+        let current: String = dsl::nodes
+            .filter(dsl::id.eq(id))
+            .select(dsl::log)
+            .get_result(&mut *conn)
+            .await?;
+        let new_log = if current.is_empty() {
+            line.to_string()
+        } else {
+            format!("{current}\n{line}")
+        };
+        let update = NodeUpdate {
+            log: Some(&new_log),
+            updated_at: Some(now()),
+            ..Default::default()
+        };
+        diesel::update(dsl::nodes.filter(dsl::id.eq(id)))
+            .set(&update)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    /// Decrypts and returns this node's stored SSH private key, if
+    /// provisioning ever got far enough to generate one.
+    pub(crate) async fn ssh_private_key(&self, id: &str) -> anyhow::Result<Option<String>> {
+        let Some(node) = self.get(id).await? else {
+            return Ok(None);
+        };
+        node.ssh_private_key_enc
+            .as_deref()
+            .map(|enc| crypto::cipher().decrypt(enc))
+            .transpose()
     }
 
     pub(crate) async fn delete(&self, id: &str) -> anyhow::Result<()> {

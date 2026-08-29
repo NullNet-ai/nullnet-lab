@@ -49,6 +49,10 @@ diesel::table! {
         ip -> Nullable<Text>,
         created_at -> BigInt,
         updated_at -> BigInt,
+        ssh_public_key -> Nullable<Text>,
+        ssh_private_key_enc -> Nullable<Text>,
+        log -> Text,
+        error_message -> Nullable<Text>,
     }
 }
 
