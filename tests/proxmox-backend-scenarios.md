@@ -141,4 +141,17 @@ the delete would silently take every node record down with it).
   operations actually need hasn't been tried; worth revisiting once node
   lifecycle (6.1) defines the real permission set needed. §4 shows exactly
   what happens if it's under-scoped (stats go missing, now at least
-  surfaced with a reason).
+  surfaced with a reason). *(Hit for real 2026-08-28, not just anticipated:
+  the user registered this same box with a deliberately narrower token for
+  an actual deployment — missing `Sys.Audit` per §4 as expected, but also
+  403ing the golden-template job with `Permission check failed
+  (/storage/local, Datastore.Allocate)`. Root cause: the job used to
+  auto-enable the `import` content type on the image storage via `PUT
+  /storage/{storage}` when missing, which needs `Datastore.Allocate` — a
+  real storage-config permission well beyond what creating/importing/
+  booting a VM should need. Fixed by making that check read-only: it now
+  fails with a one-time manual fix instead of trying to silently grant
+  itself more access — see `backend::proxmox::golden_template::
+  check_import_content_enabled` and TODO.md's golden-template entry. Node
+  lifecycle's real minimal permission set (this bullet's original ask) is
+  still open.)*

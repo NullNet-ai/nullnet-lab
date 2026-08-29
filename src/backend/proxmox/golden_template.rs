@@ -96,10 +96,10 @@ pub(super) async fn provision(
     log(
         db,
         template_id,
-        "ensuring the image storage accepts imported disk images",
+        "checking the image storage allows imported disk images",
     )
     .await;
-    ensure_import_content(backend).await?;
+    check_import_content_enabled(backend).await?;
 
     log(
         db,
@@ -323,7 +323,19 @@ async fn next_vmid(backend: &ProxmoxBackend) -> anyhow::Result<i64> {
         .map_err(|e| anyhow::anyhow!("invalid vmid '{id_str}' from proxmox: {e}"))
 }
 
-async fn ensure_import_content(backend: &ProxmoxBackend) -> anyhow::Result<()> {
+/// Checks (never changes) whether `backend.image_storage` already allows
+/// `import` content — required for `download-url`/`import-from` to work at
+/// all. This used to auto-enable it via a `PUT /storage/{storage}` when
+/// missing, which needs `Datastore.Allocate` — a real storage-*configuration*
+/// permission, well beyond what a properly least-privileged token for this
+/// job should need (creating/importing/booting a VM doesn't require the
+/// ability to reconfigure a storage's content types). A token scoped down
+/// enough to be worth using for real hit exactly this in practice: it had
+/// neither `Sys.Audit` nor `Datastore.Allocate`, and 403'd here. So we only
+/// ever read; if `import` isn't already enabled, this fails with the exact
+/// one-time manual fix instead of trying to silently grant itself more
+/// access than it needs.
+async fn check_import_content_enabled(backend: &ProxmoxBackend) -> anyhow::Result<()> {
     let path = format!("/storage/{}", backend.image_storage);
     let body = api_get(backend, &path).await?;
     let content = body
@@ -331,15 +343,16 @@ async fn ensure_import_content(backend: &ProxmoxBackend) -> anyhow::Result<()> {
         .and_then(|d| d.get("content"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if content.split(',').any(|c| c == "import") {
-        return Ok(());
-    }
-    let new_content = if content.is_empty() {
-        "import".to_string()
-    } else {
-        format!("{content},import")
-    };
-    api_put(backend, &path, &[("content", &new_content)]).await?;
+    anyhow::ensure!(
+        content.split(',').any(|c| c == "import"),
+        "storage '{}' doesn't allow 'import' content — enable it once in \
+         Proxmox (Datacenter → Storage → {} → Edit → Content → check \
+         \"Import\") and retry; not done automatically so this job's token \
+         never needs `Datastore.Allocate`, just the narrower permissions \
+         VM creation itself needs",
+        backend.image_storage,
+        backend.image_storage
+    );
     Ok(())
 }
 

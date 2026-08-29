@@ -316,6 +316,20 @@ just no longer the opening screen.
       machine actually runs the nullnet-lab binary, not the Proxmox host —
       already bundled in both Dockerfiles, just missing from this ad hoc
       dev-machine run until installed for the test.
+- [x] **Narrowed the job's required Proxmox permissions** (2026-08-28, found
+      immediately after the verified run above by deploying to Docker and
+      registering the same box with a deliberately scoped-down token for
+      real use). Hit `403 Permission check failed (/storage/local,
+      Datastore.Allocate)` at the very first provisioning step: the image
+      storage's "import" content type wasn't enabled, and the job used to
+      try enabling it itself via `PUT /storage/{storage}` — which needs
+      `Datastore.Allocate`, a real storage-*configuration* permission well
+      beyond what creating/importing/booting a VM should ever require of a
+      token. Fixed: `ensure_import_content` → `check_import_content_enabled`
+      now only reads the storage's current content types and fails with a
+      one-time manual fix (enable "Import" once in Datacenter → Storage →
+      `<storage>` → Edit → Content) instead of silently requesting broader
+      access than it needs. See `tests/proxmox-backend-scenarios.md` §6.5.
 - [x] **Validated the approach against the wider Proxmox community**
       (2026-08-28) — researched official docs, forum threads, and other
       real projects (`libersoft/proxmox-init`, Terraform's `bpg/proxmox`
