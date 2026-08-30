@@ -258,6 +258,15 @@ async fn deploy_role(
         &format!("mkdir -p /root/nullnet/target/release /root/nullnet/members/{role}"),
     )
     .await?;
+    // A redeploy (retrying after an earlier failure, or landing a new
+    // build on top of an old one) can find this role's binary already
+    // running as a systemd service from a previous attempt — overwriting
+    // it in place then fails with a bare "scp: dest open ...: Failure"
+    // (ETXTBSY: the kernel refuses to open a currently-executing binary
+    // for writing). `|| true` since a fresh node with nothing installed
+    // yet has no such unit to stop. Restarted with the new binary by the
+    // `enable --now` at the end of this function.
+    ssh::exec(ip, key_path, &format!("systemctl stop {role} 2>/dev/null || true")).await?;
     ssh::upload(
         ip,
         key_path,
