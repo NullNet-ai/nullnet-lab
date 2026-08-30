@@ -142,6 +142,13 @@ async fn run_inner(db: &Db, topology_id: &str) -> anyhow::Result<()> {
         let key_path = own_key.as_ref().map_or(server_key.path(), |k| k.path());
 
         log(db, topology_id, &format!("pushing the CA to {}", node.name)).await;
+        // `/root/nullnet` itself is normally only created as a side effect
+        // of `deploy_role`'s own `mkdir -p` — fine for the server node
+        // (already deployed to, earlier, above), but every other node here
+        // hasn't had anything land on it yet at this point in the loop, so
+        // writing straight into a directory that doesn't exist yet failed
+        // outright ("No such file or directory"). Idempotent either way.
+        ssh::exec(ip, key_path, "mkdir -p /root/nullnet").await?;
         ssh::write_remote_file(ip, key_path, "/root/nullnet/ca-cert.pem", &ca_cert_pem).await?;
 
         if node.runs_proxy {
