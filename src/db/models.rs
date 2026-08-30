@@ -87,10 +87,13 @@ pub(crate) struct BuildStep {
     pub(crate) name: String,
     pub(crate) status: String,
     pub(crate) output: String,
-    pub(crate) started_at: i64,
+    pub(crate) started_at: Option<i64>,
     pub(crate) finished_at: Option<i64>,
 }
 
+/// Always inserted `Pending` with `started_at: None` — see
+/// `builder::local::create_pending_steps`, the only caller. `started_at`
+/// is set later, via `BuildStepUpdate`, once the step actually starts.
 #[derive(Insertable, Debug, Clone)]
 #[diesel(table_name = build_steps)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
@@ -100,18 +103,18 @@ pub(crate) struct NewBuildStep<'a> {
     pub(crate) seq: i32,
     pub(crate) name: &'a str,
     pub(crate) status: &'a str,
-    pub(crate) started_at: i64,
 }
 
-/// Partial update, same shape as `BuildUpdate` — only ever used to
-/// transition a step from `Running` to `Success`/`Failed` (`status` +
-/// `output` + `finished_at` all set together in `run_step`), never to
-/// change a running step's `name`/`started_at`.
+/// Partial update, same shape as `BuildUpdate` — used for both of a step's
+/// two transitions: `Pending` -> `Running` (`status` + `started_at`), then
+/// `Running` -> `Success`/`Failed` (`status` + `output` + `finished_at`).
+/// Never touches `name`/`seq`.
 #[derive(AsChangeset, Debug, Clone, Default)]
 #[diesel(table_name = build_steps)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 pub(crate) struct BuildStepUpdate<'a> {
     pub(crate) status: Option<&'a str>,
+    pub(crate) started_at: Option<i64>,
     pub(crate) output: Option<&'a str>,
     pub(crate) finished_at: Option<i64>,
 }

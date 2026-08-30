@@ -115,30 +115,49 @@ export function BuildDetailPage({
             <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
               {build.steps.map((step, i) => {
                 const open = openStepId === step.id
+                const isPending = step.status === 'pending'
+                // A step still `pending` once the build itself is done
+                // was never reached at all (an earlier step failed
+                // first, or a cache hit skipped the rest) — "skipped",
+                // not "queued". While the build's still going, it just
+                // hasn't been reached yet.
+                const pendingLabel = ACTIVE_BUILD_STATUSES.has(build.status) ? 'queued' : 'skipped'
                 // Displayed as `building` (not the DB's own `running`) so
                 // an in-progress step pulses the same amber `StatusBadge`
                 // a `building` build itself does, instead of reading as a
-                // steady green "done".
-                const displayStatus = step.status === 'running' ? 'building' : step.status
+                // steady green "done". A pending step gets its own label
+                // ("queued"/"skipped", neither a real `StatusBadge` tone)
+                // so it reads as a static, unstarted placeholder — not
+                // amber-pulsing like the build's own `pending` does.
+                const displayStatus = isPending ? pendingLabel : step.status === 'running' ? 'building' : step.status
                 return (
                   <div key={step.id} className={i > 0 ? 'border-t border-slate-800' : ''}>
                     <button
-                      onClick={() => setOpenStepId(open ? null : step.id)}
-                      className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-slate-800/40"
+                      onClick={() => !isPending && setOpenStepId(open ? null : step.id)}
+                      disabled={isPending}
+                      className={`flex w-full items-center gap-3 px-4 py-2.5 text-left ${
+                        isPending ? 'cursor-default opacity-60' : 'hover:bg-slate-800/40'
+                      }`}
                     >
                       <span
                         className={`text-xs text-slate-500 transition-transform ${open ? 'rotate-90' : ''}`}
                       >
-                        ▶
+                        {isPending ? '' : '▶'}
                       </span>
                       <StatusBadge status={displayStatus} />
                       <span className="flex-1 text-sm">{step.name}</span>
                       <span className="font-mono text-xs text-slate-500 tabular-nums">
-                        {formatDuration(elapsedSeconds(step.started_at, step.finished_at))}
-                        {step.status === 'running' && '…'}
+                        {isPending || step.started_at === null ? (
+                          pendingLabel
+                        ) : (
+                          <>
+                            {formatDuration(elapsedSeconds(step.started_at, step.finished_at))}
+                            {step.status === 'running' && '…'}
+                          </>
+                        )}
                       </span>
                     </button>
-                    {open && (
+                    {open && !isPending && (
                       <div className="px-4 pb-3 pl-10">
                         <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-xs text-slate-400">
                           {step.output || '(no output yet)'}

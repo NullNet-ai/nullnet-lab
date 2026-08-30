@@ -150,19 +150,23 @@ export type Build = {
   updated_at: number
 }
 
-/** `build_steps` row status — see `db::enums::BuildStepStatus`. */
-export type BuildStepStatusValue = 'running' | 'success' | 'failed'
+/** `build_steps` row status — see `db::enums::BuildStepStatus`. Every step
+ * of a build's whole pipeline is created `pending` up front, before any of
+ * them run — one still `pending` once the build itself is done was never
+ * reached at all. */
+export type BuildStepStatusValue = 'pending' | 'running' | 'success' | 'failed'
 
 /** One step of a build (clone/fetch, resolve ref, checkout, each cargo
  * command, package) — GitHub-Actions-style, each rendered as its own
- * expandable card carrying its own captured output. */
+ * expandable card carrying its own captured output. `started_at` is only
+ * set once a `pending` step actually starts running. */
 export type BuildStep = {
   id: string
   seq: number
   name: string
   status: BuildStepStatusValue
   output: string
-  started_at: number
+  started_at: number | null
   finished_at: number | null
 }
 

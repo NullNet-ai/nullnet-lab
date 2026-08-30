@@ -470,20 +470,30 @@ async fn topology_deploy_lifecycle_tracks_status_log_and_ca_cert() {
 }
 
 #[tokio::test]
-async fn build_steps_are_created_running_and_finish_independently() {
+async fn build_steps_are_created_pending_start_independently_and_finish_independently() {
     let db = temp_db().await;
     let build = db.builds().create("main").await.unwrap();
     assert!(db.build_steps().list_for_build(&build.id).await.unwrap().is_empty());
 
-    let clone_step = db.build_steps().start(&build.id, 0, "clone/fetch checkout").await.unwrap();
-    assert_eq!(clone_step.status, "running");
+    let clone_step = db
+        .build_steps()
+        .create_pending(&build.id, 0, "clone/fetch checkout")
+        .await
+        .unwrap();
+    assert_eq!(clone_step.status, "pending");
+    assert!(clone_step.started_at.is_none());
     assert!(clone_step.finished_at.is_none());
-    let checkout_step = db.build_steps().start(&build.id, 1, "checkout").await.unwrap();
+    let checkout_step = db
+        .build_steps()
+        .create_pending(&build.id, 1, "checkout")
+        .await
+        .unwrap();
 
-    // Finishing one step must not disturb another still-running one, and
-    // the build's own status is untouched by any of this — steps only
-    // ever record what `builder::local::run_step` did, never drive the
-    // build row themselves.
+    // Starting/finishing one step must not disturb another still-pending
+    // one, and the build's own status is untouched by any of this — steps
+    // only ever record what `builder::local::run_pending_step` did, never
+    // drive the build row themselves.
+    db.build_steps().start(&clone_step.id).await.unwrap();
     db.build_steps()
         .finish(&clone_step.id, super::enums::BuildStepStatus::Success, "cloned")
         .await
@@ -495,11 +505,14 @@ async fn build_steps_are_created_running_and_finish_independently() {
     assert_eq!(steps[0].id, clone_step.id);
     assert_eq!(steps[0].status, "success");
     assert_eq!(steps[0].output, "cloned");
+    assert!(steps[0].started_at.is_some());
     assert!(steps[0].finished_at.is_some());
     assert_eq!(steps[1].id, checkout_step.id);
-    assert_eq!(steps[1].status, "running");
+    assert_eq!(steps[1].status, "pending");
+    assert!(steps[1].started_at.is_none());
     assert!(steps[1].finished_at.is_none());
 
+    db.build_steps().start(&checkout_step.id).await.unwrap();
     db.build_steps()
         .finish(&checkout_step.id, super::enums::BuildStepStatus::Failed, "no such ref")
         .await
@@ -507,6 +520,7 @@ async fn build_steps_are_created_running_and_finish_independently() {
     let steps = db.build_steps().list_for_build(&build.id).await.unwrap();
     assert_eq!(steps[1].status, "failed");
     assert_eq!(steps[1].output, "no such ref");
+    assert!(steps[1].started_at.is_some());
 }
 
 #[tokio::test]

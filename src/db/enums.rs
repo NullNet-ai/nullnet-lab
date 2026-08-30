@@ -69,10 +69,15 @@ text_enum!(BuildStatus {
 });
 
 // One row per build step (clone, checkout, each cargo command, package…),
-// replacing the old flat `builds.log` blob — a step's row is only ever
-// created once it actually starts, so there's no `Pending` variant here
-// (unlike `BuildStatus`, a build step never sits queued on its own).
+// replacing the old flat `builds.log` blob. `LocalBuilder::build` (see
+// `builder::local::create_pending_steps`) pre-creates every step of a
+// build's full pipeline as `Pending` up front, before any of them
+// actually run, so the Builds UI can show the whole pipeline (like a
+// GitHub Actions job does) instead of only steps already under way. A
+// step's `started_at`/`finished_at` are only ever set once it actually
+// transitions past `Pending` — see `db::models::BuildStep`.
 text_enum!(BuildStepStatus {
+    Pending => "pending",
     Running => "running",
     Success => "success",
     Failed => "failed",

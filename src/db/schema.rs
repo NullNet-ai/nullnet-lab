@@ -35,7 +35,7 @@ diesel::table! {
         name -> Text,
         status -> Text,
         output -> Text,
-        started_at -> BigInt,
+        started_at -> Nullable<BigInt>,
         finished_at -> Nullable<BigInt>,
     }
 }

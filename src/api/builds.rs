@@ -45,7 +45,7 @@ pub(crate) struct BuildStepView {
     name: String,
     status: String,
     output: String,
-    started_at: i64,
+    started_at: Option<i64>,
     finished_at: Option<i64>,
 }
 

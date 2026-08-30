@@ -165,28 +165,37 @@ fn real_build_of_server_and_proxy_against_local_nullnet_checkout() {
     assert!(workspace.join("target/release/nullnet-proxy").is_file());
 }
 
-/// `run_step` end to end, against the same throwaway repo the ref-
-/// resolution tests above use — real git subprocesses, real captured
+/// `run_pending_step` end to end, against the same throwaway repo the
+/// ref-resolution tests above use — real git subprocesses, real captured
 /// stdout+stderr, no toolchain needed (unlike a real cargo build, this
 /// doesn't touch `bpf-linker`/nightly/protoc/node, so it runs everywhere
 /// the rest of this suite does). Covers what `LocalBuilder::build` itself
-/// isn't separately re-tested for: each `run_step` call becomes its own
-/// `build_steps` row, in execution order, carrying real output on success
-/// and the failure's own message on error — while still propagating that
-/// error to the caller exactly like a plain function call would.
+/// isn't separately re-tested for: a step created `Pending` transitions
+/// to `Running` (with `started_at` set) then `Success`/`Failed` (with
+/// `finished_at` and real output set) — while still propagating a
+/// failure to the caller exactly like a plain function call would — and
+/// a step nothing ever runs stays `Pending` forever, with no timestamps
+/// at all.
 #[tokio::test]
-async fn run_step_records_real_captured_output_in_order_and_on_failure() {
+async fn run_pending_step_transitions_from_pending_and_a_step_never_run_stays_pending() {
     let db = test_db().await;
     let build = db.builds().create("main").await.unwrap();
     let source = init_source_repo();
     let workspace = temp_dir("run-step-workspace");
+
+    let clone_step = db.build_steps().create_pending(&build.id, 0, "clone/fetch checkout").await.unwrap();
+    let resolve_step = db.build_steps().create_pending(&build.id, 1, "resolve git ref 'main'").await.unwrap();
+    let fail_step = db.build_steps().create_pending(&build.id, 2, "resolve git ref 'does-not-exist'").await.unwrap();
+    let _never_run_step = db.build_steps().create_pending(&build.id, 3, "package artifact").await.unwrap();
+    assert_eq!(clone_step.status, "pending");
+    assert!(clone_step.started_at.is_none());
 
     // Step 0: clone/fetch — succeeds, output is the real `git clone`/
     // `git fetch` text (whatever it prints on this git version).
     {
         let workspace = workspace.clone();
         let repo_url = source.to_str().unwrap().to_string();
-        super::run_step(&db, &build.id, 0, "clone/fetch checkout", move || {
+        super::run_pending_step(&db, &clone_step, move || {
             let cloned = git::ensure_cloned(&repo_url, &workspace)?;
             let fetched = git::fetch(&workspace)?;
             Ok(((), format!("{cloned}\n{fetched}")))
@@ -199,7 +208,7 @@ async fn run_step_records_real_captured_output_in_order_and_on_failure() {
     // the caller like a plain function call, while also recording it.
     let sha = {
         let workspace = workspace.clone();
-        super::run_step(&db, &build.id, 1, "resolve git ref 'main'", move || {
+        super::run_pending_step(&db, &resolve_step, move || {
             let sha = git::resolve_commit(&workspace, "main")?;
             let output = format!("resolved to {sha}");
             Ok((sha, output))
@@ -213,31 +222,34 @@ async fn run_step_records_real_captured_output_in_order_and_on_failure() {
     // Failed, and the error still propagates to the caller.
     let err = {
         let workspace = workspace.clone();
-        super::run_step(
-            &db,
-            &build.id,
-            2,
-            "resolve git ref 'does-not-exist'",
-            move || -> anyhow::Result<((), String)> {
-                let sha = git::resolve_commit(&workspace, "does-not-exist")?;
-                Ok(((), sha))
-            },
-        )
+        super::run_pending_step(&db, &fail_step, move || -> anyhow::Result<((), String)> {
+            let sha = git::resolve_commit(&workspace, "does-not-exist")?;
+            Ok(((), sha))
+        })
         .await
         .unwrap_err()
     };
     assert!(err.to_string().contains("could not resolve"));
 
+    // `never_run_step` is deliberately never passed to `run_pending_step`
+    // at all — nothing ever reaches it, e.g. because an earlier step
+    // failed first.
+
     let steps = db.build_steps().list_for_build(&build.id).await.unwrap();
-    assert_eq!(steps.len(), 3);
-    assert!(steps.iter().all(|s| s.finished_at.is_some()));
+    assert_eq!(steps.len(), 4);
 
     assert_eq!(steps[0].name, "clone/fetch checkout");
     assert_eq!(steps[0].status, "success");
+    assert!(steps[0].started_at.is_some());
+    assert!(steps[0].finished_at.is_some());
 
     assert_eq!(steps[1].status, "success");
     assert_eq!(steps[1].output, format!("resolved to {sha}"));
 
     assert_eq!(steps[2].status, "failed");
     assert!(steps[2].output.contains("could not resolve"));
+
+    assert_eq!(steps[3].status, "pending");
+    assert!(steps[3].started_at.is_none());
+    assert!(steps[3].finished_at.is_none());
 }
