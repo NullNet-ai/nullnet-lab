@@ -117,3 +117,6 @@ it again immediately after.
 - [ ] Exact semantics of "remove access to a node."
 - [ ] Backends beyond Proxmox.
 - [ ] Multi-Topology network isolation on a shared backend.
+
+### UI
+- [ ] `TopologyNodesPanel`'s "+ add node…" selector silently disappears once every node system-wide has a `topology_id` (the unassigned pool is empty) — correct behavior, but gives no explanation. Show an empty-state message instead of just hiding the control.
