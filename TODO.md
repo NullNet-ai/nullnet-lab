@@ -17,10 +17,7 @@ testable before moving to the next.
 - [x] Build artifact cache keyed by (commit sha, rustc version, target triple).
 - [x] `Builder` trait; `LocalBuilder` is the only impl today.
 - [x] Build queue: serializes builds through one persistent worker task; `builds.log`.
-- [x] Manual build delete (`DELETE /api/builds/{id}`, row + steps + artifact
-      files, refusing an active or in-use build) and automatic retention
-      (`NULLNET_MAX_BUILDS`, default 20 — oldest builds pruned after each
-      new one finishes, skipping active/in-use ones).
+- [x] Manual build delete (`DELETE /api/builds/{id}`, row + steps + artifact files) and automatic retention (`NULLNET_MAX_BUILDS`, default 20).
 
 ## Phase 3 — Machine capability gate
 - [x] Hard gate: RAM/disk/CPU check, floor set from a real successful build (6 GB RAM).
@@ -40,7 +37,7 @@ testable before moving to the next.
 - [x] Duplicate-target rejection (`backend::target_key`) + `DELETE /api/backends/{id}` (blocked while nodes exist).
 - [x] Node lifecycle (create/destroy/start/stop/restart) via Proxmox REST API only, cloud-init + per-node ed25519 keypair; live-verified end-to-end on the real box.
 - [x] Decoupled nodes from Topologies (`topology_id` nullable, `SET NULL`); status reworked to preparing/idle/occupied/offline/error; `role` replaced by independent `runs_server`/`runs_proxy` flags.
-- [x] Golden template automation: clone Debian cloud image, hand-built NoCloud cidata ISO, DHCP-by-default with static-IP override; live-verified end-to-end (root-caused a host bridge/NetworkManager networking bug along the way).
+- [x] Golden template automation: clone Debian cloud image, hand-built NoCloud cidata ISO, DHCP-by-default with static-IP override; live-verified end-to-end.
 - [x] Narrowed required Proxmox token permissions (no `Datastore.Allocate` needed).
 - [x] Deleting a backend cancels its in-flight golden-template job and tears down what it built, including an already-`ready` template.
 - [x] Validated the whole approach against wider Proxmox community practice (docs, forums, `bpg/proxmox`).
@@ -53,60 +50,15 @@ testable before moving to the next.
 - [x] `deploy::run` lands prebuilt binaries + `.service` units over SSH (no on-node compile); added build-trigger endpoint and admin-bootstrap credentials.
 - [x] Deploy server first, fetch its self-generated CA, push to every node before starting proxy/client.
 - [x] Start each node's services via `systemctl enable --now`; deploy status/log tracked per Topology.
-- [x] Every deploy wipes each node clean first (`deploy::clean_node`: stop/
-      disable every nullnet-{server,proxy,client} unit, remove the unit
-      files, `rm -rf /root/nullnet`) instead of layering onto whatever an
-      earlier attempt (or a since-changed role) left behind — fixes
-      `scp: dest open ...: Failure` (`ETXTBSY`) overwriting a binary whose
-      old service was still running. Shares its cleanup command with
-      `teardown_node`, which uses the same wipe when a node leaves its
-      Topology instead.
-- [x] Optional "wipe database" on deploy (`POST /api/topologies/{id}/deploy`
-      `{ wipe_database: bool }`, a checkbox on `DeployTopologyButton`,
-      default unchecked/preserve) — nullnet-server's own database
-      (`/var/nullnet/data`) sits outside the binary/service wipe every
-      deploy already does, so it survives a redeploy unless this is
-      explicitly checked for a genuinely from-scratch deploy.
-- [x] Live-verified full pipeline against the real Proxmox box: provision → build → deploy all succeeded (control/Swarm port reachability from outside the lab network not yet confirmed).
-- [x] Investigated nullnet's actual env-var/port surface against nullnet-lab's
-      deploy (`members/*/src/env.rs`, `main.rs`'s hardcoded ports, `SETUP.md`)
-      and fixed a real gap it found: the server's own `.env` never set
-      `CONTROL_SERVICE_TLS_SAN`, so its leaf cert's SAN fell back to literal
-      `"localhost"` while every proxy/client `.env` points
-      `CONTROL_SERVICE_ADDR` at the server's real IP and does full
-      hostname-validated TLS against it — now set to `server_ip`.
-- [x] `render_server_env` always merges `MANDATORY_INGRESS_TCP` (50051, 8080,
-      80, 443 — nullnet-server's control channel/admin UI, nullnet-proxy's
-      HTTP/HTTPS) into `INGRESS_ALLOW_TCP_PORTS`, default or operator
-      override, so a custom `ingress_tcp_ports` can no longer accidentally
-      lock the deployment's own control plane (or the one proxy node's
-      whole job) out. A raw tcp/udp relay's own per-service port (chosen
-      later, from nullnet's own admin UI) still needs an operator to add it
-      to the Topology's `ingress_tcp_ports`/`ingress_udp_ports` override
-      themselves and redeploy — there's no way to know it ahead of time.
-- [x] Admin bootstrap credentials changed from `admin`/a random 32-char
-      secret to `admin`/`admin` by request — nullnet-lab has no UI yet to
-      hand a randomly generated password back to the operator, so it was
-      effectively unrecoverable. Revisit once there's a "reveal admin
-      credentials" surface on the Topology page.
-- [x] `deploy::run` now normalizes `admin_password` to `admin` on *every*
-      deploy (was only a `None`-gated backfill), so a Topology whose secrets
-      predate the change above also gets the fixed default, not just new
-      ones. Doesn't by itself reset a server that already bootstrapped its
-      admin account under the old password — `auth::bootstrap` only ever
-      creates one on an empty `users` table, so that Topology's *next*
-      deploy also needs `wipe_database: true` to actually take effect.
-- [x] No OS-level firewall on any node — `nullnet-client`'s own eBPF
-      firewall (`INGRESS_ALLOW_TCP_PORTS` etc., above) is the only one, by
-      request. The golden template briefly installed/enabled `ufw`
-      alongside it, which needed its own separate port-opening logic kept
-      in sync with the eBPF side (real churn — worth knowing if you see it
-      in old commits) — dropped once live testing confirmed nullnet's own
-      firewall alone was sufficient. `backend::proxmox::golden_template`'s
-      `USER_DATA` doc comment has the reasoning and the accepted tradeoff
-      (a node has no firewall at all from boot until `nullnet-client` is
-      actually deployed to it, and one that's never deployed to — idle in
-      the pool — never gets one either) if this ever needs revisiting.
+- [x] Every deploy wipes each node clean first (`deploy::clean_node`), shared with `teardown_node` for a node leaving its Topology — fixes `ETXTBSY` overwriting a binary whose old service was still running.
+- [x] Optional `wipe_database` checkbox on deploy additionally clears nullnet-server's own database (`/var/nullnet/data`), which otherwise survives a redeploy.
+- [x] Live-verified full pipeline against the real Proxmox box: provision → build → deploy all succeeded.
+- [x] Fixed the server's own `.env` never setting `CONTROL_SERVICE_TLS_SAN`, which fell back to a leaf-cert SAN of literal `"localhost"` and failed proxy/client TLS hostname validation.
+- [x] `render_server_env` merges mandatory control-plane ports (50051/8080/80/443) into `INGRESS_ALLOW_TCP_PORTS` so an operator's `ingress_tcp_ports` override can't accidentally lock the deployment's own control plane out.
+- [x] Admin bootstrap credentials default to `admin`/`admin` (was a random per-topology secret nullnet-lab had no UI to ever show back).
+- [x] `deploy::run` normalizes `admin_password` to `admin` on every deploy, not just a `None`-gated backfill, so pre-existing Topologies pick it up too.
+- [ ] Let an operator set their own admin username/password per Topology instead of always defaulting to `admin`/`admin`.
+- [x] No OS-level firewall on any node — dropped `ufw` entirely, relying solely on `nullnet-client`'s own eBPF firewall (`backend::proxmox::golden_template`'s `USER_DATA` doc comment has the reasoning and accepted tradeoff).
 - [ ] **Upstream gap, not fixed here (left for nullnet's own repo):**
       nullnet has no live path from "operator adds a port mapping" to "that
       port is allowed through the eBPF firewall". `nullnet-proxy` reacts
@@ -135,37 +87,17 @@ testable before moving to the next.
       paper over — noted here as context for whoever picks it up in that
       repo.
 - [x] Renamed `Entry` → `Topology` everywhere (DB, API, Rust, UI).
-- [x] Pairwise node reachability check (`deploy::reachability`, `POST
-      /api/nodes/check-reachability`) — SSHes into each candidate node and
-      probes a raw TCP connection to every other one's IP on port 22, since
-      a node being individually up says nothing about whether the group can
-      actually reach each other (a backend firewall rule, wrong VLAN, ...).
-      Backs the topology-creation wizard's reachability step (Phase 8).
+- [x] Pairwise node reachability check (`deploy::reachability`, `POST /api/nodes/check-reachability`) backing the topology-creation wizard's reachability step.
 
 ## Phase 7 — Topology & node lifecycle mutability
 - [x] Node role editing after creation (`PATCH /api/nodes/{id}/roles`).
-- [x] Enforce exactly one `runs_server` + one `runs_proxy` per Topology at
-      assignment/role-edit time, not only inside `deploy::run`.
-- [x] Roles belong to the Topology, not the node: a node is created role-
-      less (no more role picker in `AddNodeForm`/`CreateNodeRequest`),
-      `assign_topology` resets `runs_server`/`runs_proxy` back to `false`
-      the moment a node actually moves to a different Topology (or the
-      pool) so a role never silently carries over, and `set_node_roles`
-      now refuses (`409`) on a node with no Topology at all. Role editing
-      only appears on Topology-scoped surfaces (`TopologyNodesPanel`, the
-      wizard's role step) — the plain Nodes tab shows it read-only.
-- [x] `deploy::teardown_node`: best-effort SSH cleanup (stop services, remove
-      unit files, wipe `/root/nullnet`), wired into node reassignment and
-      Topology delete. Not yet live-verified against the real Proxmox box.
-- [x] Topology rename + per-Topology `NET_TYPE`/port-allowlist config
-      overrides (`PATCH /api/topologies/{id}`).
-- [x] Topology delete (`DELETE /api/topologies/{id}`), refusing while a
-      deploy is in flight.
-- [x] Build reselection independent of triggering a new build
-      (`PATCH /api/topologies/{id}/build`) — unblocks "deploy a different
-      build".
-- [x] Wired all of the above into the *current* UI as plain controls; Phase 8
-      replaces the look of this, not the endpoints underneath it.
+- [x] Enforce exactly one `runs_server` + one `runs_proxy` per Topology at assignment/role-edit time, not only inside `deploy::run`.
+- [x] Roles belong to the Topology, not the node: created role-less, `assign_topology` resets `runs_server`/`runs_proxy` on move, role editing only appears on Topology-scoped surfaces.
+- [x] `deploy::teardown_node`: best-effort SSH cleanup wired into node reassignment and Topology delete. Not yet live-verified against the real Proxmox box.
+- [x] Topology rename + per-Topology `NET_TYPE`/port-allowlist config overrides (`PATCH /api/topologies/{id}`).
+- [x] Topology delete (`DELETE /api/topologies/{id}`), refusing while a deploy is in flight.
+- [x] Build reselection independent of triggering a new build (`PATCH /api/topologies/{id}/build`) — unblocks "deploy a different build".
+- [x] Wired all of the above into the *current* UI as plain controls; Phase 8 replaces the look of this, not the endpoints underneath it.
 
 ## Phase 8 — UI redesign
 
@@ -177,28 +109,13 @@ Phase 9 ("Full UI") rather than leaving that as a separate later pass —
 there's no reason to build a second flat management UI now just to redesign
 it again immediately after.
 
-- [x] Design pass before implementation — a clickable HTML mockup
-      (`docs/design/phase-8-ui-mockup.html`) of the new nav/page structure,
-      approved before any React code was touched.
-- [x] Per-resource pages instead of one flat dashboard: a Topology gets its
-      own page (`TopologyDetailPage` — nodes, build picker/trigger, config
-      overrides, deploy log) instead of everything flattened into stacked
-      overview sections. Left-sidebar nav (Topologies/Nodes/Backends/
-      Builds/Settings) replaces the single scrolling page; Topologies is a
-      status-carrying card grid instead of a table.
-- [x] Full management surface: create/edit/delete backends, nodes,
-      Topologies; trigger deploy/redeploy; every Phase 7 mutability action
-      (add/remove/reassign a node, edit its roles, rename/delete a Topology,
-      reselect its build) has a real place in the new design.
+- [x] Design pass before implementation — a clickable HTML mockup (`docs/design/phase-8-ui-mockup.html`), approved before any React code was touched.
+- [x] Per-resource pages (Topology/Node/Backend/Build) replace the old flat `OverviewPage`; left-sidebar nav replaces the single scrolling page.
+- [x] Full management surface: create/edit/delete backends, nodes, Topologies; trigger deploy/redeploy; every Phase 7 mutability action has a real place in the new design.
 - [ ] Live status wired in once Phase 10 (Status & verification surface, née
       Phase 8) lands: reachability, control-channel TLS handshake state,
       `/api/graph/{stack}`.
-- [x] Topology creation is a guided wizard (`TopologyWizard`, replacing the
-      old bare name-only `AddTopologyForm`): pick already-provisioned nodes
-      → verify they can reach each other → assign roles (plain/server/
-      proxy/both) → build & deploy — same underlying endpoints as
-      `TopologyDetailPage`, just walked in the order each step actually
-      depends on the last.
+- [x] Topology creation is a guided wizard (`TopologyWizard`): pick already-provisioned nodes → verify reachability → assign roles (plain/server/proxy/both) → build & deploy.
 
 ## Phase 9 — Idempotent redeploy
 - [ ] Convergence logic: redeploying an existing Topology diffs current vs. target build/config, applies only necessary changes/restarts.
