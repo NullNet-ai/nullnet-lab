@@ -8,6 +8,7 @@
 //! never touches `backend::Backend` at all.
 
 pub(crate) mod env_template;
+pub(crate) mod reachability;
 pub(crate) mod ssh;
 
 use std::path::Path;
@@ -167,7 +168,7 @@ async fn run_inner(db: &Db, topology_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn node_key(db: &Db, node: &Node) -> anyhow::Result<TempKeyFile> {
+pub(crate) async fn node_key(db: &Db, node: &Node) -> anyhow::Result<TempKeyFile> {
     let private_key = db
         .nodes()
         .ssh_private_key(&node.id)

@@ -93,7 +93,10 @@ export default function App() {
             topologiesLoading={topologies.loading}
             reloadTopologies={topologies.reload}
             nodes={nodes.data ?? []}
+            reloadNodes={nodes.reload}
             builds={builds.data ?? []}
+            reloadBuilds={builds.reload}
+            backends={backends.data ?? []}
             onOpen={setOpenTopologyId}
           />
         ))}

@@ -267,6 +267,44 @@ pub(crate) async fn delete_node(
 }
 
 #[derive(Deserialize)]
+pub(crate) struct CheckReachabilityRequest {
+    node_ids: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CheckReachabilityResponse {
+    pairs: Vec<deploy::reachability::PairResult>,
+}
+
+/// Backs the topology-creation wizard's "verify these nodes can reach each
+/// other" step. Deliberately not scoped to a Topology at all — the wizard
+/// runs this against its in-progress node selection, which may not be
+/// assigned to (or may not yet even have) a Topology to belong to; all it
+/// needs is `node_ids` resolving to real, already-provisioned nodes. See
+/// `deploy::reachability` for how each pair is actually checked. With fewer
+/// than two nodes there's nothing to check — returns an empty result rather
+/// than a 400, since "just one node" is a perfectly valid (if trivial)
+/// selection to move past this step with.
+pub(crate) async fn check_reachability(
+    State(db): State<db::Db>,
+    Json(body): Json<CheckReachabilityRequest>,
+) -> impl IntoResponse {
+    if body.node_ids.len() < 2 {
+        return Json(CheckReachabilityResponse { pairs: Vec::new() }).into_response();
+    }
+    let mut nodes = Vec::with_capacity(body.node_ids.len());
+    for id in &body.node_ids {
+        match db.nodes().get(id).await {
+            Ok(Some(n)) => nodes.push(n),
+            Ok(None) => return (StatusCode::BAD_REQUEST, format!("no such node: {id}")).into_response(),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
+    }
+    let pairs = deploy::reachability::check_all(&db, &nodes).await;
+    Json(CheckReachabilityResponse { pairs }).into_response()
+}
+
+#[derive(Deserialize)]
 pub(crate) struct PowerRequest {
     action: PowerActionRequest,
 }

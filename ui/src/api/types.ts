@@ -233,3 +233,24 @@ export type SetNodeRolesRequest = {
   runs_server: boolean
   runs_proxy: boolean
 }
+
+/** Body for `POST /api/nodes/check-reachability`. */
+export type CheckReachabilityRequest = {
+  node_ids: string[]
+}
+
+/** One directed check from `check-reachability` — could `from_node_id`
+ * reach `to_node_id`'s IP. `error` is set both for a probe that couldn't
+ * even run (no IP/SSH key yet, SSH itself failed) and, with a generic
+ * reason, for one that ran and found the connection refused/timed out —
+ * `ok` alone is enough to render either as a pass/fail badge. */
+export type ReachabilityPair = {
+  from_node_id: string
+  to_node_id: string
+  ok: boolean
+  error: string | null
+}
+
+export type CheckReachabilityResponse = {
+  pairs: ReachabilityPair[]
+}

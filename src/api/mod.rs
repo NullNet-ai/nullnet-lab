@@ -134,6 +134,10 @@ pub(crate) fn router(
             "/api/nodes",
             get(nodes::list_nodes).post(nodes::create_node),
         )
+        .route(
+            "/api/nodes/check-reachability",
+            post(nodes::check_reachability),
+        )
         .route("/api/nodes/{id}", delete(nodes::delete_node))
         .route("/api/nodes/{id}/power", post(nodes::set_node_power))
         .route(

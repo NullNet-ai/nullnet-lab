@@ -55,6 +55,12 @@ testable before moving to the next.
 - [x] Start each node's services via `systemctl enable --now`; deploy status/log tracked per Topology.
 - [x] Live-verified full pipeline against the real Proxmox box: provision → build → deploy all succeeded (control/Swarm port reachability from outside the lab network not yet confirmed).
 - [x] Renamed `Entry` → `Topology` everywhere (DB, API, Rust, UI).
+- [x] Pairwise node reachability check (`deploy::reachability`, `POST
+      /api/nodes/check-reachability`) — SSHes into each candidate node and
+      probes a raw TCP connection to every other one's IP on port 22, since
+      a node being individually up says nothing about whether the group can
+      actually reach each other (a backend firewall rule, wrong VLAN, ...).
+      Backs the topology-creation wizard's reachability step (Phase 8).
 
 ## Phase 7 — Topology & node lifecycle mutability
 - [x] Node role editing after creation (`PATCH /api/nodes/{id}/roles`).
@@ -99,6 +105,12 @@ it again immediately after.
 - [ ] Live status wired in once Phase 10 (Status & verification surface, née
       Phase 8) lands: reachability, control-channel TLS handshake state,
       `/api/graph/{stack}`.
+- [x] Topology creation is a guided wizard (`TopologyWizard`, replacing the
+      old bare name-only `AddTopologyForm`): pick already-provisioned nodes
+      → verify they can reach each other → assign roles (plain/server/
+      proxy/both) → build & deploy — same underlying endpoints as
+      `TopologyDetailPage`, just walked in the order each step actually
+      depends on the last.
 
 ## Phase 9 — Idempotent redeploy
 - [ ] Convergence logic: redeploying an existing Topology diffs current vs. target build/config, applies only necessary changes/restarts.
