@@ -181,10 +181,19 @@ pub(crate) async fn update_topology(
 
 /// Deletes a Topology — refuses (`409`) while a deploy is currently running
 /// for it, same shape as `api::backends::delete_backend`'s golden-template-
-/// job guard. Its nodes free back to the pool via `nodes.topology_id`'s
-/// `ON DELETE SET NULL` FK; each one that was ever actually deployed to
-/// (this Topology's `deployed_at` set) is first best-effort torn down, same
-/// as a node leaving via `assign_node_topology` — see `deploy::teardown_node`.
+/// job guard. Its nodes free back to the pool: `nodes.topology_id`'s
+/// `ON DELETE SET NULL` FK clears the assignment itself, but a raw FK
+/// cascade can't also recompute `status` — left alone, a node that was
+/// `occupied` would stay `occupied` forever, never showing up again
+/// anywhere a node picker filters on `idle` (the topology-creation wizard's
+/// node-selection step included). So every one of this topology's nodes
+/// also gets explicitly freed via `assign_topology(.., None)` — the same
+/// method `assign_node_topology` already uses for exactly this, which only
+/// resets an up (idle/occupied) node to `idle` and leaves a preparing/
+/// offline/error one exactly as it is. Each one that was ever actually
+/// deployed to (this Topology's `deployed_at` set) is first best-effort
+/// torn down too, same as a node leaving via `assign_node_topology` — see
+/// `deploy::teardown_node`.
 pub(crate) async fn delete_topology(
     State(db): State<db::Db>,
     State(jobs): State<DeployJobs>,
@@ -203,21 +212,27 @@ pub(crate) async fn delete_topology(
             .into_response();
     }
 
+    let nodes = match db.nodes().list_by_topology(&id).await {
+        Ok(n) => n,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
     if topology.deployed_at.is_some() {
-        let nodes = match db.nodes().list_by_topology(&id).await {
-            Ok(n) => n,
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-        };
-        for node in nodes {
+        for node in &nodes {
             let db_for_task = db.clone();
+            let node = node.clone();
             tokio::spawn(async move { deploy::teardown_node(&db_for_task, &node).await });
         }
     }
 
-    match db.topologies().delete(&id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    if let Err(e) = db.topologies().delete(&id).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
+
+    for node in &nodes {
+        let _ = db.nodes().assign_topology(&node.id, None).await;
+    }
+
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[derive(Deserialize)]
