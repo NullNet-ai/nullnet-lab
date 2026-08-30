@@ -65,16 +65,26 @@ const DOWNLOAD_TASK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// `#cloud-config` for the one-off provisioning boot. Static — nothing
 /// here depends on a specific backend, so it's a plain constant rather than
 /// something rendered per call.
+///
+/// Deliberately no OS-level firewall (`ufw` or otherwise): nullnet's own
+/// design puts a single point of decision for host-NIC traffic in
+/// `nullnet-client`'s eBPF firewall (`INGRESS_ALLOW_TCP_PORTS` etc.,
+/// enforced via a TC `clsact` hook), and a second, independently-managed
+/// `ufw` allowlist on top of that turned out to be genuinely redundant
+/// complexity to keep in sync, not a meaningful extra layer, once every
+/// port that needed opening was already correctly derived and pushed
+/// through the eBPF side (see `deploy::env_template`'s ingress-port
+/// merging). By request, accepted tradeoff: a node has no firewall at all
+/// from boot until `nullnet-client` is actually deployed to it, and one
+/// that's never deployed to (sitting idle in the pool) never gets one.
 const USER_DATA: &str = "#cloud-config
 runcmd:
   - set -e
   - export DEBIAN_FRONTEND=noninteractive
   - export NEEDRESTART_MODE=a
   - apt-get update
-  - apt-get install -y qemu-guest-agent docker.io ufw
+  - apt-get install -y qemu-guest-agent docker.io
   - systemctl enable --now qemu-guest-agent
-  - ufw allow OpenSSH
-  - ufw --force enable
   - sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
   - systemctl restart ssh
   - cloud-init clean --logs

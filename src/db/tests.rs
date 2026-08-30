@@ -191,7 +191,7 @@ async fn topology_secrets_are_generated_encrypted_and_recoverable() {
     assert_ne!(generated.jwt_signing_key, generated.mfa_encryption_key);
     assert_ne!(generated.mfa_encryption_key, generated.cert_encryption_key);
     assert_eq!(generated.admin_username, "admin");
-    assert_eq!(generated.admin_password.as_ref().unwrap().len(), 64);
+    assert_eq!(generated.admin_password.as_deref(), Some("admin"));
 
     let fetched = db
         .secrets()
@@ -220,7 +220,7 @@ async fn ensure_admin_password_backfills_a_pre_migration_topology() {
         .ensure_admin_password(&topology.id)
         .await
         .unwrap();
-    assert_eq!(backfilled.len(), 64);
+    assert_eq!(backfilled, "admin");
 
     let fetched = db
         .secrets()

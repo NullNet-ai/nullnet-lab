@@ -34,9 +34,12 @@ impl SecretRepository {
     }
 
     /// Generates fresh key material for `topology_id` and stores it encrypted.
-    /// Never shared across Topologies — each call mints its own keys. Includes
-    /// a real, random admin bootstrap password — `auth/bootstrap.rs` has no
-    /// "admin/admin" fallback, so this has to be persisted, not left unset.
+    /// Never shared across Topologies — each call mints its own keys.
+    /// `admin_username`/`admin_password` are the fixed `admin`/`admin` pair
+    /// by request — nullnet-lab has no UI yet to hand back a randomly
+    /// generated one (see `TopologySecrets::admin_password`'s doc), so a
+    /// real random secret would currently be unrecoverable. Change this back
+    /// to a random one once there's a way to actually surface it.
     pub(crate) async fn generate_for_topology(
         &self,
         topology_id: &str,
@@ -45,7 +48,7 @@ impl SecretRepository {
         let mfa_encryption_key = crypto::random_hex_32();
         let cert_encryption_key = crypto::random_hex_32();
         let admin_username = "admin".to_string();
-        let admin_password = crypto::random_hex_32();
+        let admin_password = "admin".to_string();
 
         let cipher = crypto::cipher();
         let jwt_signing_key_enc = cipher.encrypt(&jwt_signing_key)?;
@@ -109,12 +112,15 @@ impl SecretRepository {
         }))
     }
 
-    /// Generates and persists an admin password for a Topology whose secrets
-    /// predate `admin_password_enc` — a lazy backfill so pre-migration
-    /// Topologies don't need a data migration, just get one the first time
-    /// `deploy::run` actually needs it.
+    /// (Re)persists the fixed `admin` password for a Topology — same
+    /// default as `generate_for_topology`, for the same reason (see its doc
+    /// comment). `deploy::run` calls this on every deploy, unconditionally:
+    /// originally just a lazy backfill for a pre-migration Topology missing
+    /// `admin_password_enc` outright, it now also normalizes a Topology
+    /// whose secrets still have the old random password from before this
+    /// became a fixed default.
     pub(crate) async fn ensure_admin_password(&self, topology_id: &str) -> anyhow::Result<String> {
-        let admin_password = crypto::random_hex_32();
+        let admin_password = "admin".to_string();
         let admin_password_enc = crypto::cipher().encrypt(&admin_password)?;
         let mut conn = self.conn.lock().await;
         diesel::update(dsl::secrets.filter(dsl::topology_id.eq(topology_id)))
