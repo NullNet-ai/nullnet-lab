@@ -49,10 +49,23 @@ fn rev_parse(workspace: &Path, rev: &str) -> anyhow::Result<String> {
 }
 
 /// Checks the workspace out to `sha` (detached), discarding any tracked-file
-/// differences from the previous checkout. Untracked files (notably `target/`)
-/// are left alone, so incremental builds across successive commits stay fast.
+/// differences from the previous checkout. Pair with `clean` (see its doc
+/// comment) to also discard untracked leftovers — `checkout --force` alone
+/// doesn't touch those.
 pub(crate) fn checkout(workspace: &Path, sha: &str) -> anyhow::Result<String> {
     run_git(Some(workspace), &["checkout", "--force", "--detach", sha])
+}
+
+/// Removes every untracked file/directory from the workspace, *including*
+/// gitignored ones (`-x`) — most importantly `target/` (both the root
+/// workspace's and `ebpf/`'s own, separate one), plus anything a prior
+/// build left half-written if it was interrupted. Run before every
+/// `checkout` so each build starts from a truly clean tree rather than
+/// reusing incremental compile state across commits — this trades away
+/// incremental-build speed for not carrying forward whatever put a
+/// previous build in a broken state.
+pub(crate) fn clean(workspace: &Path) -> anyhow::Result<String> {
+    run_git(Some(workspace), &["clean", "-fdx"])
 }
 
 /// Runs `git`, capturing stdout+stderr instead of inheriting the parent

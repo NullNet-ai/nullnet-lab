@@ -189,10 +189,16 @@ impl Builder for LocalBuilder {
         {
             let workspace = workspace.clone();
             let sha = commit_sha.clone();
-            let step_name = format!("checkout {commit_sha}");
+            let step_name = format!("clean workspace + checkout {commit_sha}");
             if let Err(e) = run_step(db, build_id, seq.next(), &step_name, move || {
-                let output = git::checkout(&workspace, &sha)?;
-                Ok(((), output))
+                // Clean before checkout, every build, no exceptions —
+                // removes `target/` and every other untracked leftover
+                // (including whatever a previous interrupted/corrupted
+                // build left behind) so a build never inherits state from
+                // one that came before it. See `git::clean`'s doc comment.
+                let cleaned = git::clean(&workspace)?;
+                let checked_out = git::checkout(&workspace, &sha)?;
+                Ok(((), format!("{cleaned}\n{checked_out}")))
             })
             .await
             {

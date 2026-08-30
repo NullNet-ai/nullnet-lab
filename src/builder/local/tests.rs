@@ -88,6 +88,35 @@ fn resolves_branch_tag_and_raw_sha() {
     );
 }
 
+/// `git::clean` — the "always build from scratch" step run before every
+/// checkout — removes untracked files, gitignored ones included (a
+/// `target/` dir is exactly this: real, but never tracked), while leaving
+/// tracked content alone.
+#[test]
+fn clean_removes_untracked_and_gitignored_leftovers_but_not_tracked_files() {
+    let source = init_source_repo();
+    let workspace = temp_dir("workspace-clean");
+    git::ensure_cloned(source.to_str().unwrap(), &workspace).unwrap();
+
+    std::fs::write(workspace.join(".gitignore"), "target/\n").unwrap();
+    std::fs::create_dir_all(workspace.join("target/release")).unwrap();
+    std::fs::write(workspace.join("target/release/stale-binary"), "old").unwrap();
+    std::fs::write(workspace.join("untracked-scratch-file"), "junk").unwrap();
+
+    git::clean(&workspace).unwrap();
+
+    assert!(!workspace.join("target").exists());
+    assert!(!workspace.join("untracked-scratch-file").exists());
+    // .gitignore itself is untracked too (never committed by
+    // `init_source_repo`) — cleaned along with everything else.
+    assert!(!workspace.join(".gitignore").exists());
+    // Tracked content is completely unaffected.
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("README.md")).unwrap(),
+        "v2"
+    );
+}
+
 #[test]
 fn resolve_commit_rejects_unknown_ref() {
     let source = init_source_repo();
