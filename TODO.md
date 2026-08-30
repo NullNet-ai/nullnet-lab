@@ -53,6 +53,14 @@ testable before moving to the next.
 - [x] `deploy::run` lands prebuilt binaries + `.service` units over SSH (no on-node compile); added build-trigger endpoint and admin-bootstrap credentials.
 - [x] Deploy server first, fetch its self-generated CA, push to every node before starting proxy/client.
 - [x] Start each node's services via `systemctl enable --now`; deploy status/log tracked per Topology.
+- [x] Every deploy wipes each node clean first (`deploy::clean_node`: stop/
+      disable every nullnet-{server,proxy,client} unit, remove the unit
+      files, `rm -rf /root/nullnet`) instead of layering onto whatever an
+      earlier attempt (or a since-changed role) left behind — fixes
+      `scp: dest open ...: Failure` (`ETXTBSY`) overwriting a binary whose
+      old service was still running. Shares its cleanup command with
+      `teardown_node`, which uses the same wipe when a node leaves its
+      Topology instead.
 - [x] Live-verified full pipeline against the real Proxmox box: provision → build → deploy all succeeded (control/Swarm port reachability from outside the lab network not yet confirmed).
 - [x] Renamed `Entry` → `Topology` everywhere (DB, API, Rust, UI).
 - [x] Pairwise node reachability check (`deploy::reachability`, `POST

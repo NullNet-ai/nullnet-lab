@@ -56,6 +56,16 @@ async fn run_inner(db: &Db, topology_id: &str) -> anyhow::Result<()> {
     let nodes = db.nodes().list_by_topology(topology_id).await?;
     let (server_node, proxy_node) = validate_topology(&nodes)?;
 
+    log(db, topology_id, "cleaning up any previous deployment on each node").await;
+    for node in &nodes {
+        let ip = node
+            .ip
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("node '{}' has no IP yet", node.name))?;
+        let key = node_key(db, node).await?;
+        clean_node(ip, key.path()).await?;
+    }
+
     log(db, topology_id, "resolving the topology's build").await;
     let topology = db
         .topologies()
@@ -184,10 +194,40 @@ pub(crate) async fn node_key(db: &Db, node: &Node) -> anyhow::Result<TempKeyFile
     TempKeyFile::write(&private_key).await
 }
 
-/// Best-effort reverse of `deploy_role` — stops and removes every
-/// nullnet-{server,proxy,client} artifact a deploy ever landed on this node,
-/// so moving it to another Topology (or back to the pool) doesn't leave
-/// stale services/`.env`/CA sitting on disk. Called from
+/// Stops every nullnet-{server,proxy,client} unit, removes the unit files,
+/// and removes `/root/nullnet` outright — the full wipe both `clean_node`
+/// (before a fresh deploy) and `teardown_node` (a node leaving its
+/// Topology) need. Safe to run on a node that's never had anything deployed
+/// to it at all: `disable --now` on units that don't exist just reports so
+/// on stderr (swallowed by the `2>/dev/null`), and `rm -f`/`rm -rf` on paths
+/// that don't exist are already no-ops — the command's own exit status is
+/// always that of the final `rm -rf`, regardless of what the earlier ones
+/// individually reported (`;`, not `&&`, joins them).
+const CLEAN_NODE_CMD: &str = "systemctl disable --now nullnet-server nullnet-proxy nullnet-client 2>/dev/null; \
+     rm -f /etc/systemd/system/nullnet-server.service \
+           /etc/systemd/system/nullnet-proxy.service \
+           /etc/systemd/system/nullnet-client.service; \
+     systemctl daemon-reload; \
+     rm -rf /root/nullnet";
+
+/// Wipes any previous deploy off this node before landing a fresh one, so
+/// every deploy starts from a clean slate instead of layering new binaries/
+/// services on top of whatever an earlier (possibly partial, possibly for a
+/// different role mix) attempt left behind. This is more than tidiness:
+/// overwriting a role's binary while its old service is still running from
+/// a previous attempt fails outright (`ETXTBSY` — the kernel refuses to
+/// open a currently-executing file for writing), and a node whose role
+/// changed between deploys (was proxy+client, now just client) would
+/// otherwise keep the stale proxy running forever, since nothing else would
+/// ever tell it to stop.
+async fn clean_node(ip: &str, key_path: &Path) -> anyhow::Result<()> {
+    ssh::exec(ip, key_path, CLEAN_NODE_CMD).await?;
+    Ok(())
+}
+
+/// Best-effort reverse of `deploy_role` — same wipe `clean_node` does, but
+/// for a node leaving its Topology (moving to another one, or back to the
+/// pool) rather than one about to receive a fresh deploy. Called from
 /// `api::nodes::assign_node_topology` whenever `topology_id` changes away
 /// from a Topology that has ever deployed successfully.
 ///
@@ -211,13 +251,7 @@ pub(crate) async fn teardown_node(db: &Db, node: &Node) {
             return;
         }
     };
-    let cmd = "systemctl disable --now nullnet-server nullnet-proxy nullnet-client 2>/dev/null; \
-               rm -f /etc/systemd/system/nullnet-server.service \
-                     /etc/systemd/system/nullnet-proxy.service \
-                     /etc/systemd/system/nullnet-client.service; \
-               systemctl daemon-reload; \
-               rm -rf /root/nullnet";
-    match ssh::exec(ip, key.path(), cmd).await {
+    match ssh::exec(ip, key.path(), CLEAN_NODE_CMD).await {
         Ok(_) => {
             let _ = db
                 .nodes()
@@ -258,15 +292,6 @@ async fn deploy_role(
         &format!("mkdir -p /root/nullnet/target/release /root/nullnet/members/{role}"),
     )
     .await?;
-    // A redeploy (retrying after an earlier failure, or landing a new
-    // build on top of an old one) can find this role's binary already
-    // running as a systemd service from a previous attempt — overwriting
-    // it in place then fails with a bare "scp: dest open ...: Failure"
-    // (ETXTBSY: the kernel refuses to open a currently-executing binary
-    // for writing). `|| true` since a fresh node with nothing installed
-    // yet has no such unit to stop. Restarted with the new binary by the
-    // `enable --now` at the end of this function.
-    ssh::exec(ip, key_path, &format!("systemctl stop {role} 2>/dev/null || true")).await?;
     ssh::upload(
         ip,
         key_path,
