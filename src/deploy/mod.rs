@@ -26,8 +26,11 @@ const CA_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Runs a full deploy for `topology_id` — the sole topology point `api::topologies`'
 /// deploy-trigger job calls. Always finalizes `topologies().finish_deploy`
 /// with the right status/error before returning, whichever way it ends.
-pub(crate) async fn run(db: &Db, topology_id: &str) -> anyhow::Result<()> {
-    let result = run_inner(db, topology_id).await;
+/// `wipe_database` additionally removes nullnet-server's own database
+/// before redeploying it — see `clean_node`'s doc comment for why that's
+/// opt-in rather than part of the wipe every deploy already does.
+pub(crate) async fn run(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::Result<()> {
+    let result = run_inner(db, topology_id, wipe_database).await;
     match &result {
         Ok(()) => {
             log(db, topology_id, "deploy finished successfully").await;
@@ -51,7 +54,7 @@ async fn log(db: &Db, topology_id: &str, line: &str) {
     let _ = db.topologies().append_deploy_log(topology_id, line).await;
 }
 
-async fn run_inner(db: &Db, topology_id: &str) -> anyhow::Result<()> {
+async fn run_inner(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::Result<()> {
     log(db, topology_id, "validating topology").await;
     let nodes = db.nodes().list_by_topology(topology_id).await?;
     let (server_node, proxy_node) = validate_topology(&nodes)?;
@@ -64,6 +67,10 @@ async fn run_inner(db: &Db, topology_id: &str) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("node '{}' has no IP yet", node.name))?;
         let key = node_key(db, node).await?;
         clean_node(ip, key.path()).await?;
+        if wipe_database && node.id == server_node.id {
+            log(db, topology_id, "wiping nullnet-server's database").await;
+            ssh::exec(ip, key.path(), "rm -rf /var/nullnet/data").await?;
+        }
     }
 
     log(db, topology_id, "resolving the topology's build").await;

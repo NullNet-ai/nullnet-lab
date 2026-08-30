@@ -341,6 +341,18 @@ pub(crate) async fn trigger_build(
     (StatusCode::CREATED, Json(BuildView::from(build))).into_response()
 }
 
+#[derive(Deserialize, Default)]
+pub(crate) struct TriggerDeployRequest {
+    /// Defaults to `false` (preserve) — nullnet-server is the only role
+    /// with a database (`DATABASE_URL=/var/nullnet/data/nullnet.db`, see
+    /// `env_template::render_server_env`), untouched by the wipe every
+    /// deploy already does to `/root/nullnet` (see `deploy::clean_node`).
+    /// Set `true` for a genuinely from-scratch deploy — a fresh admin
+    /// bootstrap, no leftover users/config from whatever was here before.
+    #[serde(default)]
+    wipe_database: bool,
+}
+
 /// Triggers `deploy::run` for this Topology in the background — refuses
 /// (`409`) up front if a deploy is already running, or if the precondition
 /// checks `deploy::run` would fail on anyway (no server/proxy node, a node
@@ -351,6 +363,7 @@ pub(crate) async fn trigger_deploy(
     State(db): State<db::Db>,
     State(jobs): State<DeployJobs>,
     Path(topology_id): Path<String>,
+    body: Option<Json<TriggerDeployRequest>>,
 ) -> impl IntoResponse {
     if jobs.is_running(&topology_id) {
         return (
@@ -368,7 +381,8 @@ pub(crate) async fn trigger_deploy(
     if let Err(e) = db.topologies().start_deploy(&topology_id).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
-    spawn_deploy_job(db, jobs, topology_id);
+    let wipe_database = body.map(|Json(b)| b.wipe_database).unwrap_or_default();
+    spawn_deploy_job(db, jobs, topology_id, wipe_database);
     StatusCode::ACCEPTED.into_response()
 }
 
@@ -402,11 +416,11 @@ async fn precheck_deploy(db: &db::Db, topology_id: &str) -> anyhow::Result<Resul
     Ok(Ok(()))
 }
 
-fn spawn_deploy_job(db: db::Db, jobs: DeployJobs, topology_id: String) {
+fn spawn_deploy_job(db: db::Db, jobs: DeployJobs, topology_id: String, wipe_database: bool) {
     let jobs_for_task = jobs.clone();
     let topology_id_for_task = topology_id.clone();
     let handle = tokio::spawn(async move {
-        let _ = deploy::run(&db, &topology_id_for_task).await;
+        let _ = deploy::run(&db, &topology_id_for_task, wipe_database).await;
         jobs_for_task.remove(&topology_id_for_task);
     });
     jobs.register(topology_id, handle.abort_handle());

@@ -137,6 +137,14 @@ export type SetTopologyBuildRequest = {
   build_id: string
 }
 
+/** Body for `POST /api/topologies/{id}/deploy`. `wipe_database` defaults to
+ * `false` (preserve) when omitted — nullnet-server's database sits outside
+ * the wipe every deploy already does to each node's binaries/services, so
+ * it survives a redeploy unless this is explicitly set. */
+export type TriggerDeployRequest = {
+  wipe_database: boolean
+}
+
 /** `GET /api/builds` row — deliberately just enough for a Jenkins-style
  * list (status, ref, commit, age): no log/error text, so the list stays
  * scannable at a glance. See `BuildDetail` for everything else. */

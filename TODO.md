@@ -61,6 +61,12 @@ testable before moving to the next.
       old service was still running. Shares its cleanup command with
       `teardown_node`, which uses the same wipe when a node leaves its
       Topology instead.
+- [x] Optional "wipe database" on deploy (`POST /api/topologies/{id}/deploy`
+      `{ wipe_database: bool }`, a checkbox on `DeployTopologyButton`,
+      default unchecked/preserve) — nullnet-server's own database
+      (`/var/nullnet/data`) sits outside the binary/service wipe every
+      deploy already does, so it survives a redeploy unless this is
+      explicitly checked for a genuinely from-scratch deploy.
 - [x] Live-verified full pipeline against the real Proxmox box: provision → build → deploy all succeeded (control/Swarm port reachability from outside the lab network not yet confirmed).
 - [x] Renamed `Entry` → `Topology` everywhere (DB, API, Rust, UI).
 - [x] Pairwise node reachability check (`deploy::reachability`, `POST
