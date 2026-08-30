@@ -1,10 +1,10 @@
 import { useState } from 'react'
 import type { Build } from '../../api/types'
-import { StatusBadge } from '../overview/StatusBadge'
+import { StatusBadge } from '../layout/StatusBadge'
 
 /** Same shape as `NodeStatusCell`/`TopologyDeployStatusCell` — no polling of
  * its own, `list_builds` already returns `log`/`error_message` on every
- * row, and `BuildsSection` polls the whole list while any row is still
+ * row, and `App` polls the whole list while any row is still
  * `pending`/`building` (queued behind another build now has somewhere
  * real to show progress, instead of just sitting at "pending" silently). */
 export function BuildStatusCell({ build }: { build: Build }) {
@@ -13,7 +13,7 @@ export function BuildStatusCell({ build }: { build: Build }) {
   return (
     <div>
       <StatusBadge status={build.status} />
-      {build.error_message && <p className="mt-0.5 text-xs text-red-400">{build.error_message}</p>}
+      {build.error_message && <p className="mt-0.5 text-xs text-bad">{build.error_message}</p>}
       {build.log && (
         <button
           onClick={() => setShowLog((s) => !s)}

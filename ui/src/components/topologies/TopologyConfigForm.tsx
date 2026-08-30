@@ -95,7 +95,7 @@ export function TopologyConfigForm({ topology, onChanged }: { topology: Topology
           >
             {busy ? 'saving…' : 'save'}
           </button>
-          {error && <p className="text-xs text-red-400">{error}</p>}
+          {error && <p className="text-xs text-bad">{error}</p>}
         </div>
       )}
     </div>

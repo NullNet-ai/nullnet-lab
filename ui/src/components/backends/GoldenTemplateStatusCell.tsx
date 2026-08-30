@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { API } from '../../api/client'
 import type { GoldenTemplate } from '../../api/types'
-import { StatusBadge } from '../overview/StatusBadge'
+import { StatusBadge } from '../layout/StatusBadge'
 
 /** Polls `GET /api/backends/{id}/golden-template` while a backend's golden
  * template is being provisioned in the background (see
@@ -54,7 +54,7 @@ export function GoldenTemplateStatusCell({ backendId }: { backendId: string }) {
   }, [backendId])
 
   if (missing) return <span className="text-slate-600">—</span>
-  if (error) return <span className="text-xs text-red-400">{error}</span>
+  if (error) return <span className="text-xs text-bad">{error}</span>
   if (!template) return <span className="text-slate-500">checking…</span>
 
   return (
@@ -64,7 +64,7 @@ export function GoldenTemplateStatusCell({ backendId }: { backendId: string }) {
         <span className="ml-1.5 text-xs text-slate-500">VMID {template.vmid}</span>
       )}
       {template.error_message && (
-        <p className="mt-0.5 text-xs text-red-400">{template.error_message}</p>
+        <p className="mt-0.5 text-xs text-bad">{template.error_message}</p>
       )}
       {template.log && (
         <button

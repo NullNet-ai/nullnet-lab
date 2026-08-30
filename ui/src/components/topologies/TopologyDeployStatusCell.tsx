@@ -1,10 +1,10 @@
 import { useState } from 'react'
 import type { Topology } from '../../api/types'
-import { StatusBadge } from '../overview/StatusBadge'
+import { StatusBadge } from '../layout/StatusBadge'
 
 /** Same shape as `NodeStatusCell` — no polling of its own, `list_topologies`
  * already returns `deploy_log`/`deploy_error` on every row, and
- * `TopologiesSection` polls the whole list while any row is still deploying.
+ * `App` polls the whole list while any row is still deploying.
  * Unlike a node, `deploy_status` can be `null` (never deployed yet), which
  * renders as a plain dash rather than a badge. */
 export function TopologyDeployStatusCell({ topology }: { topology: Topology }) {
@@ -17,7 +17,7 @@ export function TopologyDeployStatusCell({ topology }: { topology: Topology }) {
   return (
     <div>
       <StatusBadge status={topology.deploy_status} />
-      {topology.deploy_error && <p className="mt-0.5 text-xs text-red-400">{topology.deploy_error}</p>}
+      {topology.deploy_error && <p className="mt-0.5 text-xs text-bad">{topology.deploy_error}</p>}
       {topology.deploy_log && (
         <button
           onClick={() => setShowLog((s) => !s)}

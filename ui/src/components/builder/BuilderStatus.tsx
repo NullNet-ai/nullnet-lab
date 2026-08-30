@@ -8,10 +8,10 @@ type Props = {
 export function BuilderStatus({ kind, onChangeRequested }: Props) {
   return (
     <p className="text-slate-300">
-      Builder: <span className="font-mono text-emerald-400">{kind}</span>{' '}
+      Builder: <span className="font-mono text-good">{kind}</span>{' '}
       <button
         onClick={onChangeRequested}
-        className="text-blue-400 underline hover:text-blue-300"
+        className="text-accent underline hover:brightness-110"
       >
         change
       </button>

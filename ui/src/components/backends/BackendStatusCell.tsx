@@ -1,5 +1,5 @@
 import type { BackendStatus } from '../../api/types'
-import { StatusBadge } from '../overview/StatusBadge'
+import { StatusBadge } from '../layout/StatusBadge'
 
 /** The status badge plus, for anything other than a clean `online`, the
  * backend's own reason underneath — an operator needs "token rejected" or
