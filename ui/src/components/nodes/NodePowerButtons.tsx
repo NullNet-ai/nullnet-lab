@@ -41,7 +41,7 @@ export function NodePowerButtons({ node, onChanged }: { node: Node; onChanged: (
           restart
         </button>
       </div>
-      {error && <p className="mt-0.5 text-xs text-red-400">{error}</p>}
+      {error && <p className="mt-0.5 text-xs text-bad">{error}</p>}
     </div>
   )
 }

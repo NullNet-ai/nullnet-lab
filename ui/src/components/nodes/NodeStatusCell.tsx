@@ -1,18 +1,18 @@
 import { useState } from 'react'
 import type { Node } from '../../api/types'
-import { StatusBadge } from '../overview/StatusBadge'
+import { StatusBadge } from '../layout/StatusBadge'
 
 /** Unlike `GoldenTemplateStatusCell`, this needs no polling of its own —
  * `list_nodes` already returns `log`/`error_message` on every row, and
- * `NodesSection` itself polls the whole list while any node is still
- * provisioning (see there). */
+ * `App` polls the whole list while any node is still provisioning
+ * (see `useIntervalWhen` there). */
 export function NodeStatusCell({ node }: { node: Node }) {
   const [showLog, setShowLog] = useState(false)
 
   return (
     <div>
       <StatusBadge status={node.status} />
-      {node.error_message && <p className="mt-0.5 text-xs text-red-400">{node.error_message}</p>}
+      {node.error_message && <p className="mt-0.5 text-xs text-bad">{node.error_message}</p>}
       {node.log && (
         <button
           onClick={() => setShowLog((s) => !s)}

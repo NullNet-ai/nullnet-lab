@@ -1,1 +1,24 @@
+@import url("https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Condensed:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap");
 @import "tailwindcss";
+
+/* Phase 8's design tokens — kept minimal on purpose: one accent (copper,
+ * kept clear of the semantic status colors below) plus the Plex
+ * superfamily, condensed for headings/labels and mono for anything
+ * data-shaped (IDs, IPs, ports, git SHAs, logs — `font-mono` already shows
+ * up throughout the app for exactly this). Defining these as `--color-*`/
+ * `--font-*` theme keys (Tailwind v4's CSS-first config) makes them real
+ * utilities: `bg-accent`, `text-good`, `font-display`, etc. */
+@theme {
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "IBM Plex Sans Condensed", "IBM Plex Sans", ui-sans-serif, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+
+  --color-accent: #dd9a5c;
+  --color-good: #4fbf7a;
+  --color-warn: #e8c547;
+  --color-bad: #e1594f;
+}
+
+body {
+  font-family: var(--font-sans);
+}

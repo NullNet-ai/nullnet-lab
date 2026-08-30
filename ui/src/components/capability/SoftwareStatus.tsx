@@ -7,11 +7,11 @@ export function SoftwareStatus({ gate }: { gate: SoftwareGate | null }) {
 
   return (
     <>
-      <p className={gate.ok ? 'text-emerald-400' : 'text-amber-400'}>
+      <p className={gate.ok ? 'text-good' : 'text-warn'}>
         software ({gate.builder}): {gate.ok ? 'ok' : 'LOCKED'}
       </p>
       {!gate.ok && (
-        <ul className="list-disc pl-5 text-amber-400">
+        <ul className="list-disc pl-5 text-warn">
           {gate.missing.map((item) => (
             <li key={item}>{item}</li>
           ))}

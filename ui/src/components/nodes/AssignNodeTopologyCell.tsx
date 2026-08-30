@@ -52,7 +52,7 @@ export function AssignNodeTopologyCell({
           </option>
         ))}
       </select>
-      {error && <p className="mt-0.5 text-xs text-red-400">{error}</p>}
+      {error && <p className="mt-0.5 text-xs text-bad">{error}</p>}
     </div>
   )
 }

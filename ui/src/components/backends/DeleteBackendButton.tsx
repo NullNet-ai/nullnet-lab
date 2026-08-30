@@ -8,7 +8,7 @@ type Props = {
 }
 
 /** Row-level delete action. Owns its own confirm/busy/error state so
- * `BackendsSection` doesn't need to track per-row state for every backend
+ * `BackendsPage` doesn't need to track per-row state for every backend
  * in the list — most deletes will be rejected by the backend itself (409,
  * "nodes still exist on it"), and that error belongs next to the row that
  * caused it, not as a single shared banner. */
@@ -36,11 +36,11 @@ export function DeleteBackendButton({ backendId, onDeleted }: Props) {
       <button
         onClick={handleDelete}
         disabled={busy}
-        className="text-red-400 hover:text-red-300 disabled:opacity-50"
+        className="text-bad hover:brightness-110 disabled:opacity-50"
       >
         {busy ? 'deleting…' : 'delete'}
       </button>
-      {error && <p className="mt-0.5 text-xs text-red-400">{error}</p>}
+      {error && <p className="mt-0.5 text-xs text-bad">{error}</p>}
     </div>
   )
 }

@@ -41,11 +41,11 @@ export function DeleteTopologyButton({
       <button
         onClick={handleDelete}
         disabled={busy}
-        className="text-red-400 hover:text-red-300 disabled:opacity-50"
+        className="text-bad hover:brightness-110 disabled:opacity-50"
       >
         {busy ? 'deleting…' : 'delete'}
       </button>
-      {error && <p className="mt-0.5 text-xs text-red-400">{error}</p>}
+      {error && <p className="mt-0.5 text-xs text-bad">{error}</p>}
     </div>
   )
 }

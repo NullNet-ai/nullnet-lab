@@ -35,7 +35,7 @@ export function DeployTopologyButton({ topology, onChanged }: { topology: Topolo
       >
         {topology.deploy_status === 'deploying' ? 'deploying…' : 'deploy'}
       </button>
-      {error && <p className="mt-0.5 text-xs text-red-400">{error}</p>}
+      {error && <p className="mt-0.5 text-xs text-bad">{error}</p>}
     </div>
   )
 }

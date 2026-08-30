@@ -79,17 +79,19 @@ Phase 9 ("Full UI") rather than leaving that as a separate later pass —
 there's no reason to build a second flat management UI now just to redesign
 it again immediately after.
 
-- [ ] Design pass before implementation — mock the new navigation/page
-      structure (e.g. via the `design` skill) rather than iterating in code
-      from a blank slate.
-- [ ] Per-resource pages instead of one flat dashboard: a Topology gets its
-      own page (its nodes, build history/picker, deploy history/log, config)
-      instead of everything flattened into stacked overview sections.
-- [ ] Full management surface: create/edit/delete backends, nodes,
+- [x] Design pass before implementation — a clickable HTML mockup
+      (`docs/design/phase-8-ui-mockup.html`) of the new nav/page structure,
+      approved before any React code was touched.
+- [x] Per-resource pages instead of one flat dashboard: a Topology gets its
+      own page (`TopologyDetailPage` — nodes, build picker/trigger, config
+      overrides, deploy log) instead of everything flattened into stacked
+      overview sections. Left-sidebar nav (Topologies/Nodes/Backends/
+      Builds/Settings) replaces the single scrolling page; Topologies is a
+      status-carrying card grid instead of a table.
+- [x] Full management surface: create/edit/delete backends, nodes,
       Topologies; trigger deploy/redeploy; every Phase 7 mutability action
       (add/remove/reassign a node, edit its roles, rename/delete a Topology,
-      reselect its build) gets a real place in the new design, not just the
-      bare-bones controls Phase 7 bolted on to prove the endpoints work.
+      reselect its build) has a real place in the new design.
 - [ ] Live status wired in once Phase 10 (Status & verification surface, née
       Phase 8) lands: reachability, control-channel TLS handshake state,
       `/api/graph/{stack}`.

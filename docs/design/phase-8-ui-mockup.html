@@ -1,0 +1,634 @@
+<title>nullnet-lab UI redesign</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Condensed:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap');
+
+  :root {
+    --bg: #f1f4f6;
+    --surface: #ffffff;
+    --surface-2: #f7f9fa;
+    --border: #d8dee3;
+    --text: #16202a;
+    --text-muted: #5b6b78;
+    --accent: #c97538;
+    --accent-soft: rgba(201, 117, 56, 0.12);
+    --good: #2f9d5c;
+    --good-soft: rgba(47, 157, 92, 0.13);
+    --warn: #b98a12;
+    --warn-soft: rgba(185, 138, 18, 0.14);
+    --bad: #c93b34;
+    --bad-soft: rgba(201, 59, 52, 0.12);
+    --idle: #5b6b78;
+    --idle-soft: rgba(91, 107, 120, 0.1);
+    --shadow: 0 1px 2px rgba(16, 24, 32, 0.06), 0 8px 24px -12px rgba(16, 24, 32, 0.14);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0a0d12;
+      --surface: #12171f;
+      --surface-2: #1a212b;
+      --border: #26303b;
+      --text: #e8edf1;
+      --text-muted: #8497a6;
+      --accent: #dd9a5c;
+      --accent-soft: rgba(221, 154, 92, 0.14);
+      --good: #4fbf7a;
+      --good-soft: rgba(79, 191, 122, 0.14);
+      --warn: #e8c547;
+      --warn-soft: rgba(232, 197, 71, 0.14);
+      --bad: #e1594f;
+      --bad-soft: rgba(225, 89, 79, 0.14);
+      --idle: #8497a6;
+      --idle-soft: rgba(132, 151, 166, 0.12);
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 12px 32px -14px rgba(0, 0, 0, 0.55);
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0a0d12;
+    --surface: #12171f;
+    --surface-2: #1a212b;
+    --border: #26303b;
+    --text: #e8edf1;
+    --text-muted: #8497a6;
+    --accent: #dd9a5c;
+    --accent-soft: rgba(221, 154, 92, 0.14);
+    --good: #4fbf7a;
+    --good-soft: rgba(79, 191, 122, 0.14);
+    --warn: #e8c547;
+    --warn-soft: rgba(232, 197, 71, 0.14);
+    --bad: #e1594f;
+    --bad-soft: rgba(225, 89, 79, 0.14);
+    --idle: #8497a6;
+    --idle-soft: rgba(132, 151, 166, 0.12);
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 12px 32px -14px rgba(0, 0, 0, 0.55);
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "IBM Plex Sans", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  h1, h2, h3, .display {
+    font-family: "IBM Plex Sans Condensed", "IBM Plex Sans", system-ui, sans-serif;
+    font-weight: 600;
+    text-wrap: balance;
+  }
+  code, .mono { font-family: "IBM Plex Mono", ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+  a { color: inherit; }
+  button { font: inherit; color: inherit; }
+  ::selection { background: var(--accent-soft); }
+
+  /* ---------- shell ---------- */
+  .shell { display: grid; grid-template-columns: 224px 1fr; min-height: 100vh; }
+
+  .sidebar {
+    border-right: 1px solid var(--border);
+    background: var(--surface);
+    padding: 20px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+  }
+  .brand { display: flex; align-items: center; gap: 9px; padding: 0 6px; }
+  .brand-mark {
+    width: 22px; height: 22px; border-radius: 5px;
+    background: linear-gradient(135deg, var(--accent), transparent 130%);
+    background-color: var(--accent);
+    position: relative;
+    flex-shrink: 0;
+  }
+  .brand-mark::before, .brand-mark::after {
+    content: ""; position: absolute; background: var(--surface); border-radius: 1px;
+  }
+  .brand-mark::before { top: 6px; left: 4px; right: 4px; height: 2px; }
+  .brand-mark::after { top: 12px; left: 4px; right: 8px; height: 2px; }
+  .brand-name { font-family: "IBM Plex Sans Condensed", sans-serif; font-weight: 700; font-size: 15.5px; letter-spacing: 0.01em; }
+
+  nav.nav { display: flex; flex-direction: column; gap: 2px; }
+  .nav-item {
+    display: flex; align-items: center; gap: 9px;
+    padding: 8px 10px; border-radius: 7px;
+    background: none; border: none; text-align: left; cursor: pointer;
+    color: var(--text-muted); font-size: 13.5px; font-weight: 500;
+    font-family: "IBM Plex Sans Condensed", sans-serif;
+    letter-spacing: 0.01em;
+  }
+  .nav-item:hover { background: var(--surface-2); color: var(--text); }
+  .nav-item.active { background: var(--accent-soft); color: var(--text); }
+  .nav-item.active .nav-dot { background: var(--accent); }
+  .nav-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--border); flex-shrink: 0; }
+  .nav-count {
+    margin-left: auto; font-family: "IBM Plex Mono", monospace; font-size: 11px;
+    color: var(--text-muted); background: var(--surface-2); border-radius: 8px; padding: 1px 6px;
+  }
+  .sidebar-foot { margin-top: auto; padding: 0 6px; font-size: 11.5px; color: var(--text-muted); }
+
+  .content { padding: 30px 40px 60px; max-width: 1080px; }
+  .page { display: none; }
+  .page.active { display: block; }
+
+  .page-head {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 16px;
+    margin-bottom: 22px;
+  }
+  .page-head h1 { font-size: 21px; margin: 0; }
+  .page-head .sub { color: var(--text-muted); font-size: 13px; margin-top: 3px; }
+  .crumb {
+    display: flex; align-items: center; gap: 6px; color: var(--text-muted);
+    font-size: 12.5px; margin-bottom: 10px;
+  }
+  .crumb button { background: none; border: none; color: var(--text-muted); cursor: pointer; padding: 0; text-decoration: underline; text-underline-offset: 2px; }
+  .crumb button:hover { color: var(--text); }
+
+  .btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+    padding: 7px 13px; border-radius: 7px; font-size: 13px; font-weight: 500; cursor: pointer;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn:focus-visible, a:focus-visible, .nav-item:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #1a1206; font-weight: 600; }
+  .btn.primary:hover { filter: brightness(1.06); }
+  .btn.danger { color: var(--bad); border-color: var(--bad-soft); background: var(--bad-soft); }
+  .btn.danger:hover { border-color: var(--bad); }
+  .btn.small { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+  .btn.ghost { background: none; }
+
+  /* ---------- status pill ---------- */
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 11.5px; font-weight: 600; font-family: "IBM Plex Sans Condensed", sans-serif;
+    letter-spacing: 0.02em; text-transform: uppercase;
+    padding: 2.5px 8px 2.5px 6px; border-radius: 20px;
+  }
+  .pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; }
+  .pill.good { background: var(--good-soft); color: var(--good); }
+  .pill.good::before { background: var(--good); }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); }
+  .pill.warn::before { background: var(--warn); animation: pulse 1.6s ease-in-out infinite; }
+  .pill.bad { background: var(--bad-soft); color: var(--bad); }
+  .pill.bad::before { background: var(--bad); }
+  .pill.idle { background: var(--idle-soft); color: var(--text-muted); }
+  .pill.idle::before { background: var(--idle); }
+  @media (prefers-reduced-motion: reduce) { .pill.warn::before { animation: none; } }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+  /* ---------- cards / grid ---------- */
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 15px; box-shadow: var(--shadow); cursor: pointer;
+    border-left: 3px solid var(--border);
+    display: flex; flex-direction: column; gap: 9px;
+  }
+  .card:hover { border-color: var(--accent); transform: translateY(-1px); }
+  .card.state-good { border-left-color: var(--good); }
+  .card.state-warn { border-left-color: var(--warn); }
+  .card.state-bad { border-left-color: var(--bad); }
+  .card.state-idle { border-left-color: var(--idle); }
+  .card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .card-title { font-weight: 600; font-size: 14.5px; }
+  .card-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--text-muted); }
+  .card-meta b { color: var(--text); font-weight: 500; }
+  .role-chip {
+    display: inline-flex; align-items: center; gap: 4px; font-size: 11px;
+    padding: 1.5px 7px; border-radius: 5px; background: var(--surface-2); border: 1px solid var(--border);
+    font-family: "IBM Plex Mono", monospace;
+  }
+  .role-chip.on { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+  .add-card {
+    border: 1.5px dashed var(--border); border-radius: 10px; background: none;
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    color: var(--text-muted); font-size: 13px; cursor: pointer; min-height: 84px;
+  }
+  .add-card:hover { border-color: var(--accent); color: var(--accent); }
+
+  /* ---------- detail sections ---------- */
+  .detail-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 24px; flex-wrap: wrap; }
+  .detail-title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .detail-title { font-size: 23px; font-weight: 700; border: none; background: none; padding: 2px 4px; border-radius: 6px; cursor: text; }
+  .detail-title:hover { background: var(--surface-2); }
+  .detail-actions { display: flex; gap: 8px; }
+
+  section.block {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    margin-bottom: 16px; overflow: hidden;
+  }
+  .block-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 13px 18px; border-bottom: 1px solid var(--border); background: var(--surface-2);
+  }
+  .block-head h2 { font-size: 13.5px; margin: 0; letter-spacing: 0.01em; text-transform: uppercase; color: var(--text-muted); }
+  .block-body { padding: 16px 18px; }
+
+  table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.tbl th {
+    text-align: left; font-family: "IBM Plex Sans Condensed", sans-serif; font-weight: 600;
+    text-transform: uppercase; font-size: 11px; letter-spacing: 0.03em; color: var(--text-muted);
+    padding: 0 10px 8px; border-bottom: 1px solid var(--border);
+  }
+  table.tbl td { padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  table.tbl tr:last-child td { border-bottom: none; }
+  table.tbl tr:hover td { background: var(--surface-2); }
+  .table-wrap { overflow-x: auto; }
+
+  .field-row { display: flex; align-items: center; gap: 10px; margin-bottom: 9px; }
+  .field-row label { width: 108px; flex-shrink: 0; font-size: 12.5px; color: var(--text-muted); }
+  .field-row input, .field-row select, select.inline {
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text); padding: 6px 9px; font-size: 13px; font-family: "IBM Plex Mono", monospace;
+  }
+  .field-row input::placeholder { color: var(--text-muted); opacity: 0.7; }
+
+  .log {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px 14px; font-family: "IBM Plex Mono", monospace; font-size: 12px; color: var(--text-muted);
+    max-height: 220px; overflow: auto; white-space: pre-wrap;
+  }
+  .log b { color: var(--good); font-weight: 500; }
+  .log .err { color: var(--bad); }
+
+  .disclosure summary { cursor: pointer; font-size: 12.5px; color: var(--text-muted); list-style: none; display: flex; align-items: center; gap: 5px; }
+  .disclosure summary::-webkit-details-marker { display: none; }
+  .disclosure summary::before { content: "▸"; font-size: 10px; }
+  .disclosure[open] summary::before { content: "▾"; }
+  .disclosure summary:hover { color: var(--text); }
+  .disclosure .disclosure-body { margin-top: 10px; }
+
+  .empty { color: var(--text-muted); font-size: 13px; padding: 4px 2px; }
+  .hint { font-size: 12px; color: var(--text-muted); margin-top: 8px; }
+
+  .theme-toggle {
+    position: fixed; top: 16px; right: 18px; z-index: 5;
+    font-size: 11.5px; color: var(--text-muted); background: var(--surface);
+    border: 1px solid var(--border); border-radius: 20px; padding: 5px 11px; cursor: pointer;
+  }
+</style>
+
+<button class="theme-toggle" id="themeToggle" type="button">theme: system</button>
+
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true"></div>
+      <div class="brand-name">nullnet-lab</div>
+    </div>
+    <nav class="nav" id="mainNav">
+      <button class="nav-item active" data-view="topologies"><span class="nav-dot"></span>Topologies<span class="nav-count">4</span></button>
+      <button class="nav-item" data-view="nodes"><span class="nav-dot"></span>Nodes<span class="nav-count">7</span></button>
+      <button class="nav-item" data-view="backends"><span class="nav-dot"></span>Backends<span class="nav-count">2</span></button>
+      <button class="nav-item" data-view="builds"><span class="nav-dot"></span>Builds<span class="nav-count">12</span></button>
+      <button class="nav-item" data-view="settings"><span class="nav-dot"></span>Settings</button>
+    </nav>
+    <div class="sidebar-foot">Phase 8 mockup — layout &amp; flow only, no live data.</div>
+  </aside>
+
+  <main class="content">
+
+    <!-- ===================== TOPOLOGIES (landing) ===================== -->
+    <section class="page active" id="page-topologies">
+      <div class="page-head">
+        <div>
+          <h1>Topologies</h1>
+          <div class="sub">Deployable node groups. Click one to manage its nodes, build, and config.</div>
+        </div>
+        <button class="btn primary">+ New topology</button>
+      </div>
+      <div class="grid" id="topologyGrid"></div>
+    </section>
+
+    <!-- ===================== TOPOLOGY DETAIL ===================== -->
+    <section class="page" id="page-topology-detail">
+      <div class="crumb"><button data-view="topologies">Topologies</button><span>/</span><span id="detailCrumbName">—</span></div>
+      <div class="detail-head">
+        <div class="detail-title-row">
+          <input class="detail-title" id="detailTitle" value="prod-mesh" title="click to rename" />
+          <span class="pill good" id="detailStatusPill">deployed</span>
+        </div>
+        <div class="detail-actions">
+          <button class="btn">View deploy log</button>
+          <button class="btn primary" id="detailDeployBtn">Redeploy</button>
+          <button class="btn danger">Delete</button>
+        </div>
+      </div>
+
+      <section class="block">
+        <div class="block-head"><h2>Nodes</h2><span class="hint" style="margin:0">exactly one server + one proxy required</span></div>
+        <div class="block-body">
+          <div class="table-wrap">
+            <table class="tbl" id="detailNodesTable">
+              <thead><tr><th>Node</th><th>Backend</th><th>Roles</th><th>IP</th><th>Status</th><th></th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <div class="field-row" style="margin-top:12px;">
+            <label>add node</label>
+            <select class="inline">
+              <option>edge-05 (proxmox-02, unassigned)</option>
+              <option>edge-06 (proxmox-02, unassigned)</option>
+            </select>
+            <button class="btn small">add</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="block">
+        <div class="block-head"><h2>Build</h2></div>
+        <div class="block-body">
+          <div class="card-meta" style="margin-bottom:10px;">
+            current: <b class="mono">main @ a13f9c2</b> · <span class="pill good">success</span> · built 2h ago
+          </div>
+          <div class="field-row">
+            <label>use existing</label>
+            <select class="inline">
+              <option>main @ a13f9c2 (current)</option>
+              <option>main @ 7e0d451</option>
+              <option>release/1.2 @ 22b9ad0</option>
+            </select>
+            <button class="btn small">switch</button>
+          </div>
+          <div class="field-row">
+            <label>trigger new</label>
+            <input type="text" placeholder="git ref, e.g. main" style="width:180px" />
+            <button class="btn small">build</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="block">
+        <div class="block-head"><h2>Config overrides</h2></div>
+        <div class="block-body">
+          <details class="disclosure">
+            <summary>defaults in use — click to override NET_TYPE / port allowlists</summary>
+            <div class="disclosure-body">
+              <div class="field-row"><label>NET_TYPE</label><input placeholder="VXLAN" /></div>
+              <div class="field-row"><label>ingress TCP</label><input placeholder="22,2377" /></div>
+              <div class="field-row"><label>ingress UDP</label><input placeholder="7946,4789" /></div>
+              <div class="field-row"><label>egress TCP</label><input placeholder="2377" /></div>
+              <div class="field-row"><label>egress UDP</label><input placeholder="53,123,7946,4789" /></div>
+              <button class="btn small primary" style="margin-top:4px;">save</button>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <section class="block">
+        <div class="block-head"><h2>Deploy log</h2><span class="hint" style="margin:0">last run · 2h ago</span></div>
+        <div class="block-body">
+          <div class="log"><b>[ok]</b> resolved 4 nodes (1 server, 1 proxy, 2 client)
+<b>[ok]</b> rendered env for node srv-01 (VXLAN, ports from default template)
+<b>[ok]</b> pushed unit files to srv-01, prx-01, cli-03, cli-04
+<b>[ok]</b> systemctl enable --now nullnet-server on srv-01
+<b>[ok]</b> systemctl enable --now nullnet-proxy on prx-01
+<b>[ok]</b> handshake confirmed on all 4 nodes
+<b>[ok]</b> deploy complete in 41s</div>
+        </div>
+      </section>
+    </section>
+
+    <!-- ===================== NODES ===================== -->
+    <section class="page" id="page-nodes">
+      <div class="page-head">
+        <div><h1>Nodes</h1><div class="sub">Pooled per backend. Assign to a topology and set roles from here, or from that topology's page.</div></div>
+      </div>
+      <div id="nodesByBackend"></div>
+    </section>
+
+    <!-- ===================== BACKENDS ===================== -->
+    <section class="page" id="page-backends">
+      <div class="page-head">
+        <div><h1>Backends</h1><div class="sub">Infrastructure adapters nodes are provisioned on.</div></div>
+        <button class="btn primary">+ Add backend</button>
+      </div>
+      <div class="grid" id="backendGrid"></div>
+    </section>
+
+    <!-- ===================== BUILDS ===================== -->
+    <section class="page" id="page-builds">
+      <div class="page-head">
+        <div><h1>Builds</h1><div class="sub">Full build history across every topology.</div></div>
+      </div>
+      <div class="block">
+        <div class="table-wrap">
+          <table class="tbl" id="buildsTable">
+            <thead><tr><th>Git ref</th><th>Commit</th><th>Status</th><th>Created</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== SETTINGS ===================== -->
+    <section class="page" id="page-settings">
+      <div class="page-head"><div><h1>Settings</h1><div class="sub">Machine capability gate and builder configuration.</div></div></div>
+      <section class="block">
+        <div class="block-head"><h2>Builder</h2></div>
+        <div class="block-body">
+          <div class="field-row"><label>kind</label>
+            <select class="inline"><option>local</option><option>docker</option></select>
+          </div>
+          <div class="hint">Which builder kind is configured decides which capability gate below applies.</div>
+        </div>
+      </section>
+      <section class="block">
+        <div class="block-head"><h2>Capability</h2></div>
+        <div class="block-body">
+          <div class="card-meta">
+            <span class="pill good">hardware ok</span>
+            <span>32 GB RAM · 210 GB free disk · 12 cores</span>
+          </div>
+          <div class="card-meta" style="margin-top:8px;">
+            <span class="pill good">software ok</span>
+            <span>builder: local — all dependencies present</span>
+          </div>
+        </div>
+      </section>
+    </section>
+
+  </main>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var topologies = [
+    { id: "prod-mesh", name: "prod-mesh", state: "good", statusLabel: "deployed",
+      nodes: 4, server: true, proxy: true, build: "main @ a13f9c2", when: "deployed 2h ago" },
+    { id: "staging", name: "staging", state: "warn", statusLabel: "deploying",
+      nodes: 3, server: true, proxy: true, build: "main @ a13f9c2", when: "deploy in progress" },
+    { id: "ci-sandbox", name: "ci-sandbox", state: "idle", statusLabel: "new",
+      nodes: 0, server: false, proxy: false, build: "—", when: "never deployed" },
+    { id: "edge-trial", name: "edge-trial", state: "bad", statusLabel: "failed",
+      nodes: 2, server: true, proxy: false, build: "release/1.2 @ 22b9ad0", when: "failed 6h ago" }
+  ];
+
+  var backends = [
+    { name: "proxmox-01", kind: "proxmox", url: "https://10.0.4.10:8006", state: "good", label: "online", golden: "ready" },
+    { name: "proxmox-02", kind: "proxmox", url: "https://10.0.4.11:8006", state: "warn", label: "unreachable", golden: "provisioning" }
+  ];
+
+  var nodesData = [
+    { name: "srv-01", backend: "proxmox-01", server: true, proxy: false, ip: "10.0.5.11", state: "good", label: "running" },
+    { name: "prx-01", backend: "proxmox-01", server: false, proxy: true, ip: "10.0.5.12", state: "good", label: "running" },
+    { name: "cli-03", backend: "proxmox-01", server: false, proxy: false, ip: "10.0.5.13", state: "good", label: "running" },
+    { name: "cli-04", backend: "proxmox-01", server: false, proxy: false, ip: "10.0.5.14", state: "good", label: "running" },
+    { name: "stg-srv", backend: "proxmox-02", server: true, proxy: false, ip: "10.0.6.10", state: "warn", label: "provisioning" },
+    { name: "edge-05", backend: "proxmox-02", server: false, proxy: false, ip: "—", state: "idle", label: "unassigned" },
+    { name: "edge-06", backend: "proxmox-02", server: false, proxy: false, ip: "—", state: "idle", label: "unassigned" }
+  ];
+
+  var builds = [
+    { ref: "main", sha: "a13f9c2", state: "good", label: "success", when: "2h ago" },
+    { ref: "main", sha: "7e0d451", state: "good", label: "success", when: "1d ago" },
+    { ref: "release/1.2", sha: "22b9ad0", state: "bad", label: "failed", when: "6h ago" },
+    { ref: "feature/qos", sha: "cf031aa", state: "warn", label: "building", when: "just now" }
+  ];
+
+  function el(html) {
+    var t = document.createElement("template");
+    t.innerHTML = html.trim();
+    return t.content.firstElementChild;
+  }
+
+  function renderTopologies() {
+    var grid = document.getElementById("topologyGrid");
+    grid.innerHTML = "";
+    topologies.forEach(function (t) {
+      var card = el(
+        '<div class="card state-' + t.state + '" tabindex="0" role="button">' +
+          '<div class="card-top"><span class="card-title">' + t.name + '</span>' +
+          '<span class="pill ' + t.state + '">' + t.statusLabel + '</span></div>' +
+          '<div class="card-meta">' +
+            '<span><b>' + t.nodes + '</b> node' + (t.nodes === 1 ? '' : 's') + '</span>' +
+            '<span class="role-chip ' + (t.server ? 'on' : '') + '">server</span>' +
+            '<span class="role-chip ' + (t.proxy ? 'on' : '') + '">proxy</span>' +
+          '</div>' +
+          '<div class="card-meta"><span class="mono">' + t.build + '</span></div>' +
+          '<div class="card-meta">' + t.when + '</div>' +
+        '</div>'
+      );
+      card.addEventListener("click", function () { openTopology(t); });
+      card.addEventListener("keydown", function (e) { if (e.key === "Enter") openTopology(t); });
+      grid.appendChild(card);
+    });
+    grid.appendChild(el('<button class="add-card">+ new topology</button>'));
+  }
+
+  function openTopology(t) {
+    document.getElementById("detailTitle").value = t.name;
+    document.getElementById("detailCrumbName").textContent = t.name;
+    var pill = document.getElementById("detailStatusPill");
+    pill.className = "pill " + t.state;
+    pill.textContent = t.statusLabel;
+    var tbody = document.querySelector("#detailNodesTable tbody");
+    tbody.innerHTML = "";
+    var relevant = nodesData.filter(function (n) { return n.backend === "proxmox-01" || t.id === "prod-mesh"; }).slice(0, Math.max(t.nodes, 1));
+    if (t.nodes === 0) {
+      tbody.appendChild(el('<tr><td colspan="6" class="empty">— no nodes assigned yet —</td></tr>'));
+    } else {
+      relevant.slice(0, t.nodes).forEach(function (n) {
+        tbody.appendChild(el(
+          '<tr><td>' + n.name + '</td><td>' + n.backend + '</td>' +
+          '<td><span class="role-chip ' + (n.server ? 'on' : '') + '">server</span> ' +
+              '<span class="role-chip ' + (n.proxy ? 'on' : '') + '">proxy</span></td>' +
+          '<td class="mono">' + n.ip + '</td>' +
+          '<td><span class="pill ' + n.state + '">' + n.label + '</span></td>' +
+          '<td><button class="btn small ghost" title="remove from topology">×</button></td></tr>'
+        ));
+      });
+    }
+    showPage("topology-detail");
+  }
+
+  function renderBackends() {
+    var grid = document.getElementById("backendGrid");
+    grid.innerHTML = "";
+    backends.forEach(function (b) {
+      grid.appendChild(el(
+        '<div class="card state-' + b.state + '">' +
+          '<div class="card-top"><span class="card-title">' + b.name + '</span>' +
+          '<span class="pill ' + b.state + '">' + b.label + '</span></div>' +
+          '<div class="card-meta"><span class="mono">' + b.url + '</span></div>' +
+          '<div class="card-meta">golden template: <b>' + b.golden + '</b></div>' +
+        '</div>'
+      ));
+    });
+    grid.appendChild(el('<button class="add-card">+ add backend</button>'));
+  }
+
+  function renderNodes() {
+    var byBackend = {};
+    nodesData.forEach(function (n) { (byBackend[n.backend] = byBackend[n.backend] || []).push(n); });
+    var host = document.getElementById("nodesByBackend");
+    host.innerHTML = "";
+    Object.keys(byBackend).forEach(function (backend) {
+      var block = el(
+        '<section class="block"><div class="block-head"><h2>' + backend + '</h2></div>' +
+        '<div class="block-body"><div class="table-wrap"><table class="tbl">' +
+        '<thead><tr><th>Node</th><th>Roles</th><th>Topology</th><th>IP</th><th>Status</th><th></th></tr></thead>' +
+        '<tbody></tbody></table></div></div></section>'
+      );
+      var tbody = block.querySelector("tbody");
+      byBackend[backend].forEach(function (n) {
+        tbody.appendChild(el(
+          '<tr><td>' + n.name + '</td>' +
+          '<td><span class="role-chip ' + (n.server ? 'on' : '') + '">server</span> ' +
+              '<span class="role-chip ' + (n.proxy ? 'on' : '') + '">proxy</span></td>' +
+          '<td><select class="inline"><option>' + (n.state === "idle" ? "— unassigned —" : "prod-mesh") + '</option></select></td>' +
+          '<td class="mono">' + n.ip + '</td>' +
+          '<td><span class="pill ' + n.state + '">' + n.label + '</span></td>' +
+          '<td><button class="btn small ghost">delete</button></td></tr>'
+        ));
+      });
+      host.appendChild(block);
+    });
+  }
+
+  function renderBuilds() {
+    var tbody = document.querySelector("#buildsTable tbody");
+    tbody.innerHTML = "";
+    builds.forEach(function (b) {
+      tbody.appendChild(el(
+        '<tr><td>' + b.ref + '</td><td class="mono">' + b.sha + '</td>' +
+        '<td><span class="pill ' + b.state + '">' + b.label + '</span></td>' +
+        '<td>' + b.when + '</td>' +
+        '<td><button class="btn small ghost">log</button></td></tr>'
+      ));
+    });
+  }
+
+  function showPage(name) {
+    document.querySelectorAll(".page").forEach(function (p) { p.classList.remove("active"); });
+    document.getElementById("page-" + name).classList.add("active");
+    document.querySelectorAll(".nav-item").forEach(function (b) {
+      b.classList.toggle("active", b.dataset.view === name || (name === "topology-detail" && b.dataset.view === "topologies"));
+    });
+    window.scrollTo(0, 0);
+  }
+
+  document.addEventListener("click", function (e) {
+    var navBtn = e.target.closest("[data-view]");
+    if (navBtn) showPage(navBtn.dataset.view);
+  });
+
+  var themeBtn = document.getElementById("themeToggle");
+  var themeStates = ["system", "light", "dark"];
+  var themeIdx = 0;
+  themeBtn.addEventListener("click", function () {
+    themeIdx = (themeIdx + 1) % themeStates.length;
+    var mode = themeStates[themeIdx];
+    if (mode === "system") document.documentElement.removeAttribute("data-theme");
+    else document.documentElement.setAttribute("data-theme", mode);
+    themeBtn.textContent = "theme: " + mode;
+  });
+
+  renderTopologies();
+  renderBackends();
+  renderNodes();
+  renderBuilds();
+})();
+</script>
