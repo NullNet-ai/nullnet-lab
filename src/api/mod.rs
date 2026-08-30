@@ -1,8 +1,9 @@
 //! HTTP surface: one module per resource (mirrors `db`'s per-table layout),
-//! assembled into a single router here. Everything today is read-only except
-//! the builder-config picker and registering/removing a backend — the rest
-//! of the CRUD surface (edit backends, create/edit Topologies, trigger
-//! deploys, ...) is still Phase 9's to earn.
+//! assembled into a single router here. Backends are still create/delete
+//! only (no edit) — everything else has a real mutation surface as of
+//! Phase 7: Topologies (create/rename/config-override/delete, build
+//! reselect, trigger deploy) and nodes (create/delete, role edit, Topology
+//! (re)assignment, power control).
 
 mod backends;
 mod builder_config;
@@ -109,8 +110,12 @@ pub(crate) fn router(
             get(topologies::list_topologies).post(topologies::create_topology),
         )
         .route(
+            "/api/topologies/{id}",
+            patch(topologies::update_topology).delete(topologies::delete_topology),
+        )
+        .route(
             "/api/topologies/{id}/build",
-            post(topologies::trigger_build),
+            post(topologies::trigger_build).patch(topologies::set_topology_build),
         )
         .route(
             "/api/topologies/{id}/deploy",
@@ -127,6 +132,7 @@ pub(crate) fn router(
             "/api/nodes/{id}/topology",
             patch(nodes::assign_node_topology),
         )
+        .route("/api/nodes/{id}/roles", patch(nodes::set_node_roles))
         .fallback(static_handler)
         .with_state(state)
 }

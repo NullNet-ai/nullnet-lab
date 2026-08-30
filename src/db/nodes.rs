@@ -228,6 +228,31 @@ impl NodeRepository {
             .transpose()
     }
 
+    /// Flips `runs_server`/`runs_proxy` on an already-created node — Phase 5
+    /// only let these be set at `create` time. Callers (`api::nodes::
+    /// set_node_roles`) are responsible for the "exactly one server + one
+    /// proxy per Topology" check *before* calling this; this method itself
+    /// just writes whatever it's given.
+    pub(crate) async fn set_roles(
+        &self,
+        id: &str,
+        runs_server: bool,
+        runs_proxy: bool,
+    ) -> anyhow::Result<()> {
+        let update = NodeUpdate {
+            runs_server: Some(runs_server),
+            runs_proxy: Some(runs_proxy),
+            updated_at: Some(now()),
+            ..Default::default()
+        };
+        let mut conn = self.conn.lock().await;
+        diesel::update(dsl::nodes.filter(dsl::id.eq(id)))
+            .set(&update)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn delete(&self, id: &str) -> anyhow::Result<()> {
         let mut conn = self.conn.lock().await;
         diesel::delete(dsl::nodes.filter(dsl::id.eq(id)))

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::error::to_response;
 use crate::backend::{self, NodePowerAction};
-use crate::{crypto, db};
+use crate::{crypto, db, deploy};
 
 /// Tracks each node's in-flight provisioning background task by `node_id`,
 /// purely so `delete_node` can cancel it — same shape and same reasoning as
@@ -337,34 +337,144 @@ pub(crate) struct AssignNodeRequest {
     topology_id: Option<String>,
 }
 
-/// Assigns (or unassigns, if `topology_id` is `null`) an existing node to an
-/// Topology — Phase 5 only let this be set at node-creation time; Phase 6 needs
-/// it so a node can be added to (or moved out of) a Topology's topology
-/// afterward, e.g. to fix up a topology that's missing a role.
+/// nullnet is single-server/single-proxy (see `deploy::validate_topology`) —
+/// returns which role, if any, assigning a node with `runs_server`/
+/// `runs_proxy` to `topology_id` would collide with a *different* node
+/// already holding that role there. Checked at both assignment time
+/// (`assign_node_topology`) and role-edit time (`set_node_roles`) so the
+/// invariant can never be violated before `deploy::run`'s own check would
+/// catch it anyway — this just gives the operator an immediate, specific
+/// 409 instead of a deploy that fails later.
+async fn conflicting_role(
+    db: &db::Db,
+    topology_id: &str,
+    exclude_node_id: &str,
+    runs_server: bool,
+    runs_proxy: bool,
+) -> anyhow::Result<Option<&'static str>> {
+    let nodes = db.nodes().list_by_topology(topology_id).await?;
+    let other = |n: &&db::models::Node| n.id != exclude_node_id;
+    if runs_server && nodes.iter().filter(other).any(|n| n.runs_server) {
+        return Ok(Some("server"));
+    }
+    if runs_proxy && nodes.iter().filter(other).any(|n| n.runs_proxy) {
+        return Ok(Some("proxy"));
+    }
+    Ok(None)
+}
+
+/// Assigns (or unassigns, if `topology_id` is `null`) an existing node to a
+/// Topology — Phase 5 only let this be set at node-creation time; Phase 6
+/// added this so a node can be added to (or moved out of) a Topology
+/// afterward, e.g. to fix up a topology that's missing a role. Phase 7
+/// adds two things on top: refusing a move that would give a Topology two
+/// server (or two proxy) nodes, and best-effort tearing down whatever was
+/// deployed to this node on the Topology it's leaving, if that Topology was
+/// ever actually deployed.
 pub(crate) async fn assign_node_topology(
     State(db): State<db::Db>,
     Path(id): Path<String>,
     Json(body): Json<AssignNodeRequest>,
 ) -> impl IntoResponse {
-    match db.nodes().get(&id).await {
-        Ok(Some(_)) => {}
+    let node = match db.nodes().get(&id).await {
+        Ok(Some(row)) => row,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    }
+    };
     if let Some(topology_id) = &body.topology_id {
         match db.topologies().get(topology_id).await {
             Ok(Some(_)) => {}
             Ok(None) => return (StatusCode::BAD_REQUEST, "no such topology").into_response(),
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         }
+        if topology_id.as_str() != node.topology_id.as_deref().unwrap_or_default() {
+            match conflicting_role(&db, topology_id, &id, node.runs_server, node.runs_proxy).await {
+                Ok(Some(role)) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        format!("this topology already has a {role} node assigned"),
+                    )
+                        .into_response();
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+                }
+            }
+        }
     }
 
-    match db
+    let old_topology_id = node.topology_id.clone();
+    let updated = match db
         .nodes()
         .assign_topology(&id, body.topology_id.as_deref())
         .await
     {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(n) => n,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    if old_topology_id != body.topology_id
+        && let Some(old_id) = old_topology_id
+        && let Ok(Some(old_topology)) = db.topologies().get(&old_id).await
+        && old_topology.deployed_at.is_some()
+    {
+        // Fire-and-forget: this node has already moved in the DB, so the
+        // response shouldn't wait on (or fail because of) an SSH round
+        // trip to a node that just left this Topology and may well be
+        // unreachable — see `deploy::teardown_node`.
+        tokio::spawn(async move { deploy::teardown_node(&db, &updated).await });
+    }
+
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SetNodeRolesRequest {
+    runs_server: bool,
+    runs_proxy: bool,
+}
+
+/// Flips `runs_server`/`runs_proxy` on an already-created node — Phase 5
+/// only let these be set at `create_node` time. Enforces the same
+/// exactly-one-server/exactly-one-proxy-per-Topology invariant
+/// `assign_node_topology` does, checked against whatever Topology this node
+/// is *currently* assigned to (a node with no Topology can't conflict with
+/// anything). Doesn't touch anything already deployed to this node — unlike
+/// reassigning away from a Topology, a role flip alone has no defined
+/// teardown target (which service would need to come down depends on
+/// exactly what changed), so this stays a plain DB update.
+pub(crate) async fn set_node_roles(
+    State(db): State<db::Db>,
+    Path(id): Path<String>,
+    Json(body): Json<SetNodeRolesRequest>,
+) -> impl IntoResponse {
+    let node = match db.nodes().get(&id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+
+    if let Some(topology_id) = &node.topology_id {
+        match conflicting_role(&db, topology_id, &id, body.runs_server, body.runs_proxy).await {
+            Ok(Some(role)) => {
+                return (
+                    StatusCode::CONFLICT,
+                    format!("this topology already has a {role} node assigned"),
+                )
+                    .into_response();
+            }
+            Ok(None) => {}
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
+    }
+
+    match db
+        .nodes()
+        .set_roles(&id, body.runs_server, body.runs_proxy)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

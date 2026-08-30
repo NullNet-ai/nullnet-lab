@@ -94,6 +94,13 @@ export type Topology = {
   deploy_log: string
   deploy_error: string | null
   deployed_at: number | null
+  /** `null` means "use `deploy::env_template`'s default" — see
+   * `UpdateTopologyRequest`. */
+  net_type: string | null
+  ingress_tcp_ports: string | null
+  ingress_udp_ports: string | null
+  egress_tcp_ports: string | null
+  egress_udp_ports: string | null
 }
 
 /** Body for `POST /api/topologies`. */
@@ -101,9 +108,26 @@ export type CreateTopologyRequest = {
   name: string
 }
 
+/** Body for `PATCH /api/topologies/{id}`. Every field optional — omitted
+ * means "leave unchanged". */
+export type UpdateTopologyRequest = {
+  name?: string
+  net_type?: string
+  ingress_tcp_ports?: string
+  ingress_udp_ports?: string
+  egress_tcp_ports?: string
+  egress_udp_ports?: string
+}
+
 /** Body for `POST /api/topologies/{id}/build`. */
 export type TriggerBuildRequest = {
   git_ref: string
+}
+
+/** Body for `PATCH /api/topologies/{id}/build` — points `current_build_id`
+ * at any existing **Success** build, independent of triggering a new one. */
+export type SetTopologyBuildRequest = {
+  build_id: string
 }
 
 export type Build = {
@@ -156,4 +180,11 @@ export type NodePowerAction = 'start' | 'stop' | 'restart'
 /** Body for `PATCH /api/nodes/{id}/topology`. `topology_id: null` unassigns. */
 export type AssignNodeRequest = {
   topology_id: string | null
+}
+
+/** Body for `PATCH /api/nodes/{id}/roles` — flips `runs_server`/`runs_proxy`
+ * on an already-created node. */
+export type SetNodeRolesRequest = {
+  runs_server: boolean
+  runs_proxy: boolean
 }

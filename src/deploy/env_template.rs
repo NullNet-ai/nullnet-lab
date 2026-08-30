@@ -6,13 +6,16 @@
 //! `nullnet-server` — proxy/client only need to know where the server is
 //! and where its CA lives, nothing else.
 
+use crate::db::models::Topology;
 use crate::db::secrets::TopologySecrets;
 
-/// Default allowlist covering the two known "you lose access" gotchas:
-/// losing SSH (22) the moment the client's default-deny firewall attaches,
-/// and Docker Swarm's manager/gossip/overlay ports (2377/7946/4789) going
-/// dark on a strict node. V1 default, not yet operator-configurable — see
-/// TODO.md's Phase 6 topology.
+/// V1 defaults, now operator-overridable per-Topology (Phase 7's
+/// `net_type`/`*_ports` columns) — these remain what a Topology gets until
+/// an operator sets an override. Covers the two known "you lose access"
+/// gotchas: losing SSH (22) the moment the client's default-deny firewall
+/// attaches, and Docker Swarm's manager/gossip/overlay ports (2377/7946/
+/// 4789) going dark on a strict node.
+const DEFAULT_NET_TYPE: &str = "VXLAN";
 const DEFAULT_INGRESS_TCP: &str = "22,2377";
 const DEFAULT_INGRESS_UDP: &str = "7946,4789";
 const DEFAULT_EGRESS_TCP: &str = "2377";
@@ -24,11 +27,36 @@ const DEFAULT_EGRESS_UDP: &str = "53,123,7946,4789";
 /// already be filled in by the caller (via `SecretRepository::
 /// ensure_admin_password` if it was ever `None`) — `auth/bootstrap.rs` has
 /// no "admin/admin" fallback, so an empty password here would leave the
-/// deployed server with zero usable accounts.
-pub(crate) fn render_server_env(secrets: &TopologySecrets, proxy_ip: &str) -> String {
+/// deployed server with zero usable accounts. `topology`'s `net_type`/
+/// `*_ports` columns are `None` until an operator overrides them (`PATCH
+/// /api/topologies/{id}`), in which case this falls back to the `DEFAULT_*`
+/// constants above — every Topology that predates Phase 7 keeps deploying
+/// exactly as before.
+pub(crate) fn render_server_env(
+    secrets: &TopologySecrets,
+    proxy_ip: &str,
+    topology: &Topology,
+) -> String {
     let admin_password = secrets.admin_password.as_deref().unwrap_or("");
+    let net_type = topology.net_type.as_deref().unwrap_or(DEFAULT_NET_TYPE);
+    let ingress_tcp = topology
+        .ingress_tcp_ports
+        .as_deref()
+        .unwrap_or(DEFAULT_INGRESS_TCP);
+    let ingress_udp = topology
+        .ingress_udp_ports
+        .as_deref()
+        .unwrap_or(DEFAULT_INGRESS_UDP);
+    let egress_tcp = topology
+        .egress_tcp_ports
+        .as_deref()
+        .unwrap_or(DEFAULT_EGRESS_TCP);
+    let egress_udp = topology
+        .egress_udp_ports
+        .as_deref()
+        .unwrap_or(DEFAULT_EGRESS_UDP);
     format!(
-        "NET_TYPE=VXLAN\n\
+        "NET_TYPE={net_type}\n\
          CERT_ENCRYPTION_KEY={cert}\n\
          JWT_SIGNING_KEY={jwt}\n\
          MFA_ENCRYPTION_KEY={mfa}\n\
@@ -45,10 +73,6 @@ pub(crate) fn render_server_env(secrets: &TopologySecrets, proxy_ip: &str) -> St
         jwt = secrets.jwt_signing_key,
         mfa = secrets.mfa_encryption_key,
         admin_user = secrets.admin_username,
-        ingress_tcp = DEFAULT_INGRESS_TCP,
-        ingress_udp = DEFAULT_INGRESS_UDP,
-        egress_tcp = DEFAULT_EGRESS_TCP,
-        egress_udp = DEFAULT_EGRESS_UDP,
     )
 }
 
@@ -90,15 +114,38 @@ mod tests {
         }
     }
 
+    /// No config overrides set — every field that's new since Phase 7 is
+    /// `None`, matching every Topology that predates it.
+    fn topology() -> Topology {
+        Topology {
+            id: "t1".to_string(),
+            name: "t1".to_string(),
+            current_build_id: None,
+            created_at: 0,
+            updated_at: 0,
+            deploy_status: None,
+            deploy_log: String::new(),
+            deploy_error: None,
+            deployed_at: None,
+            ca_cert_pem_enc: None,
+            net_type: None,
+            ingress_tcp_ports: None,
+            ingress_udp_ports: None,
+            egress_tcp_ports: None,
+            egress_udp_ports: None,
+        }
+    }
+
     #[test]
     fn server_env_carries_secrets_and_default_port_allowlist() {
-        let env = render_server_env(&secrets(), "10.0.0.5");
+        let env = render_server_env(&secrets(), "10.0.0.5", &topology());
         assert!(env.contains("JWT_SIGNING_KEY=jwt-key"));
         assert!(env.contains("MFA_ENCRYPTION_KEY=mfa-key"));
         assert!(env.contains("CERT_ENCRYPTION_KEY=cert-key"));
         assert!(env.contains("ADMIN_BOOTSTRAP_USERNAME=admin"));
         assert!(env.contains("ADMIN_BOOTSTRAP_PASSWORD=hunter2"));
         assert!(env.contains("PROXY_IP=10.0.0.5"));
+        assert!(env.contains("NET_TYPE=VXLAN"));
         // The two known "you lose access" gotchas: SSH, and Docker Swarm's
         // manager/gossip/overlay ports.
         assert!(env.contains("INGRESS_ALLOW_TCP_PORTS=22,2377"));
@@ -109,11 +156,27 @@ mod tests {
     fn server_env_never_ships_with_a_blank_admin_password() {
         let mut s = secrets();
         s.admin_password = None;
-        let env = render_server_env(&s, "10.0.0.5");
+        let env = render_server_env(&s, "10.0.0.5", &topology());
         // Caller is responsible for calling `ensure_admin_password` first —
         // this just documents what happens if that's ever skipped, so a
         // regression here is visible rather than a silent empty value.
         assert!(env.contains("ADMIN_BOOTSTRAP_PASSWORD=\n"));
+    }
+
+    #[test]
+    fn server_env_uses_per_topology_overrides_when_set() {
+        let mut t = topology();
+        t.net_type = Some("BRIDGE".to_string());
+        t.ingress_tcp_ports = Some("22".to_string());
+        t.ingress_udp_ports = Some("".to_string());
+        t.egress_tcp_ports = Some("443".to_string());
+        t.egress_udp_ports = Some("53".to_string());
+        let env = render_server_env(&secrets(), "10.0.0.5", &t);
+        assert!(env.contains("NET_TYPE=BRIDGE"));
+        assert!(env.contains("INGRESS_ALLOW_TCP_PORTS=22\n"));
+        assert!(env.contains("INGRESS_ALLOW_UDP_PORTS=\n"));
+        assert!(env.contains("EGRESS_ALLOW_TCP_PORTS=443\n"));
+        assert!(env.contains("EGRESS_ALLOW_UDP_PORTS=53\n"));
     }
 
     #[test]

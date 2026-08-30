@@ -96,6 +96,14 @@ pub(crate) struct Topology {
     /// once and cached here (encrypted) so a redeploy doesn't need to
     /// re-fetch it — nullnet-lab never generates this itself.
     pub(crate) ca_cert_pem_enc: Option<String>,
+    /// Per-Topology overrides for `deploy::env_template`'s otherwise-hardcoded
+    /// `NET_TYPE`/port-allowlist defaults — `None` means "use the default",
+    /// not "deploy with nothing set".
+    pub(crate) net_type: Option<String>,
+    pub(crate) ingress_tcp_ports: Option<String>,
+    pub(crate) ingress_udp_ports: Option<String>,
+    pub(crate) egress_tcp_ports: Option<String>,
+    pub(crate) egress_udp_ports: Option<String>,
 }
 
 #[derive(Insertable, Debug, Clone)]
@@ -106,6 +114,24 @@ pub(crate) struct NewTopology<'a> {
     pub(crate) name: &'a str,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
+}
+
+/// Partial update: every field is `Option`, and diesel's `AsChangeset` skips
+/// any column whose field is `None` — callers only pass what changed. Used
+/// by `PATCH /api/topologies/{id}` for both the rename and config-override
+/// bullets of Phase 7 (both are "edit some fields on this Topology", no
+/// reason to split them into two endpoints/changesets).
+#[derive(AsChangeset, Debug, Clone, Default)]
+#[diesel(table_name = topologies)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct TopologyUpdate<'a> {
+    pub(crate) name: Option<&'a str>,
+    pub(crate) net_type: Option<&'a str>,
+    pub(crate) ingress_tcp_ports: Option<&'a str>,
+    pub(crate) ingress_udp_ports: Option<&'a str>,
+    pub(crate) egress_tcp_ports: Option<&'a str>,
+    pub(crate) egress_udp_ports: Option<&'a str>,
+    pub(crate) updated_at: Option<i64>,
 }
 
 #[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
@@ -162,6 +188,12 @@ pub(crate) struct NodeUpdate<'a> {
     pub(crate) ssh_private_key_enc: Option<&'a str>,
     pub(crate) log: Option<&'a str>,
     pub(crate) error_message: Option<&'a str>,
+    /// Only `NodeRepository::set_roles` ever constructs a `NodeUpdate` with
+    /// these populated, and it always sets both together — same "`None`
+    /// means don't touch this column" convention as every other field
+    /// here, just with `bool` instead of `&str`.
+    pub(crate) runs_server: Option<bool>,
+    pub(crate) runs_proxy: Option<bool>,
 }
 
 #[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
