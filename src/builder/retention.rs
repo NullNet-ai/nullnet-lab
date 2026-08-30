@@ -132,7 +132,11 @@ mod tests {
 
         assert!(db.builds().get(&build.id).await.unwrap().is_none());
         assert_eq!(
-            db.build_steps().list_for_build(&build.id).await.unwrap().len(),
+            db.build_steps()
+                .list_for_build(&build.id)
+                .await
+                .unwrap()
+                .len(),
             0
         );
     }
@@ -218,7 +222,13 @@ mod tests {
         let db = test_db().await;
         let build = db.builds().create("main").await.unwrap();
         db.builds()
-            .set_status(&build.id, BuildStatus::Success, Some("deadbeef"), None, None)
+            .set_status(
+                &build.id,
+                BuildStatus::Success,
+                Some("deadbeef"),
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert!(!is_in_use(&db, &build.id).await.unwrap());
@@ -261,13 +271,7 @@ mod tests {
             .await
             .unwrap();
         db.builds()
-            .set_status(
-                &builds[1].id,
-                BuildStatus::Building,
-                None,
-                None,
-                None,
-            )
+            .set_status(&builds[1].id, BuildStatus::Building, None, None, None)
             .await
             .unwrap();
 
@@ -284,9 +288,18 @@ mod tests {
 
         // builds[2] is the only one old enough to prune and neither
         // active nor protected.
-        assert!(!remaining.contains(&builds[2].id), "unprotected old build should be pruned");
-        assert!(remaining.contains(&builds[0].id), "in-use build must survive");
-        assert!(remaining.contains(&builds[1].id), "active build must survive");
+        assert!(
+            !remaining.contains(&builds[2].id),
+            "unprotected old build should be pruned"
+        );
+        assert!(
+            remaining.contains(&builds[0].id),
+            "in-use build must survive"
+        );
+        assert!(
+            remaining.contains(&builds[1].id),
+            "active build must survive"
+        );
         assert!(remaining.contains(&builds[3].id), "within the cap");
         assert!(remaining.contains(&builds[4].id), "within the cap");
     }

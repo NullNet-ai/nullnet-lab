@@ -9,6 +9,7 @@ export const API = {
   builds: '/api/builds',
   gitRefs: '/api/git-refs',
   nodes: '/api/nodes',
+  checkReachability: '/api/nodes/check-reachability',
 } as const
 
 /**

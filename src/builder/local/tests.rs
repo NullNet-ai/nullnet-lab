@@ -183,10 +183,26 @@ async fn run_pending_step_transitions_from_pending_and_a_step_never_run_stays_pe
     let source = init_source_repo();
     let workspace = temp_dir("run-step-workspace");
 
-    let clone_step = db.build_steps().create_pending(&build.id, 0, "clone/fetch checkout").await.unwrap();
-    let resolve_step = db.build_steps().create_pending(&build.id, 1, "resolve git ref 'main'").await.unwrap();
-    let fail_step = db.build_steps().create_pending(&build.id, 2, "resolve git ref 'does-not-exist'").await.unwrap();
-    let _never_run_step = db.build_steps().create_pending(&build.id, 3, "package artifact").await.unwrap();
+    let clone_step = db
+        .build_steps()
+        .create_pending(&build.id, 0, "clone/fetch checkout")
+        .await
+        .unwrap();
+    let resolve_step = db
+        .build_steps()
+        .create_pending(&build.id, 1, "resolve git ref 'main'")
+        .await
+        .unwrap();
+    let fail_step = db
+        .build_steps()
+        .create_pending(&build.id, 2, "resolve git ref 'does-not-exist'")
+        .await
+        .unwrap();
+    let _never_run_step = db
+        .build_steps()
+        .create_pending(&build.id, 3, "package artifact")
+        .await
+        .unwrap();
     assert_eq!(clone_step.status, "pending");
     assert!(clone_step.started_at.is_none());
 
@@ -264,8 +280,12 @@ fn recognizes_the_stale_nightly_toolchain_rename_failure_and_nothing_else() {
         info: removing previous version of component 'cargo'\n\
         info: rolling back changes\n\
         error: could not rename 'component' file from '/usr/local/rustup/toolchains/nightly-x86_64-unknown-linux-gnu/etc/bash_completion.d' to '/usr/local/rustup/tmp/uswgyqtknt4nk0gi_dir/bk': Invalid cross-device link (os error 18): Invalid cross-device link (os error 18)";
-    assert!(super::is_stale_nightly_toolchain_rename_failure(real_failure));
+    assert!(super::is_stale_nightly_toolchain_rename_failure(
+        real_failure
+    ));
 
     let real_compile_error = "error[E0308]: mismatched types\n --> server/src/tls.rs:214:9\ncargo build -p nullnet-server --release failed";
-    assert!(!super::is_stale_nightly_toolchain_rename_failure(real_compile_error));
+    assert!(!super::is_stale_nightly_toolchain_rename_failure(
+        real_compile_error
+    ));
 }

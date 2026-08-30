@@ -53,13 +53,41 @@ testable before moving to the next.
 - [x] `deploy::run` lands prebuilt binaries + `.service` units over SSH (no on-node compile); added build-trigger endpoint and admin-bootstrap credentials.
 - [x] Deploy server first, fetch its self-generated CA, push to every node before starting proxy/client.
 - [x] Start each node's services via `systemctl enable --now`; deploy status/log tracked per Topology.
+- [x] Every deploy wipes each node clean first (`deploy::clean_node`: stop/
+      disable every nullnet-{server,proxy,client} unit, remove the unit
+      files, `rm -rf /root/nullnet`) instead of layering onto whatever an
+      earlier attempt (or a since-changed role) left behind — fixes
+      `scp: dest open ...: Failure` (`ETXTBSY`) overwriting a binary whose
+      old service was still running. Shares its cleanup command with
+      `teardown_node`, which uses the same wipe when a node leaves its
+      Topology instead.
+- [x] Optional "wipe database" on deploy (`POST /api/topologies/{id}/deploy`
+      `{ wipe_database: bool }`, a checkbox on `DeployTopologyButton`,
+      default unchecked/preserve) — nullnet-server's own database
+      (`/var/nullnet/data`) sits outside the binary/service wipe every
+      deploy already does, so it survives a redeploy unless this is
+      explicitly checked for a genuinely from-scratch deploy.
 - [x] Live-verified full pipeline against the real Proxmox box: provision → build → deploy all succeeded (control/Swarm port reachability from outside the lab network not yet confirmed).
 - [x] Renamed `Entry` → `Topology` everywhere (DB, API, Rust, UI).
+- [x] Pairwise node reachability check (`deploy::reachability`, `POST
+      /api/nodes/check-reachability`) — SSHes into each candidate node and
+      probes a raw TCP connection to every other one's IP on port 22, since
+      a node being individually up says nothing about whether the group can
+      actually reach each other (a backend firewall rule, wrong VLAN, ...).
+      Backs the topology-creation wizard's reachability step (Phase 8).
 
 ## Phase 7 — Topology & node lifecycle mutability
 - [x] Node role editing after creation (`PATCH /api/nodes/{id}/roles`).
 - [x] Enforce exactly one `runs_server` + one `runs_proxy` per Topology at
       assignment/role-edit time, not only inside `deploy::run`.
+- [x] Roles belong to the Topology, not the node: a node is created role-
+      less (no more role picker in `AddNodeForm`/`CreateNodeRequest`),
+      `assign_topology` resets `runs_server`/`runs_proxy` back to `false`
+      the moment a node actually moves to a different Topology (or the
+      pool) so a role never silently carries over, and `set_node_roles`
+      now refuses (`409`) on a node with no Topology at all. Role editing
+      only appears on Topology-scoped surfaces (`TopologyNodesPanel`, the
+      wizard's role step) — the plain Nodes tab shows it read-only.
 - [x] `deploy::teardown_node`: best-effort SSH cleanup (stop services, remove
       unit files, wipe `/root/nullnet`), wired into node reassignment and
       Topology delete. Not yet live-verified against the real Proxmox box.
@@ -99,6 +127,12 @@ it again immediately after.
 - [ ] Live status wired in once Phase 10 (Status & verification surface, née
       Phase 8) lands: reachability, control-channel TLS handshake state,
       `/api/graph/{stack}`.
+- [x] Topology creation is a guided wizard (`TopologyWizard`, replacing the
+      old bare name-only `AddTopologyForm`): pick already-provisioned nodes
+      → verify they can reach each other → assign roles (plain/server/
+      proxy/both) → build & deploy — same underlying endpoints as
+      `TopologyDetailPage`, just walked in the order each step actually
+      depends on the last.
 
 ## Phase 9 — Idempotent redeploy
 - [ ] Convergence logic: redeploying an existing Topology diffs current vs. target build/config, applies only necessary changes/restarts.

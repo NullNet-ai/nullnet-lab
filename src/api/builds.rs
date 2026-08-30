@@ -83,7 +83,10 @@ pub(crate) async fn list_builds(State(db): State<db::Db>) -> impl IntoResponse {
     )
 }
 
-pub(crate) async fn get_build(State(db): State<db::Db>, Path(id): Path<String>) -> impl IntoResponse {
+pub(crate) async fn get_build(
+    State(db): State<db::Db>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
     let build = match db.builds().get(&id).await {
         Ok(Some(b)) => b,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
@@ -110,14 +113,21 @@ pub(crate) async fn get_build(State(db): State<db::Db>, Path(id): Path<String>) 
 /// Topology first. Also backs the automatic retention sweep
 /// (`builder::retention::prune_old_builds`), which applies the same two
 /// guards itself before ever calling `delete_build`.
-pub(crate) async fn delete_build(State(db): State<db::Db>, Path(id): Path<String>) -> impl IntoResponse {
+pub(crate) async fn delete_build(
+    State(db): State<db::Db>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
     let build = match db.builds().get(&id).await {
         Ok(Some(b)) => b,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     if builder::retention::is_active(&build.status) {
-        return (StatusCode::CONFLICT, "this build is still queued or running").into_response();
+        return (
+            StatusCode::CONFLICT,
+            "this build is still queued or running",
+        )
+            .into_response();
     }
     match builder::retention::is_in_use(&db, &id).await {
         Ok(true) => {

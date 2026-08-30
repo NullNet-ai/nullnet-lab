@@ -137,6 +137,14 @@ export type SetTopologyBuildRequest = {
   build_id: string
 }
 
+/** Body for `POST /api/topologies/{id}/deploy`. `wipe_database` defaults to
+ * `false` (preserve) when omitted — nullnet-server's database sits outside
+ * the wipe every deploy already does to each node's binaries/services, so
+ * it survives a redeploy unless this is explicitly set. */
+export type TriggerDeployRequest = {
+  wipe_database: boolean
+}
+
 /** `GET /api/builds` row — deliberately just enough for a Jenkins-style
  * list (status, ref, commit, age): no log/error text, so the list stays
  * scannable at a glance. See `BuildDetail` for everything else. */
@@ -189,9 +197,13 @@ export type GitRefs = {
 
 /** `topology_id` is `null` until assigned — a node is a resource pooled on a
  * backend first, not owned by a Topology from creation. `runs_server`/
- * `runs_proxy` are independent, not mutually exclusive (a node can run
- * both); every node also always runs nullnet-client, which is universal
- * and isn't its own field. */
+ * `runs_proxy` are a *Topology's* decision about this node, not the node's
+ * own — always `false` on a freshly created or freshly (re)assigned node,
+ * only ever set afterward via `SetNodeRolesRequest`, and reset back to
+ * `false` the moment it leaves for a different Topology (or the pool).
+ * Independent, not mutually exclusive (a node can run both); every node
+ * also always runs nullnet-client, which is universal and isn't its own
+ * field. */
 export type Node = {
   id: string
   backend_id: string
@@ -210,13 +222,13 @@ export type Node = {
 }
 
 /** Body for `POST /api/nodes`. `topology_id` is optional — leave it out to add
- * the node to the backend's pool unassigned. */
+ * the node to the backend's pool unassigned. Always created role-less — a
+ * role is a Topology's decision about one of its own nodes (see
+ * `SetNodeRolesRequest`), never a property picked at node-creation time. */
 export type CreateNodeRequest = {
   topology_id?: string
   backend_id: string
   name: string
-  runs_server: boolean
-  runs_proxy: boolean
 }
 
 /** Body for `POST /api/nodes/{id}/power`. */
@@ -232,4 +244,25 @@ export type AssignNodeRequest = {
 export type SetNodeRolesRequest = {
   runs_server: boolean
   runs_proxy: boolean
+}
+
+/** Body for `POST /api/nodes/check-reachability`. */
+export type CheckReachabilityRequest = {
+  node_ids: string[]
+}
+
+/** One directed check from `check-reachability` — could `from_node_id`
+ * reach `to_node_id`'s IP. `error` is set both for a probe that couldn't
+ * even run (no IP/SSH key yet, SSH itself failed) and, with a generic
+ * reason, for one that ran and found the connection refused/timed out —
+ * `ok` alone is enough to render either as a pass/fail badge. */
+export type ReachabilityPair = {
+  from_node_id: string
+  to_node_id: string
+  ok: boolean
+  error: string | null
+}
+
+export type CheckReachabilityResponse = {
+  pairs: ReachabilityPair[]
 }

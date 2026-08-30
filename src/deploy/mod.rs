@@ -8,6 +8,7 @@
 //! never touches `backend::Backend` at all.
 
 pub(crate) mod env_template;
+pub(crate) mod reachability;
 pub(crate) mod ssh;
 
 use std::path::Path;
@@ -25,8 +26,11 @@ const CA_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Runs a full deploy for `topology_id` — the sole topology point `api::topologies`'
 /// deploy-trigger job calls. Always finalizes `topologies().finish_deploy`
 /// with the right status/error before returning, whichever way it ends.
-pub(crate) async fn run(db: &Db, topology_id: &str) -> anyhow::Result<()> {
-    let result = run_inner(db, topology_id).await;
+/// `wipe_database` additionally removes nullnet-server's own database
+/// before redeploying it — see `clean_node`'s doc comment for why that's
+/// opt-in rather than part of the wipe every deploy already does.
+pub(crate) async fn run(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::Result<()> {
+    let result = run_inner(db, topology_id, wipe_database).await;
     match &result {
         Ok(()) => {
             log(db, topology_id, "deploy finished successfully").await;
@@ -50,10 +54,29 @@ async fn log(db: &Db, topology_id: &str, line: &str) {
     let _ = db.topologies().append_deploy_log(topology_id, line).await;
 }
 
-async fn run_inner(db: &Db, topology_id: &str) -> anyhow::Result<()> {
+async fn run_inner(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::Result<()> {
     log(db, topology_id, "validating topology").await;
     let nodes = db.nodes().list_by_topology(topology_id).await?;
     let (server_node, proxy_node) = validate_topology(&nodes)?;
+
+    log(
+        db,
+        topology_id,
+        "cleaning up any previous deployment on each node",
+    )
+    .await;
+    for node in &nodes {
+        let ip = node
+            .ip
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("node '{}' has no IP yet", node.name))?;
+        let key = node_key(db, node).await?;
+        clean_node(ip, key.path()).await?;
+        if wipe_database && node.id == server_node.id {
+            log(db, topology_id, "wiping nullnet-server's database").await;
+            ssh::exec(ip, key.path(), "rm -rf /var/nullnet/data").await?;
+        }
+    }
 
     log(db, topology_id, "resolving the topology's build").await;
     let topology = db
@@ -141,6 +164,13 @@ async fn run_inner(db: &Db, topology_id: &str) -> anyhow::Result<()> {
         let key_path = own_key.as_ref().map_or(server_key.path(), |k| k.path());
 
         log(db, topology_id, &format!("pushing the CA to {}", node.name)).await;
+        // `/root/nullnet` itself is normally only created as a side effect
+        // of `deploy_role`'s own `mkdir -p` — fine for the server node
+        // (already deployed to, earlier, above), but every other node here
+        // hasn't had anything land on it yet at this point in the loop, so
+        // writing straight into a directory that doesn't exist yet failed
+        // outright ("No such file or directory"). Idempotent either way.
+        ssh::exec(ip, key_path, "mkdir -p /root/nullnet").await?;
         ssh::write_remote_file(ip, key_path, "/root/nullnet/ca-cert.pem", &ca_cert_pem).await?;
 
         if node.runs_proxy {
@@ -167,7 +197,7 @@ async fn run_inner(db: &Db, topology_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn node_key(db: &Db, node: &Node) -> anyhow::Result<TempKeyFile> {
+pub(crate) async fn node_key(db: &Db, node: &Node) -> anyhow::Result<TempKeyFile> {
     let private_key = db
         .nodes()
         .ssh_private_key(&node.id)
@@ -176,10 +206,40 @@ async fn node_key(db: &Db, node: &Node) -> anyhow::Result<TempKeyFile> {
     TempKeyFile::write(&private_key).await
 }
 
-/// Best-effort reverse of `deploy_role` — stops and removes every
-/// nullnet-{server,proxy,client} artifact a deploy ever landed on this node,
-/// so moving it to another Topology (or back to the pool) doesn't leave
-/// stale services/`.env`/CA sitting on disk. Called from
+/// Stops every nullnet-{server,proxy,client} unit, removes the unit files,
+/// and removes `/root/nullnet` outright — the full wipe both `clean_node`
+/// (before a fresh deploy) and `teardown_node` (a node leaving its
+/// Topology) need. Safe to run on a node that's never had anything deployed
+/// to it at all: `disable --now` on units that don't exist just reports so
+/// on stderr (swallowed by the `2>/dev/null`), and `rm -f`/`rm -rf` on paths
+/// that don't exist are already no-ops — the command's own exit status is
+/// always that of the final `rm -rf`, regardless of what the earlier ones
+/// individually reported (`;`, not `&&`, joins them).
+const CLEAN_NODE_CMD: &str = "systemctl disable --now nullnet-server nullnet-proxy nullnet-client 2>/dev/null; \
+     rm -f /etc/systemd/system/nullnet-server.service \
+           /etc/systemd/system/nullnet-proxy.service \
+           /etc/systemd/system/nullnet-client.service; \
+     systemctl daemon-reload; \
+     rm -rf /root/nullnet";
+
+/// Wipes any previous deploy off this node before landing a fresh one, so
+/// every deploy starts from a clean slate instead of layering new binaries/
+/// services on top of whatever an earlier (possibly partial, possibly for a
+/// different role mix) attempt left behind. This is more than tidiness:
+/// overwriting a role's binary while its old service is still running from
+/// a previous attempt fails outright (`ETXTBSY` — the kernel refuses to
+/// open a currently-executing file for writing), and a node whose role
+/// changed between deploys (was proxy+client, now just client) would
+/// otherwise keep the stale proxy running forever, since nothing else would
+/// ever tell it to stop.
+async fn clean_node(ip: &str, key_path: &Path) -> anyhow::Result<()> {
+    ssh::exec(ip, key_path, CLEAN_NODE_CMD).await?;
+    Ok(())
+}
+
+/// Best-effort reverse of `deploy_role` — same wipe `clean_node` does, but
+/// for a node leaving its Topology (moving to another one, or back to the
+/// pool) rather than one about to receive a fresh deploy. Called from
 /// `api::nodes::assign_node_topology` whenever `topology_id` changes away
 /// from a Topology that has ever deployed successfully.
 ///
@@ -203,13 +263,7 @@ pub(crate) async fn teardown_node(db: &Db, node: &Node) {
             return;
         }
     };
-    let cmd = "systemctl disable --now nullnet-server nullnet-proxy nullnet-client 2>/dev/null; \
-               rm -f /etc/systemd/system/nullnet-server.service \
-                     /etc/systemd/system/nullnet-proxy.service \
-                     /etc/systemd/system/nullnet-client.service; \
-               systemctl daemon-reload; \
-               rm -rf /root/nullnet";
-    match ssh::exec(ip, key.path(), cmd).await {
+    match ssh::exec(ip, key.path(), CLEAN_NODE_CMD).await {
         Ok(_) => {
             let _ = db
                 .nodes()

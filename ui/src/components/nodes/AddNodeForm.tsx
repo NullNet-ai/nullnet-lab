@@ -7,13 +7,7 @@ type Props = {
   saving: boolean
   error: string | null
   onCancel: () => void
-  onSave: (fields: {
-    topologyId: string
-    backendId: string
-    name: string
-    runsServer: boolean
-    runsProxy: boolean
-  }) => void
+  onSave: (fields: { topologyId: string; backendId: string; name: string }) => void
 }
 
 /** Clones a node off the chosen backend's golden template. The backend
@@ -23,15 +17,13 @@ type Props = {
  *
  * Topology is optional: a node is a resource pooled on a backend first, not
  * owned by a Topology from creation — leaving it unset adds the node to the
- * pool `idle`. Server/proxy are independent checkboxes, not a single role
- * pick — a node can run both at once; every node also always runs
- * nullnet-client, which is implied and not a choice here. */
+ * pool `idle`. No role picker here — a node is a plain building block at
+ * creation, always role-less; which role (if any) it plays is a decision
+ * its Topology makes afterward, from that Topology's own page. */
 export function AddNodeForm({ topologies, backends, saving, error, onCancel, onSave }: Props) {
   const [topologyId, setTopologyId] = useState('')
   const [backendId, setBackendId] = useState('')
   const [name, setName] = useState('')
-  const [runsServer, setRunsServer] = useState(false)
-  const [runsProxy, setRunsProxy] = useState(false)
 
   const canSave = backendId && name.trim() && !saving
 
@@ -40,7 +32,7 @@ export function AddNodeForm({ topologies, backends, saving, error, onCancel, onS
       className="space-y-3"
       onSubmit={(e) => {
         e.preventDefault()
-        if (canSave) onSave({ topologyId, backendId, name, runsServer, runsProxy })
+        if (canSave) onSave({ topologyId, backendId, name })
       }}
     >
       <label className="block">
@@ -86,29 +78,6 @@ export function AddNodeForm({ topologies, backends, saving, error, onCancel, onS
           className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 placeholder:text-slate-600 focus:border-slate-500 focus:outline-none"
         />
       </label>
-
-      <div>
-        <span className="mb-1 block text-sm text-slate-400">roles</span>
-        <div className="flex items-center gap-4 text-slate-200">
-          <label className="flex items-center gap-1.5">
-            <input
-              type="checkbox"
-              checked={runsServer}
-              onChange={(e) => setRunsServer(e.target.checked)}
-            />
-            server
-          </label>
-          <label className="flex items-center gap-1.5">
-            <input
-              type="checkbox"
-              checked={runsProxy}
-              onChange={(e) => setRunsProxy(e.target.checked)}
-            />
-            proxy
-          </label>
-          <span className="text-slate-500">+ client (always)</span>
-        </div>
-      </div>
 
       <div className="flex gap-2 pt-1">
         <button

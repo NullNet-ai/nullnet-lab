@@ -99,12 +99,14 @@ async fn topology_build_and_node_relationships() {
 
     let node = db
         .nodes()
-        .create(&backend.id, Some(&topology.id), "server-1", true, false)
+        .create(&backend.id, Some(&topology.id), "server-1")
         .await
         .unwrap();
     assert_eq!(node.status, "preparing");
-    assert!(node.runs_server);
-    assert!(!node.runs_proxy);
+    // Created role-less — a role is the topology's decision, made
+    // afterward via `set_roles`, never the node's own at creation time.
+    assert!(!node.runs_server && !node.runs_proxy);
+    db.nodes().set_roles(&node.id, true, false).await.unwrap();
 
     // Occupied, not Idle — computed from `topology_id` being set, per
     // `active_status_for`, not tracked as a separate flag.
@@ -150,7 +152,7 @@ async fn backend_node_count_reflects_reality_for_delete_guard() {
 
     let node = db
         .nodes()
-        .create(&backend.id, Some(&topology.id), "server-1", true, false)
+        .create(&backend.id, Some(&topology.id), "server-1")
         .await
         .unwrap();
     assert_eq!(db.nodes().count_by_backend(&backend.id).await.unwrap(), 1);
@@ -371,7 +373,7 @@ async fn assign_topology_recomputes_status_only_when_up() {
     // make a not-yet-up node look "occupied and healthy".
     let node = db
         .nodes()
-        .create(&backend.id, None, "node-1", true, false)
+        .create(&backend.id, None, "node-1")
         .await
         .unwrap();
     assert_eq!(node.status, "preparing");
@@ -400,6 +402,67 @@ async fn assign_topology_recomputes_status_only_when_up() {
     let node = db.nodes().assign_topology(&node.id, None).await.unwrap();
     assert_eq!(node.topology_id, None);
     assert_eq!(node.status, "idle");
+}
+
+#[tokio::test]
+async fn moving_a_node_to_a_different_topology_resets_its_role() {
+    // A role belongs to whichever Topology decided it — it must never
+    // silently carry over into the next Topology a node joins, or into the
+    // pool it's unassigned back into.
+    let db = temp_db().await;
+    let backend = db
+        .backends()
+        .create("pve", "proxmox", "https://pve.local", "tok", "{}")
+        .await
+        .unwrap();
+    let topology_a = db.topologies().create("topology-a").await.unwrap();
+    let topology_b = db.topologies().create("topology-b").await.unwrap();
+
+    let node = db
+        .nodes()
+        .create(&backend.id, Some(&topology_a.id), "node-1")
+        .await
+        .unwrap();
+    db.nodes().set_roles(&node.id, true, true).await.unwrap();
+    let node = db.nodes().get(&node.id).await.unwrap().unwrap();
+    assert!(node.runs_server && node.runs_proxy);
+
+    let node = db
+        .nodes()
+        .assign_topology(&node.id, Some(&topology_b.id))
+        .await
+        .unwrap();
+    assert!(!node.runs_server && !node.runs_proxy);
+
+    db.nodes().set_roles(&node.id, true, false).await.unwrap();
+    let node = db.nodes().assign_topology(&node.id, None).await.unwrap();
+    assert!(!node.runs_server && !node.runs_proxy);
+}
+
+#[tokio::test]
+async fn reassigning_to_the_same_topology_leaves_its_role_alone() {
+    // Not a real move — a `PATCH` that just repeats the current
+    // `topology_id` must not wipe out a role the topology already picked.
+    let db = temp_db().await;
+    let backend = db
+        .backends()
+        .create("pve", "proxmox", "https://pve.local", "tok", "{}")
+        .await
+        .unwrap();
+    let topology = db.topologies().create("topology-a").await.unwrap();
+    let node = db
+        .nodes()
+        .create(&backend.id, Some(&topology.id), "node-1")
+        .await
+        .unwrap();
+    db.nodes().set_roles(&node.id, true, false).await.unwrap();
+
+    let node = db
+        .nodes()
+        .assign_topology(&node.id, Some(&topology.id))
+        .await
+        .unwrap();
+    assert!(node.runs_server && !node.runs_proxy);
 }
 
 #[tokio::test]
@@ -473,7 +536,13 @@ async fn topology_deploy_lifecycle_tracks_status_log_and_ca_cert() {
 async fn build_steps_are_created_pending_start_independently_and_finish_independently() {
     let db = temp_db().await;
     let build = db.builds().create("main").await.unwrap();
-    assert!(db.build_steps().list_for_build(&build.id).await.unwrap().is_empty());
+    assert!(
+        db.build_steps()
+            .list_for_build(&build.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let clone_step = db
         .build_steps()
@@ -495,7 +564,11 @@ async fn build_steps_are_created_pending_start_independently_and_finish_independ
     // drive the build row themselves.
     db.build_steps().start(&clone_step.id).await.unwrap();
     db.build_steps()
-        .finish(&clone_step.id, super::enums::BuildStepStatus::Success, "cloned")
+        .finish(
+            &clone_step.id,
+            super::enums::BuildStepStatus::Success,
+            "cloned",
+        )
         .await
         .unwrap();
 
@@ -514,7 +587,11 @@ async fn build_steps_are_created_pending_start_independently_and_finish_independ
 
     db.build_steps().start(&checkout_step.id).await.unwrap();
     db.build_steps()
-        .finish(&checkout_step.id, super::enums::BuildStepStatus::Failed, "no such ref")
+        .finish(
+            &checkout_step.id,
+            super::enums::BuildStepStatus::Failed,
+            "no such ref",
+        )
         .await
         .unwrap();
     let steps = db.build_steps().list_for_build(&build.id).await.unwrap();
@@ -575,7 +652,7 @@ async fn set_roles_flips_both_flags_independently_of_topology_assignment() {
         .unwrap();
     let node = db
         .nodes()
-        .create(&backend.id, None, "node-1", false, false)
+        .create(&backend.id, None, "node-1")
         .await
         .unwrap();
     assert!(!node.runs_server && !node.runs_proxy);
