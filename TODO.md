@@ -53,60 +53,21 @@ testable before moving to the next.
 - [x] Renamed `Entry` → `Topology` everywhere (DB, API, Rust, UI).
 
 ## Phase 7 — Topology & node lifecycle mutability
-
-A deployed Topology is a dead end today: `TopologiesSection.tsx` shows a
-`TriggerBuildForm` only until `current_build_id` is first set, then that cell
-is just inert text forever — no way to pick a different existing build, no
-rename/delete, and node membership is only editable one node at a time from
-`NodesSection`'s own dropdown, never from the Topology itself. Node roles
-(`runs_server`/`runs_proxy`) are likewise write-once, fixed at `create_node`
-time. And unassigning a node that was actually deployed to
-(`assign_node_topology` → `db::nodes::assign_topology`) only flips DB state —
-it never touches what's still running on the box, so a node moved to another
-Topology (or back to the pool) keeps its old nullnet-{server,proxy,client}
-services, `.env`, and CA sitting on disk.
-
-- [x] Node role editing after creation: extend node update so `runs_server`/
-      `runs_proxy` can flip on an already-created node, not just at
-      `create_node` time.
+- [x] Node role editing after creation (`PATCH /api/nodes/{id}/roles`).
 - [x] Enforce exactly one `runs_server` + one `runs_proxy` per Topology at
-      assignment/role-edit time (`assign_node_topology`, the new role-edit
-      path), not only inside `deploy::run`'s `validate_topology` — closes the
-      matching Standing open item below.
-- [x] `deploy::teardown_node` (mirrors `deploy_role` in reverse): SSH in and
-      `systemctl disable --now nullnet-{server,proxy,client}`, remove the
-      `/etc/systemd/system/nullnet-*.service` units and `/root/nullnet`.
-      Best-effort/logged, never blocks the caller — the node may already be
-      unreachable. Wired into `assign_node_topology` whenever `topology_id`
-      actually changes away from a Topology that has ever deployed
-      successfully (`deployed_at` set), and into `delete_topology` for every
-      node still assigned when a deployed Topology is deleted. `delete_node`
-      needs no change here — it already destroys the whole VM via the
-      backend, which wipes everything by itself. Not yet live-verified
-      against the real Proxmox box (unit-tested/compiled only).
-- [x] Topology rename: `PATCH /api/topologies/{id}`.
-- [x] Per-Topology config overrides for the port-allowlist/`NET_TYPE` values
-      currently hardcoded as constants in `env_template.rs` — new nullable
-      columns, `render_server_env` falls back to today's defaults when unset.
-      Closes the matching Standing open item below.
-- [x] Topology delete: `DELETE /api/topologies/{id}` — refuses while a deploy
-      is in flight (same shape as `delete_backend`'s golden-template-job
-      guard); its nodes free back to the pool via the existing
-      `ON DELETE SET NULL` FK, each first run through the teardown step above.
-- [x] Build (re)selection independent of triggering a new build:
-      `PATCH /api/topologies/{id}/build` `{build_id}`, sets `current_build_id`
-      to any existing **Success** build. `db::topologies::set_current_build`
-      already exists (today only called by the build queue worker on its own
-      completion) — this just needs an API handler plus a "must be Success"
-      check. This is what actually unblocks "deploy a different build":
-      `trigger_deploy` already deploys whatever `current_build_id` currently
-      points at, it just had no way to be pointed anywhere but the one build
-      that happened to finish most recently.
-- [x] Wire all of the above into the *current* UI as plain controls (dropdown
-      of past successful builds, rename/delete buttons, an "assign
-      node"/"remove from topology" control on the Topology row) — just enough
-      to exercise the new endpoints by hand. Phase 8 replaces the look of
-      this, not the endpoints underneath it.
+      assignment/role-edit time, not only inside `deploy::run`.
+- [x] `deploy::teardown_node`: best-effort SSH cleanup (stop services, remove
+      unit files, wipe `/root/nullnet`), wired into node reassignment and
+      Topology delete. Not yet live-verified against the real Proxmox box.
+- [x] Topology rename + per-Topology `NET_TYPE`/port-allowlist config
+      overrides (`PATCH /api/topologies/{id}`).
+- [x] Topology delete (`DELETE /api/topologies/{id}`), refusing while a
+      deploy is in flight.
+- [x] Build reselection independent of triggering a new build
+      (`PATCH /api/topologies/{id}/build`) — unblocks "deploy a different
+      build".
+- [x] Wired all of the above into the *current* UI as plain controls; Phase 8
+      replaces the look of this, not the endpoints underneath it.
 
 ## Phase 8 — UI redesign
 
