@@ -110,9 +110,16 @@ async fn run_inner(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::R
         .get_for_topology(topology_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("topology has no secrets"))?;
-    if secrets.admin_password.is_none() {
-        secrets.admin_password = Some(db.secrets().ensure_admin_password(topology_id).await?);
-    }
+    // Unconditional, not just a `None` backfill: `admin_password` is a fixed
+    // `admin`/`admin` default by request (see `SecretRepository::
+    // generate_for_topology`), so this also normalizes a Topology whose
+    // secrets predate that change and still has the old random password on
+    // record. Note this alone doesn't reset a server that's already
+    // bootstrapped its admin account with the old password — that account
+    // already exists in its own database, and `auth::bootstrap` only ever
+    // creates one on a truly empty `users` table. A Topology in that state
+    // needs `wipe_database: true` on this deploy too.
+    secrets.admin_password = Some(db.secrets().ensure_admin_password(topology_id).await?);
 
     let server_ip = server_node
         .ip
@@ -130,7 +137,7 @@ async fn run_inner(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::R
         &format!("deploying nullnet-server on {}", server_node.name),
     )
     .await;
-    let server_env = env_template::render_server_env(&secrets, proxy_ip, &topology);
+    let server_env = env_template::render_server_env(&secrets, server_ip, proxy_ip, &topology);
     deploy_role(
         server_ip,
         server_key.path(),
@@ -288,9 +295,12 @@ pub(crate) async fn teardown_node(db: &Db, node: &Node) {
 /// Lands one role's binary + `.service` unit + rendered `.env` at the exact
 /// paths `nullnet-{server,proxy,client}.service` already hardcode (verified
 /// against the real unit files — see the Phase 6 plan's Context section),
-/// then installs and starts it. Deliberately does **not** run nullnet's own
-/// `setup-*.sh` — those compile nullnet *on the node itself*, which defeats
-/// the entire point of building once via `Builder` elsewhere.
+/// then installs and starts it. No OS-level firewall step here (or anywhere
+/// in this module) — see `backend::proxmox::golden_template`'s `USER_DATA`
+/// doc comment for why nullnet-client's own eBPF firewall is the only one.
+/// Deliberately does **not** run nullnet's own `setup-*.sh` — those compile
+/// nullnet *on the node itself*, which defeats the entire point of building
+/// once via `Builder` elsewhere.
 async fn deploy_role(
     ip: &str,
     key_path: &Path,

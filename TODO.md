@@ -68,6 +68,72 @@ testable before moving to the next.
       deploy already does, so it survives a redeploy unless this is
       explicitly checked for a genuinely from-scratch deploy.
 - [x] Live-verified full pipeline against the real Proxmox box: provision → build → deploy all succeeded (control/Swarm port reachability from outside the lab network not yet confirmed).
+- [x] Investigated nullnet's actual env-var/port surface against nullnet-lab's
+      deploy (`members/*/src/env.rs`, `main.rs`'s hardcoded ports, `SETUP.md`)
+      and fixed a real gap it found: the server's own `.env` never set
+      `CONTROL_SERVICE_TLS_SAN`, so its leaf cert's SAN fell back to literal
+      `"localhost"` while every proxy/client `.env` points
+      `CONTROL_SERVICE_ADDR` at the server's real IP and does full
+      hostname-validated TLS against it — now set to `server_ip`.
+- [x] `render_server_env` always merges `MANDATORY_INGRESS_TCP` (50051, 8080,
+      80, 443 — nullnet-server's control channel/admin UI, nullnet-proxy's
+      HTTP/HTTPS) into `INGRESS_ALLOW_TCP_PORTS`, default or operator
+      override, so a custom `ingress_tcp_ports` can no longer accidentally
+      lock the deployment's own control plane (or the one proxy node's
+      whole job) out. A raw tcp/udp relay's own per-service port (chosen
+      later, from nullnet's own admin UI) still needs an operator to add it
+      to the Topology's `ingress_tcp_ports`/`ingress_udp_ports` override
+      themselves and redeploy — there's no way to know it ahead of time.
+- [x] Admin bootstrap credentials changed from `admin`/a random 32-char
+      secret to `admin`/`admin` by request — nullnet-lab has no UI yet to
+      hand a randomly generated password back to the operator, so it was
+      effectively unrecoverable. Revisit once there's a "reveal admin
+      credentials" surface on the Topology page.
+- [x] `deploy::run` now normalizes `admin_password` to `admin` on *every*
+      deploy (was only a `None`-gated backfill), so a Topology whose secrets
+      predate the change above also gets the fixed default, not just new
+      ones. Doesn't by itself reset a server that already bootstrapped its
+      admin account under the old password — `auth::bootstrap` only ever
+      creates one on an empty `users` table, so that Topology's *next*
+      deploy also needs `wipe_database: true` to actually take effect.
+- [x] No OS-level firewall on any node — `nullnet-client`'s own eBPF
+      firewall (`INGRESS_ALLOW_TCP_PORTS` etc., above) is the only one, by
+      request. The golden template briefly installed/enabled `ufw`
+      alongside it, which needed its own separate port-opening logic kept
+      in sync with the eBPF side (real churn — worth knowing if you see it
+      in old commits) — dropped once live testing confirmed nullnet's own
+      firewall alone was sufficient. `backend::proxmox::golden_template`'s
+      `USER_DATA` doc comment has the reasoning and the accepted tradeoff
+      (a node has no firewall at all from boot until `nullnet-client` is
+      actually deployed to it, and one that's never deployed to — idle in
+      the pool — never gets one either) if this ever needs revisiting.
+- [ ] **Upstream gap, not fixed here (left for nullnet's own repo):**
+      nullnet has no live path from "operator adds a port mapping" to "that
+      port is allowed through the eBPF firewall". `nullnet-proxy` reacts
+      live to `WatchPortMappings` and opens/closes its own TCP/UDP relay
+      listener immediately (`port_mappings.rs`), but that's unrelated to
+      `nullnet-client`'s eBPF firewall — `INGRESS_ALLOW_TCP_PORTS`/
+      `_UDP_PORTS` come from a separate, one-shot `NetworkType` RPC, read
+      from env once via `LazyLock` and applied by `setup_ebpf_firewall`
+      exactly once at client startup (`nullnet-client/src/main.rs`); nothing
+      calls `ebpf::enable` again or otherwise patches the running firewall's
+      allowed ports later, and `nullnet-client` never even references
+      `PortMapping` at all. So a relay's listen port silently stays
+      unreachable — the proxy will happily bind it, but the client's own
+      eBPF firewall on that same node keeps dropping inbound traffic to it
+      — until an operator manually adds that port to the Topology's
+      `ingress_tcp_ports`/`ingress_udp_ports` override here and redeploys
+      (which restarts every node's client with a fresh env). The
+      architecturally correct fix belongs in `nullnet`: derive the ingress
+      allowlist as a union of the static env config and whatever port
+      mappings are currently configured, and push it live (a
+      `WatchNetworkType`-style stream, matching the existing `WatchCertificates`/
+      `WatchHttpRoutes`/`WatchPortMappings` pattern) so `nullnet-client` can
+      patch the running eBPF program's allowed ports the same way
+      `Firewall::add`/`remove` already do for VXLAN peers, instead of only
+      ever calling `enable()` once. Not something nullnet-lab's own code can
+      paper over — noted here as context for whoever picks it up in that
+      repo.
 - [x] Renamed `Entry` → `Topology` everywhere (DB, API, Rust, UI).
 - [x] Pairwise node reachability check (`deploy::reachability`, `POST
       /api/nodes/check-reachability`) — SSHes into each candidate node and
