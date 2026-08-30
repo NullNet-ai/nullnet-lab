@@ -253,3 +253,19 @@ async fn run_pending_step_transitions_from_pending_and_a_step_never_run_stays_pe
     assert!(steps[3].started_at.is_none());
     assert!(steps[3].finished_at.is_none());
 }
+
+/// The exact text an operator actually hit — rustup's own diagnostic
+/// output, captured verbatim from a real failed build — must be recognized
+/// as the recoverable case, and a real compile error must not be.
+#[test]
+fn recognizes_the_stale_nightly_toolchain_rename_failure_and_nothing_else() {
+    let real_failure = "info: syncing channel updates for nightly-x86_64-unknown-linux-gnu\n\
+        info: latest update on 2026-08-30 for version 1.100.0-nightly (fd7ed57df 2026-08-29)\n\
+        info: removing previous version of component 'cargo'\n\
+        info: rolling back changes\n\
+        error: could not rename 'component' file from '/usr/local/rustup/toolchains/nightly-x86_64-unknown-linux-gnu/etc/bash_completion.d' to '/usr/local/rustup/tmp/uswgyqtknt4nk0gi_dir/bk': Invalid cross-device link (os error 18): Invalid cross-device link (os error 18)";
+    assert!(super::is_stale_nightly_toolchain_rename_failure(real_failure));
+
+    let real_compile_error = "error[E0308]: mismatched types\n --> server/src/tls.rs:214:9\ncargo build -p nullnet-server --release failed";
+    assert!(!super::is_stale_nightly_toolchain_rename_failure(real_compile_error));
+}

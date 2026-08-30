@@ -113,6 +113,25 @@ it again immediately after.
 - [ ] In-UI assistant answering questions about the system, with context over Lab state and docs.
 
 ## Standing open items
+- [ ] Rustup Docker-overlay `EXDEV` failure: `ebpf/rust-toolchain.toml` (in
+      the `nullnet` repo) pins a floating `channel = "nightly"`, so rustup
+      may try to auto-sync it to a newer nightly on any `cargo xtask build`
+      invocation; the update's rename can straddle the image's read-only
+      overlay2 layer and the container's writable layer, which the kernel
+      refuses (`Invalid cross-device link (os error 18)`), failing the
+      build outright. Currently mitigated by `run_cargo_with_retry` in
+      `builder/local/mod.rs` (detect the failure, reinstall the `nightly`
+      toolchain fresh, retry the cargo call once) — **this is a temporary
+      duct-tape fix**, not the real one, kept only because nothing better
+      was ready. Real fix, containable to this repo (no `nullnet` changes
+      needed): point `RUSTUP_HOME` at the persisted `/data` volume instead
+      of the image's baked-in layer, and install/update the toolchain
+      there at container first-boot rather than at `docker build` time —
+      then every rustup file (toolchains + its own rename tmp dir) lives
+      on one real filesystem, so the rename can never cross a layer
+      boundary. Moderate effort (Dockerfile/entrypoint rework); once done,
+      remove `run_cargo_with_retry`/`is_stale_nightly_toolchain_rename_
+      failure`/`repair_nightly_toolchain` and go back to plain `run_cargo`.
 - [ ] Golden image build/maintenance strategy.
 - [ ] Exact semantics of "remove access to a node."
 - [ ] Backends beyond Proxmox.

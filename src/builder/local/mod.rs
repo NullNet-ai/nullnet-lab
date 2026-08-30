@@ -217,7 +217,7 @@ impl Builder for LocalBuilder {
             let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
             let result = run_pending_step(db, &steps[4 + i], move || {
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                let output = run_cargo(&workspace, &args)?;
+                let output = run_cargo_with_retry(&workspace, &args)?;
                 Ok(((), output))
             })
             .await;
@@ -370,6 +370,84 @@ fn run_cargo(workspace: &Path, args: &[&str]) -> anyhow::Result<String> {
         output.status.success(),
         "cargo {} failed:\n{text}",
         args.join(" ")
+    );
+    Ok(text)
+}
+
+/// `run_cargo`, but recovers once from a known false-failure: `ebpf/`'s own
+/// `rust-toolchain.toml` pins an *unpinned* `channel = "nightly"` (not a
+/// dated build) — by design, on nullnet's part, not ours — so rustup
+/// re-checks upstream for a fresher nightly on every invocation and
+/// silently updates in place whenever one has shipped since this image's
+/// nightly toolchain was last installed. That in-place update needs to
+/// rename files rustup dedupes (via hardlinks) between toolchain versions;
+/// when the toolchain currently on disk was laid down at Docker image
+/// *build* time (this image's read-only layer) and the update tries to
+/// replace it at container *runtime* (the writable layer), that rename can
+/// straddle the two layers, which Docker's overlay filesystem refuses with
+/// `EXDEV` ("Invalid cross-device link") — not a real build failure, just
+/// this container's storage driver rejecting a rename rustup expected to
+/// succeed. Recovered by nuking and freshly reinstalling the nightly
+/// toolchain (a full install never straddles layers — every file lands in
+/// the writable layer in one transaction) and retrying the same cargo
+/// invocation once. Any other failure (a real compile error, network down,
+/// etc.) is returned as-is, un-retried.
+///
+/// TEMPORARY: this is a reactive workaround, not the real fix — see the
+/// "Rustup Docker-overlay `EXDEV` failure" item in `TODO.md`'s "Standing
+/// open items" for the durable fix (moving `RUSTUP_HOME` onto the
+/// persisted `/data` volume so the rename can never cross a layer
+/// boundary in the first place) and remove this once that's done.
+fn run_cargo_with_retry(workspace: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let first_attempt = match run_cargo(workspace, args) {
+        Ok(output) => return Ok(output),
+        Err(e) => e,
+    };
+    if !is_stale_nightly_toolchain_rename_failure(&first_attempt.to_string()) {
+        return Err(first_attempt);
+    }
+
+    let repair = repair_nightly_toolchain()?;
+    match run_cargo(workspace, args) {
+        Ok(retried) => Ok(format!("{first_attempt}\n\n{repair}\n\n{retried}")),
+        Err(e) => Err(anyhow::anyhow!(
+            "{first_attempt}\n\n{repair}\n\nretried after reinstalling the nightly toolchain, but it failed again:\n{e}"
+        )),
+    }
+}
+
+/// Recognizes rustup's own diagnostic text for the failure `run_cargo_
+/// with_retry` recovers from — printed to the same stdout/stderr `cargo`
+/// itself writes to (cargo's `+toolchain` resolution transparently shells
+/// out through rustup's proxy), so it's already present in `run_cargo`'s
+/// captured output.
+fn is_stale_nightly_toolchain_rename_failure(cargo_output: &str) -> bool {
+    cargo_output.contains("Invalid cross-device link") && cargo_output.contains("rustup")
+}
+
+/// Uninstalls and freshly reinstalls the `nightly` toolchain — see
+/// `run_cargo_with_retry`'s doc comment for why a full reinstall (as
+/// opposed to whatever in-place update rustup itself would otherwise
+/// attempt) is what actually recovers from the failure. Only `rust-src` is
+/// requested explicitly, matching the Dockerfile's own original install —
+/// `ebpf/rust-toolchain.toml` lists more (`clippy`, `rustfmt`, ...), but
+/// rustup adds those automatically the next time cargo resolves that
+/// toolchain file, the same as it did the first time this image ran.
+fn repair_nightly_toolchain() -> anyhow::Result<String> {
+    let uninstall = Command::new("rustup")
+        .args(["toolchain", "uninstall", "nightly"])
+        .output()?;
+    let install = Command::new("rustup")
+        .args(["toolchain", "install", "nightly", "--component", "rust-src"])
+        .output()?;
+    let text = format!(
+        "reinstalling the nightly toolchain after a stale-toolchain rename failure:\n{}\n{}",
+        git::combined_output(&uninstall),
+        git::combined_output(&install)
+    );
+    anyhow::ensure!(
+        install.status.success(),
+        "failed to reinstall the nightly toolchain:\n{text}"
     );
     Ok(text)
 }
