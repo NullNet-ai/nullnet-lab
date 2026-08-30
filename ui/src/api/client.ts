@@ -7,6 +7,7 @@ export const API = {
   backends: '/api/backends',
   topologies: '/api/topologies',
   builds: '/api/builds',
+  gitRefs: '/api/git-refs',
   nodes: '/api/nodes',
 } as const
 

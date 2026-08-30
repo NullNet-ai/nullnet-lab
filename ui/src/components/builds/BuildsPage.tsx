@@ -1,25 +1,64 @@
-import type { Build } from '../../api/types'
+import { useState } from 'react'
+import type { Build, Topology } from '../../api/types'
 import { formatTimestamp } from '../../lib/format'
 import { Block } from '../layout/Block'
+import { Card } from '../layout/Card'
 import { PageHeader } from '../layout/PageHeader'
 import { BuildStatusCell } from './BuildStatusCell'
+import { CreateBuildForm } from './CreateBuildForm'
 
-/** Full build history across every Topology — reselecting one for a
- * particular Topology happens on that Topology's own page
- * (`TopologyBuildPanel`); this is just the flat record of what's been
- * built. */
+/** Full build history across every Topology, plus a way to start a new one
+ * from here directly instead of only from that Topology's own page
+ * (`TopologyBuildPanel`'s `TriggerBuildForm`) — same underlying call
+ * either way, just with an explicit Topology picker up front. Reselecting
+ * an existing build for a Topology still only happens on that Topology's
+ * own page. */
 export function BuildsPage({
   builds,
   buildsError,
   buildsLoading,
+  reloadBuilds,
+  topologies,
 }: {
   builds: Build[] | null
   buildsError: string | null
   buildsLoading: boolean
+  reloadBuilds: () => void
+  topologies: Topology[]
 }) {
+  const [adding, setAdding] = useState(false)
+
   return (
     <div>
-      <PageHeader title="Builds" subtitle="Full build history across every topology." />
+      <PageHeader
+        title="Builds"
+        subtitle="Full build history across every topology."
+        action={
+          !adding && (
+            <button
+              onClick={() => setAdding(true)}
+              className="rounded-lg bg-accent px-3.5 py-1.5 text-sm font-medium text-slate-950 hover:brightness-105"
+            >
+              + New build
+            </button>
+          )
+        }
+      />
+
+      {adding && (
+        <div className="mb-4">
+          <Card>
+            <CreateBuildForm
+              topologies={topologies}
+              onCancel={() => setAdding(false)}
+              onCreated={() => {
+                setAdding(false)
+                reloadBuilds()
+              }}
+            />
+          </Card>
+        </div>
+      )}
 
       <Block title="History">
         {buildsLoading && <p className="text-slate-500">loading…</p>}

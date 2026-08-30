@@ -1,3 +1,4 @@
+pub(crate) mod git_refs;
 mod local;
 pub(crate) mod queue;
 
@@ -7,6 +8,16 @@ use async_trait::async_trait;
 
 use crate::capability;
 use crate::db::Db;
+
+/// The repo every builder kind builds from. Read directly here rather than
+/// through a chosen `Builder` — `git_refs::list` (backing the UI's git-ref
+/// picker, `GET /api/git-refs`) needs it even before an operator has picked
+/// a builder kind, and `LocalBuilderConfig::from_env` reads the exact same
+/// env var/default for the same repo.
+pub(crate) fn repo_url() -> String {
+    std::env::var("NULLNET_REPO_URL")
+        .unwrap_or_else(|_| "https://github.com/NullNet-ai/nullnet.git".to_string())
+}
 
 /// Abstraction over "a thing that can build nullnet from a git ref."
 /// Today only [`LocalBuilder`] exists (builds on this machine); a future

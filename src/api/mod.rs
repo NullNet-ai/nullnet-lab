@@ -122,6 +122,7 @@ pub(crate) fn router(
             post(topologies::trigger_deploy),
         )
         .route("/api/builds", get(builds::list_builds))
+        .route("/api/git-refs", get(builds::list_git_refs))
         .route(
             "/api/nodes",
             get(nodes::list_nodes).post(nodes::create_node),

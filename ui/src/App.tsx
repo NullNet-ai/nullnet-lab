@@ -116,7 +116,13 @@ export default function App() {
       )}
 
       {view === 'builds' && (
-        <BuildsPage builds={builds.data} buildsError={builds.error} buildsLoading={builds.loading} />
+        <BuildsPage
+          builds={builds.data}
+          buildsError={builds.error}
+          buildsLoading={builds.loading}
+          reloadBuilds={builds.reload}
+          topologies={topologies.data ?? []}
+        />
       )}
 
       {view === 'settings' && <SettingsPage capability={capability.data} onBuilderChange={capability.reload} />}

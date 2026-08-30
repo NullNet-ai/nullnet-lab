@@ -142,6 +142,14 @@ export type Build = {
   log: string
 }
 
+/** `GET /api/git-refs` — a plain `git ls-remote` against the configured
+ * repo, no local checkout needed. Backs the git-ref picker in every
+ * "trigger a build" form. */
+export type GitRefs = {
+  branches: string[]
+  tags: string[]
+}
+
 /** `topology_id` is `null` until assigned — a node is a resource pooled on a
  * backend first, not owned by a Topology from creation. `runs_server`/
  * `runs_proxy` are independent, not mutually exclusive (a node can run

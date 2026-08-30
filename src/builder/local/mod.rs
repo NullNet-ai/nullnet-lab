@@ -25,8 +25,7 @@ impl LocalBuilderConfig {
     /// defaulting to the upstream repo and local `workspace/`/`artifacts/` dirs.
     pub(crate) fn from_env() -> Self {
         Self {
-            repo_url: std::env::var("NULLNET_REPO_URL")
-                .unwrap_or_else(|_| "https://github.com/NullNet-ai/nullnet.git".to_string()),
+            repo_url: super::repo_url(),
             workspace_dir: std::env::var("NULLNET_WORKSPACE_DIR")
                 .unwrap_or_else(|_| "workspace/nullnet".to_string())
                 .into(),

@@ -1,11 +1,12 @@
 import { useState } from 'react'
 import { API, fetchJson } from '../../api/client'
 import type { Topology, TriggerBuildRequest } from '../../api/types'
+import { GitRefSelect } from '../builds/GitRefSelect'
 
 /** Builds nullnet from a git ref and, once it succeeds, points this Topology's
  * `current_build_id` at the result — same busy/error pattern as
  * `NodePowerButtons`, collapsed into an inline form since it only takes one
- * field. */
+ * field (a `GitRefSelect`, shared with `CreateBuildForm` on the Builds tab). */
 export function TriggerBuildForm({ topology, onChanged }: { topology: Topology; onChanged: () => void }) {
   const [gitRef, setGitRef] = useState('')
   const [busy, setBusy] = useState(false)
@@ -32,12 +33,11 @@ export function TriggerBuildForm({ topology, onChanged }: { topology: Topology; 
   return (
     <div>
       <div className="flex gap-1.5">
-        <input
+        <GitRefSelect
           value={gitRef}
-          onChange={(e) => setGitRef(e.target.value)}
-          placeholder="main"
+          onChange={setGitRef}
           disabled={busy}
-          className="w-24 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100 placeholder:text-slate-600 focus:border-slate-500 focus:outline-none disabled:opacity-50"
+          className="w-32 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100 placeholder:text-slate-600 focus:border-slate-500 focus:outline-none disabled:opacity-50"
         />
         <button
           onClick={trigger}
