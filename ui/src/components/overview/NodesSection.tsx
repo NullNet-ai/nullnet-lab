@@ -6,6 +6,7 @@ import { AddNodeForm } from '../nodes/AddNodeForm'
 import { AssignNodeTopologyCell } from '../nodes/AssignNodeTopologyCell'
 import { DeleteNodeButton } from '../nodes/DeleteNodeButton'
 import { NodePowerButtons } from '../nodes/NodePowerButtons'
+import { NodeRolesCell } from '../nodes/NodeRolesCell'
 import { NodeStatusCell } from '../nodes/NodeStatusCell'
 import { Card } from '../layout/Card'
 import { Section } from '../layout/Section'
@@ -13,15 +14,6 @@ import { formatTimestamp } from '../../lib/format'
 import { ResourceTable } from './ResourceTable'
 
 const ACTIVE_STATUSES = new Set(['preparing'])
-
-/** Every node always runs nullnet-client too — that's universal, not a
- * choice, so it's shown unconditionally rather than stored per-node. */
-function rolesLabel(n: Node): string {
-  const roles = ['client']
-  if (n.runs_server) roles.push('server')
-  if (n.runs_proxy) roles.push('proxy')
-  return roles.join(', ')
-}
 
 export function NodesSection() {
   const { data, error, loading, reload } = useFetch<Node[]>(API.nodes)
@@ -123,7 +115,7 @@ export function NodesSection() {
                   <AssignNodeTopologyCell node={n} topologies={topologies ?? []} onChanged={reload} />
                 ),
               },
-              { header: 'roles', render: (n) => rolesLabel(n) },
+              { header: 'roles', render: (n) => <NodeRolesCell node={n} onChanged={reload} /> },
               { header: 'status', render: (n) => <NodeStatusCell node={n} /> },
               { header: 'IP', render: (n) => n.ip ?? <span className="text-slate-600">—</span> },
               { header: 'power', render: (n) => <NodePowerButtons node={n} onChanged={reload} /> },

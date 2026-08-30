@@ -40,6 +40,11 @@ diesel::table! {
         deploy_error -> Nullable<Text>,
         deployed_at -> Nullable<BigInt>,
         ca_cert_pem_enc -> Nullable<Text>,
+        net_type -> Nullable<Text>,
+        ingress_tcp_ports -> Nullable<Text>,
+        ingress_udp_ports -> Nullable<Text>,
+        egress_tcp_ports -> Nullable<Text>,
+        egress_udp_ports -> Nullable<Text>,
     }
 }
 

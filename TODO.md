@@ -66,32 +66,34 @@ it never touches what's still running on the box, so a node moved to another
 Topology (or back to the pool) keeps its old nullnet-{server,proxy,client}
 services, `.env`, and CA sitting on disk.
 
-- [ ] Node role editing after creation: extend node update so `runs_server`/
+- [x] Node role editing after creation: extend node update so `runs_server`/
       `runs_proxy` can flip on an already-created node, not just at
       `create_node` time.
-- [ ] Enforce exactly one `runs_server` + one `runs_proxy` per Topology at
+- [x] Enforce exactly one `runs_server` + one `runs_proxy` per Topology at
       assignment/role-edit time (`assign_node_topology`, the new role-edit
       path), not only inside `deploy::run`'s `validate_topology` — closes the
       matching Standing open item below.
-- [ ] `deploy::teardown_node` (mirrors `deploy_role` in reverse): SSH in and
+- [x] `deploy::teardown_node` (mirrors `deploy_role` in reverse): SSH in and
       `systemctl disable --now nullnet-{server,proxy,client}`, remove the
       `/etc/systemd/system/nullnet-*.service` units and `/root/nullnet`.
       Best-effort/logged, never blocks the caller — the node may already be
       unreachable. Wired into `assign_node_topology` whenever `topology_id`
       actually changes away from a Topology that has ever deployed
-      successfully (`deployed_at` set). `delete_node` needs no change here —
-      it already destroys the whole VM via the backend, which wipes
-      everything by itself.
-- [ ] Topology rename: `PATCH /api/topologies/{id}`.
-- [ ] Per-Topology config overrides for the port-allowlist/`NET_TYPE` values
+      successfully (`deployed_at` set), and into `delete_topology` for every
+      node still assigned when a deployed Topology is deleted. `delete_node`
+      needs no change here — it already destroys the whole VM via the
+      backend, which wipes everything by itself. Not yet live-verified
+      against the real Proxmox box (unit-tested/compiled only).
+- [x] Topology rename: `PATCH /api/topologies/{id}`.
+- [x] Per-Topology config overrides for the port-allowlist/`NET_TYPE` values
       currently hardcoded as constants in `env_template.rs` — new nullable
       columns, `render_server_env` falls back to today's defaults when unset.
       Closes the matching Standing open item below.
-- [ ] Topology delete: `DELETE /api/topologies/{id}` — refuses while a deploy
+- [x] Topology delete: `DELETE /api/topologies/{id}` — refuses while a deploy
       is in flight (same shape as `delete_backend`'s golden-template-job
       guard); its nodes free back to the pool via the existing
       `ON DELETE SET NULL` FK, each first run through the teardown step above.
-- [ ] Build (re)selection independent of triggering a new build:
+- [x] Build (re)selection independent of triggering a new build:
       `PATCH /api/topologies/{id}/build` `{build_id}`, sets `current_build_id`
       to any existing **Success** build. `db::topologies::set_current_build`
       already exists (today only called by the build queue worker on its own
@@ -100,7 +102,7 @@ services, `.env`, and CA sitting on disk.
       `trigger_deploy` already deploys whatever `current_build_id` currently
       points at, it just had no way to be pointed anywhere but the one build
       that happened to finish most recently.
-- [ ] Wire all of the above into the *current* UI as plain controls (dropdown
+- [x] Wire all of the above into the *current* UI as plain controls (dropdown
       of past successful builds, rename/delete buttons, an "assign
       node"/"remove from topology" control on the Topology row) — just enough
       to exercise the new endpoints by hand. Phase 8 replaces the look of

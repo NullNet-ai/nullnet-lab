@@ -1,10 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import { API, fetchJson } from '../../api/client'
-import type { Build, CreateTopologyRequest, Topology } from '../../api/types'
+import type { Build, CreateTopologyRequest, Node, Topology } from '../../api/types'
 import { useFetch } from '../../hooks/useFetch'
 import { AddTopologyForm } from '../topologies/AddTopologyForm'
+import { DeleteTopologyButton } from '../topologies/DeleteTopologyButton'
 import { DeployTopologyButton } from '../topologies/DeployTopologyButton'
+import { RenameTopologyForm } from '../topologies/RenameTopologyForm'
+import { SelectTopologyBuildForm } from '../topologies/SelectTopologyBuildForm'
+import { TopologyConfigForm } from '../topologies/TopologyConfigForm'
 import { TopologyDeployStatusCell } from '../topologies/TopologyDeployStatusCell'
+import { TopologyNodesCell } from '../topologies/TopologyNodesCell'
 import { TriggerBuildForm } from '../topologies/TriggerBuildForm'
 import { Card } from '../layout/Card'
 import { Section } from '../layout/Section'
@@ -25,6 +30,7 @@ export function TopologiesSection() {
   // which row, and harmless since there's normally only one in flight at
   // a time anyway, the queue being what it is).
   const { data: builds, reload: reloadBuilds } = useFetch<Build[]>(API.builds)
+  const { data: nodes, reload: reloadNodes } = useFetch<Node[]>(API.nodes)
   const [adding, setAdding] = useState(false)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
@@ -94,13 +100,27 @@ export function TopologiesSection() {
             rows={topologies}
             rowKey={(e) => e.id}
             columns={[
-              { header: 'name', render: (e) => e.name },
+              { header: 'name', render: (e) => <RenameTopologyForm topology={e} onChanged={reload} /> },
+              {
+                header: 'nodes',
+                render: (e) => (
+                  <TopologyNodesCell
+                    topology={e}
+                    nodes={nodes ?? []}
+                    onChanged={() => {
+                      reload()
+                      reloadNodes()
+                    }}
+                  />
+                ),
+              },
               {
                 header: 'build',
-                render: (e) =>
-                  e.current_build_id ? (
-                    <span className="text-slate-400">{e.current_build_id.slice(0, 8)}</span>
-                  ) : (
+                render: (e) => (
+                  <div className="space-y-1">
+                    {e.current_build_id && (
+                      <span className="text-slate-400">current: {e.current_build_id.slice(0, 8)}</span>
+                    )}
                     <TriggerBuildForm
                       topology={e}
                       onChanged={() => {
@@ -108,7 +128,13 @@ export function TopologiesSection() {
                         reloadBuilds()
                       }}
                     />
-                  ),
+                    <SelectTopologyBuildForm
+                      topology={e}
+                      builds={builds ?? []}
+                      onChanged={reload}
+                    />
+                  </div>
+                ),
               },
               {
                 header: 'deploy',
@@ -119,7 +145,12 @@ export function TopologiesSection() {
                   </div>
                 ),
               },
+              { header: 'config', render: (e) => <TopologyConfigForm topology={e} onChanged={reload} /> },
               { header: 'created', render: (e) => formatTimestamp(e.created_at) },
+              {
+                header: '',
+                render: (e) => <DeleteTopologyButton topologyId={e.id} onDeleted={reload} />,
+              },
             ]}
           />
         )}

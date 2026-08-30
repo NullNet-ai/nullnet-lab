@@ -107,7 +107,7 @@ async fn run_inner(db: &Db, topology_id: &str) -> anyhow::Result<()> {
         &format!("deploying nullnet-server on {}", server_node.name),
     )
     .await;
-    let server_env = env_template::render_server_env(&secrets, proxy_ip);
+    let server_env = env_template::render_server_env(&secrets, proxy_ip, &topology);
     deploy_role(
         server_ip,
         server_key.path(),
@@ -174,6 +174,61 @@ async fn node_key(db: &Db, node: &Node) -> anyhow::Result<TempKeyFile> {
         .await?
         .ok_or_else(|| anyhow::anyhow!("node '{}' has no SSH key yet", node.name))?;
     TempKeyFile::write(&private_key).await
+}
+
+/// Best-effort reverse of `deploy_role` — stops and removes every
+/// nullnet-{server,proxy,client} artifact a deploy ever landed on this node,
+/// so moving it to another Topology (or back to the pool) doesn't leave
+/// stale services/`.env`/CA sitting on disk. Called from
+/// `api::nodes::assign_node_topology` whenever `topology_id` changes away
+/// from a Topology that has ever deployed successfully.
+///
+/// Deliberately swallows every error into the node's own log rather than
+/// propagating it — the node may already be unreachable (powered off,
+/// destroyed on the backend, network changed), and none of that is a
+/// reason to block the reassignment that triggered this.
+pub(crate) async fn teardown_node(db: &Db, node: &Node) {
+    let Some(ip) = node.ip.as_deref() else {
+        // Never got an IP (still preparing, or provisioning never got that
+        // far) — nothing could ever have been deployed to it.
+        return;
+    };
+    let key = match node_key(db, node).await {
+        Ok(k) => k,
+        Err(e) => {
+            let _ = db
+                .nodes()
+                .append_log(&node.id, &format!("teardown: no SSH key on record: {e}"))
+                .await;
+            return;
+        }
+    };
+    let cmd = "systemctl disable --now nullnet-server nullnet-proxy nullnet-client 2>/dev/null; \
+               rm -f /etc/systemd/system/nullnet-server.service \
+                     /etc/systemd/system/nullnet-proxy.service \
+                     /etc/systemd/system/nullnet-client.service; \
+               systemctl daemon-reload; \
+               rm -rf /root/nullnet";
+    match ssh::exec(ip, key.path(), cmd).await {
+        Ok(_) => {
+            let _ = db
+                .nodes()
+                .append_log(
+                    &node.id,
+                    "teardown: removed nullnet services and /root/nullnet",
+                )
+                .await;
+        }
+        Err(e) => {
+            let _ = db
+                .nodes()
+                .append_log(
+                    &node.id,
+                    &format!("teardown: best-effort cleanup failed (node may be unreachable): {e}"),
+                )
+                .await;
+        }
+    }
 }
 
 /// Lands one role's binary + `.service` unit + rendered `.env` at the exact

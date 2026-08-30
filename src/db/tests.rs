@@ -509,3 +509,70 @@ async fn build_log_accumulates_across_appends() {
     assert_eq!(row.status, "building");
     assert!(row.log.ends_with("running cargo xtask build --release"));
 }
+
+#[tokio::test]
+async fn topology_update_renames_and_sets_config_overrides_independently() {
+    let db = temp_db().await;
+    let topology = db.topologies().create("dev-topology").await.unwrap();
+
+    // Every Phase 7 override column starts unset — `render_server_env`
+    // falls back to its defaults until an operator overrides one.
+    let row = db.topologies().get(&topology.id).await.unwrap().unwrap();
+    assert_eq!(row.net_type, None);
+    assert_eq!(row.ingress_tcp_ports, None);
+
+    db.topologies()
+        .update(
+            &topology.id,
+            super::models::TopologyUpdate {
+                name: Some("renamed-topology"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let row = db.topologies().get(&topology.id).await.unwrap().unwrap();
+    assert_eq!(row.name, "renamed-topology");
+    assert_eq!(row.net_type, None); // untouched by a name-only update
+
+    db.topologies()
+        .update(
+            &topology.id,
+            super::models::TopologyUpdate {
+                net_type: Some("BRIDGE"),
+                ingress_tcp_ports: Some("22"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let row = db.topologies().get(&topology.id).await.unwrap().unwrap();
+    assert_eq!(row.name, "renamed-topology"); // untouched by a config-only update
+    assert_eq!(row.net_type.as_deref(), Some("BRIDGE"));
+    assert_eq!(row.ingress_tcp_ports.as_deref(), Some("22"));
+}
+
+#[tokio::test]
+async fn set_roles_flips_both_flags_independently_of_topology_assignment() {
+    let db = temp_db().await;
+    let backend = db
+        .backends()
+        .create("pve", "proxmox", "https://pve.local", "tok", "{}")
+        .await
+        .unwrap();
+    let node = db
+        .nodes()
+        .create(&backend.id, None, "node-1", false, false)
+        .await
+        .unwrap();
+    assert!(!node.runs_server && !node.runs_proxy);
+
+    db.nodes().set_roles(&node.id, true, false).await.unwrap();
+    let row = db.nodes().get(&node.id).await.unwrap().unwrap();
+    assert!(row.runs_server && !row.runs_proxy);
+
+    db.nodes().set_roles(&node.id, true, true).await.unwrap();
+    let row = db.nodes().get(&node.id).await.unwrap().unwrap();
+    assert!(row.runs_server && row.runs_proxy);
+    assert_eq!(row.topology_id, None); // role edits never touch assignment
+}

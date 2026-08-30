@@ -7,7 +7,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::enums::DeployStatus;
-use super::models::{NewTopology, Topology};
+use super::models::{NewTopology, Topology, TopologyUpdate};
 use super::schema::topologies::dsl;
 use super::{AsyncSqlite, now};
 use crate::crypto;
@@ -62,6 +62,23 @@ impl TopologyRepository {
             .load(&mut *conn)
             .await
             .map_err(Into::into)
+    }
+
+    /// Partial update — `name` and/or any config override. Every field in
+    /// `update` is independently optional (see `TopologyUpdate`), so a
+    /// rename and a config-override edit can share this one method/endpoint
+    /// rather than needing two.
+    pub(crate) async fn update(&self, id: &str, update: TopologyUpdate<'_>) -> anyhow::Result<()> {
+        let update = TopologyUpdate {
+            updated_at: Some(now()),
+            ..update
+        };
+        let mut conn = self.conn.lock().await;
+        diesel::update(dsl::topologies.filter(dsl::id.eq(id)))
+            .set(&update)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn set_current_build(&self, id: &str, build_id: &str) -> anyhow::Result<()> {

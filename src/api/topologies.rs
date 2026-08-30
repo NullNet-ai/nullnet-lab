@@ -51,6 +51,11 @@ pub(crate) struct TopologyView {
     deploy_log: String,
     deploy_error: Option<String>,
     deployed_at: Option<i64>,
+    net_type: Option<String>,
+    ingress_tcp_ports: Option<String>,
+    ingress_udp_ports: Option<String>,
+    egress_tcp_ports: Option<String>,
+    egress_udp_ports: Option<String>,
 }
 
 impl From<db::models::Topology> for TopologyView {
@@ -65,6 +70,11 @@ impl From<db::models::Topology> for TopologyView {
             deploy_log: e.deploy_log,
             deploy_error: e.deploy_error,
             deployed_at: e.deployed_at,
+            net_type: e.net_type,
+            ingress_tcp_ports: e.ingress_tcp_ports,
+            ingress_udp_ports: e.ingress_udp_ports,
+            egress_tcp_ports: e.egress_tcp_ports,
+            egress_udp_ports: e.egress_udp_ports,
         }
     }
 }
@@ -85,8 +95,8 @@ pub(crate) struct CreateTopologyRequest {
 
 /// Just enough to attach nodes to — a real Topology needs a name, secrets (see
 /// `db::secrets`, generated here the same way `topologies().create` already
-/// does it) and, later, a build. Full Topology management (edit, delete,
-/// trigger deploy) is still Phase 9's to build.
+/// does it) and, later, a build. See `update_topology`/`delete_topology`/
+/// `set_topology_build` below for editing one afterward.
 pub(crate) async fn create_topology(
     State(db): State<db::Db>,
     Json(body): Json<CreateTopologyRequest>,
@@ -115,6 +125,140 @@ pub(crate) async fn create_topology(
                 .into_response()
         }
         Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// Partial update — every field optional, `None`/omitted means "leave
+/// unchanged". Covers both Phase 7 mutability bullets that are really just
+/// "edit a field on this Topology": renaming it, and overriding
+/// `env_template`'s otherwise-hardcoded `NET_TYPE`/port-allowlist defaults.
+#[derive(Deserialize, Default)]
+pub(crate) struct UpdateTopologyRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    net_type: Option<String>,
+    #[serde(default)]
+    ingress_tcp_ports: Option<String>,
+    #[serde(default)]
+    ingress_udp_ports: Option<String>,
+    #[serde(default)]
+    egress_tcp_ports: Option<String>,
+    #[serde(default)]
+    egress_udp_ports: Option<String>,
+}
+
+pub(crate) async fn update_topology(
+    State(db): State<db::Db>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateTopologyRequest>,
+) -> impl IntoResponse {
+    match db.topologies().get(&id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+    if let Some(name) = &body.name
+        && name.trim().is_empty()
+    {
+        return (StatusCode::BAD_REQUEST, "name must not be blank").into_response();
+    }
+
+    let update = db::models::TopologyUpdate {
+        name: body.name.as_deref(),
+        net_type: body.net_type.as_deref(),
+        ingress_tcp_ports: body.ingress_tcp_ports.as_deref(),
+        ingress_udp_ports: body.ingress_udp_ports.as_deref(),
+        egress_tcp_ports: body.egress_tcp_ports.as_deref(),
+        egress_udp_ports: body.egress_udp_ports.as_deref(),
+        updated_at: None,
+    };
+    match db.topologies().update(&id, update).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// Deletes a Topology — refuses (`409`) while a deploy is currently running
+/// for it, same shape as `api::backends::delete_backend`'s golden-template-
+/// job guard. Its nodes free back to the pool via `nodes.topology_id`'s
+/// `ON DELETE SET NULL` FK; each one that was ever actually deployed to
+/// (this Topology's `deployed_at` set) is first best-effort torn down, same
+/// as a node leaving via `assign_node_topology` — see `deploy::teardown_node`.
+pub(crate) async fn delete_topology(
+    State(db): State<db::Db>,
+    State(jobs): State<DeployJobs>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let topology = match db.topologies().get(&id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if jobs.is_running(&id) {
+        return (
+            StatusCode::CONFLICT,
+            "a deploy is currently running for this topology",
+        )
+            .into_response();
+    }
+
+    if topology.deployed_at.is_some() {
+        let nodes = match db.nodes().list_by_topology(&id).await {
+            Ok(n) => n,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+        for node in nodes {
+            let db_for_task = db.clone();
+            tokio::spawn(async move { deploy::teardown_node(&db_for_task, &node).await });
+        }
+    }
+
+    match db.topologies().delete(&id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SetTopologyBuildRequest {
+    build_id: String,
+}
+
+/// Points this Topology's `current_build_id` at any existing **Success**
+/// build, independent of triggering a new one — the actual fix for "deploy
+/// a different build": `trigger_deploy` already deploys whatever
+/// `current_build_id` currently points at, it just had no way to be pointed
+/// anywhere but the one build that happened to finish most recently.
+/// `db::topologies::set_current_build` already existed (only ever called by
+/// the build queue worker on its own completion) — this is its first API
+/// exposure, plus the "must be Success" check that call site never needed.
+pub(crate) async fn set_topology_build(
+    State(db): State<db::Db>,
+    Path(id): Path<String>,
+    Json(body): Json<SetTopologyBuildRequest>,
+) -> impl IntoResponse {
+    match db.topologies().get(&id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+    let build = match db.builds().get(&body.build_id).await {
+        Ok(Some(b)) => b,
+        Ok(None) => return (StatusCode::BAD_REQUEST, "no such build").into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if build.status != db::enums::BuildStatus::Success.as_str() {
+        return (
+            StatusCode::CONFLICT,
+            format!("that build did not succeed (status: {})", build.status),
+        )
+            .into_response();
+    }
+
+    match db.topologies().set_current_build(&id, &build.id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
