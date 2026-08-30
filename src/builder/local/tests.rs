@@ -4,6 +4,16 @@ use std::process::Command;
 use uuid::Uuid;
 
 use super::{cache_key, git};
+use crate::db::Db;
+
+async fn test_db() -> Db {
+    crate::crypto::init_from_env().ok();
+    let path = std::env::temp_dir().join(format!(
+        "nullnet-lab-builder-step-test-{}.db",
+        Uuid::new_v4()
+    ));
+    Db::open(path.to_str().unwrap()).await.unwrap()
+}
 
 fn temp_dir(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
@@ -124,4 +134,81 @@ fn real_build_of_server_and_proxy_against_local_nullnet_checkout() {
 
     assert!(workspace.join("target/release/nullnet-server").is_file());
     assert!(workspace.join("target/release/nullnet-proxy").is_file());
+}
+
+/// `run_step` end to end, against the same throwaway repo the ref-
+/// resolution tests above use — real git subprocesses, real captured
+/// stdout+stderr, no toolchain needed (unlike a real cargo build, this
+/// doesn't touch `bpf-linker`/nightly/protoc/node, so it runs everywhere
+/// the rest of this suite does). Covers what `LocalBuilder::build` itself
+/// isn't separately re-tested for: each `run_step` call becomes its own
+/// `build_steps` row, in execution order, carrying real output on success
+/// and the failure's own message on error — while still propagating that
+/// error to the caller exactly like a plain function call would.
+#[tokio::test]
+async fn run_step_records_real_captured_output_in_order_and_on_failure() {
+    let db = test_db().await;
+    let build = db.builds().create("main").await.unwrap();
+    let source = init_source_repo();
+    let workspace = temp_dir("run-step-workspace");
+
+    // Step 0: clone/fetch — succeeds, output is the real `git clone`/
+    // `git fetch` text (whatever it prints on this git version).
+    {
+        let workspace = workspace.clone();
+        let repo_url = source.to_str().unwrap().to_string();
+        super::run_step(&db, &build.id, 0, "clone/fetch checkout", move || {
+            let cloned = git::ensure_cloned(&repo_url, &workspace)?;
+            let fetched = git::fetch(&workspace)?;
+            Ok(((), format!("{cloned}\n{fetched}")))
+        })
+        .await
+        .unwrap();
+    }
+
+    // Step 1: resolve ref — succeeds, hands its value (the sha) back to
+    // the caller like a plain function call, while also recording it.
+    let sha = {
+        let workspace = workspace.clone();
+        super::run_step(&db, &build.id, 1, "resolve git ref 'main'", move || {
+            let sha = git::resolve_commit(&workspace, "main")?;
+            let output = format!("resolved to {sha}");
+            Ok((sha, output))
+        })
+        .await
+        .unwrap()
+    };
+    assert!(!sha.is_empty());
+
+    // Step 2: deliberately fails (unknown ref) — still recorded, as
+    // Failed, and the error still propagates to the caller.
+    let err = {
+        let workspace = workspace.clone();
+        super::run_step(
+            &db,
+            &build.id,
+            2,
+            "resolve git ref 'does-not-exist'",
+            move || -> anyhow::Result<((), String)> {
+                let sha = git::resolve_commit(&workspace, "does-not-exist")?;
+                Ok(((), sha))
+            },
+        )
+        .await
+        .unwrap_err()
+    };
+    assert!(err.to_string().contains("could not resolve"));
+
+    let steps = db.build_steps().list_for_build(&build.id).await.unwrap();
+    assert_eq!(steps.len(), 3);
+    assert!(steps.iter().all(|s| s.finished_at.is_some()));
+
+    assert_eq!(steps[0].name, "clone/fetch checkout");
+    assert_eq!(steps[0].status, "success");
+
+    assert_eq!(steps[1].status, "success");
+    assert_eq!(steps[1].output, format!("resolved to {sha}"));
+
+    assert_eq!(steps[2].status, "failed");
+    assert!(steps[2].output.contains("could not resolve"));
 }

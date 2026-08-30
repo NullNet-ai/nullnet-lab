@@ -137,6 +137,9 @@ export type SetTopologyBuildRequest = {
   build_id: string
 }
 
+/** `GET /api/builds` row — deliberately just enough for a Jenkins-style
+ * list (status, ref, commit, age): no log/error text, so the list stays
+ * scannable at a glance. See `BuildDetail` for everything else. */
 export type Build = {
   id: string
   git_ref: string
@@ -145,8 +148,31 @@ export type Build = {
   artifact_path: string | null
   created_at: number
   updated_at: number
+}
+
+/** `build_steps` row status — see `db::enums::BuildStepStatus`. */
+export type BuildStepStatusValue = 'running' | 'success' | 'failed'
+
+/** One step of a build (clone/fetch, resolve ref, checkout, each cargo
+ * command, package) — GitHub-Actions-style, each rendered as its own
+ * expandable card carrying its own captured output. */
+export type BuildStep = {
+  id: string
+  seq: number
+  name: string
+  status: BuildStepStatusValue
+  output: string
+  started_at: number
+  finished_at: number | null
+}
+
+/** `GET /api/builds/{id}` — a `Build` plus its full step history in
+ * execution order, and the build-level failure message (a step failing
+ * fails the whole build, but the *build's* own message can add context —
+ * e.g. "missing prerequisites" when no step even started). */
+export type BuildDetail = Build & {
   error_message: string | null
-  log: string
+  steps: BuildStep[]
 }
 
 /** `GET /api/git-refs` — a plain `git ls-remote` against the configured

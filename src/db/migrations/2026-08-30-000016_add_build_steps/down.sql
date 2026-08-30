@@ -1,0 +1,2 @@
+ALTER TABLE builds ADD COLUMN log TEXT NOT NULL DEFAULT '';
+DROP TABLE build_steps;

@@ -1,7 +1,7 @@
 use diesel::prelude::*;
 
 use super::schema::{
-    backends, builder_config, builds, golden_templates, nodes, secrets, topologies,
+    backends, build_steps, builder_config, builds, golden_templates, nodes, secrets, topologies,
 };
 
 #[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
@@ -46,7 +46,6 @@ pub(crate) struct Build {
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
     pub(crate) error_message: Option<String>,
-    pub(crate) log: String,
 }
 
 #[derive(Insertable, Debug, Clone)]
@@ -71,7 +70,50 @@ pub(crate) struct BuildUpdate<'a> {
     pub(crate) artifact_path: Option<&'a str>,
     pub(crate) updated_at: Option<i64>,
     pub(crate) error_message: Option<&'a str>,
-    pub(crate) log: Option<&'a str>,
+}
+
+/// One row per build step (clone, checkout, each cargo command, package…) —
+/// see `db::build_steps`/`builder::local`'s `run_step`, which is the only
+/// writer. Ordered within a build by `seq`, assigned at creation time in
+/// execution order.
+#[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
+#[diesel(table_name = build_steps)]
+#[diesel(primary_key(id))]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct BuildStep {
+    pub(crate) id: String,
+    pub(crate) build_id: String,
+    pub(crate) seq: i32,
+    pub(crate) name: String,
+    pub(crate) status: String,
+    pub(crate) output: String,
+    pub(crate) started_at: i64,
+    pub(crate) finished_at: Option<i64>,
+}
+
+#[derive(Insertable, Debug, Clone)]
+#[diesel(table_name = build_steps)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct NewBuildStep<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) build_id: &'a str,
+    pub(crate) seq: i32,
+    pub(crate) name: &'a str,
+    pub(crate) status: &'a str,
+    pub(crate) started_at: i64,
+}
+
+/// Partial update, same shape as `BuildUpdate` — only ever used to
+/// transition a step from `Running` to `Success`/`Failed` (`status` +
+/// `output` + `finished_at` all set together in `run_step`), never to
+/// change a running step's `name`/`started_at`.
+#[derive(AsChangeset, Debug, Clone, Default)]
+#[diesel(table_name = build_steps)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct BuildStepUpdate<'a> {
+    pub(crate) status: Option<&'a str>,
+    pub(crate) output: Option<&'a str>,
+    pub(crate) finished_at: Option<i64>,
 }
 
 #[derive(Queryable, Selectable, Identifiable, Debug, Clone)]

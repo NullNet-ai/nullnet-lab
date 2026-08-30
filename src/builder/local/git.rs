@@ -1,10 +1,13 @@
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 
 /// Clones `repo_url` into `workspace` if it isn't already a checkout there.
-pub(crate) fn ensure_cloned(repo_url: &str, workspace: &Path) -> anyhow::Result<()> {
+/// Returns the captured output text (empty if it was already cloned) — see
+/// `run_git`'s doc comment for why every git call here returns this rather
+/// than `()`.
+pub(crate) fn ensure_cloned(repo_url: &str, workspace: &Path) -> anyhow::Result<String> {
     if workspace.join(".git").exists() {
-        return Ok(());
+        return Ok("already cloned".to_string());
     }
     if let Some(parent) = workspace.parent() {
         std::fs::create_dir_all(parent)?;
@@ -17,7 +20,7 @@ pub(crate) fn ensure_cloned(repo_url: &str, workspace: &Path) -> anyhow::Result<
 
 /// Fetches every branch and tag from `origin`, so a ref that only exists
 /// upstream can be resolved locally.
-pub(crate) fn fetch(workspace: &Path) -> anyhow::Result<()> {
+pub(crate) fn fetch(workspace: &Path) -> anyhow::Result<String> {
     run_git(Some(workspace), &["fetch", "--prune", "--tags", "origin"])
 }
 
@@ -48,16 +51,40 @@ fn rev_parse(workspace: &Path, rev: &str) -> anyhow::Result<String> {
 /// Checks the workspace out to `sha` (detached), discarding any tracked-file
 /// differences from the previous checkout. Untracked files (notably `target/`)
 /// are left alone, so incremental builds across successive commits stay fast.
-pub(crate) fn checkout(workspace: &Path, sha: &str) -> anyhow::Result<()> {
+pub(crate) fn checkout(workspace: &Path, sha: &str) -> anyhow::Result<String> {
     run_git(Some(workspace), &["checkout", "--force", "--detach", sha])
 }
 
-fn run_git(cwd: Option<&Path>, args: &[&str]) -> anyhow::Result<()> {
+/// Runs `git`, capturing stdout+stderr instead of inheriting the parent
+/// process's (as `.status()` would) — every caller here feeds this text
+/// into its build step's `output` column (see `builder::local::run_step`),
+/// so an operator can see exactly what a step did without going to the
+/// server's own console.
+fn run_git(cwd: Option<&Path>, args: &[&str]) -> anyhow::Result<String> {
     let mut cmd = Command::new("git");
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
     }
-    let status = cmd.args(args).status()?;
-    anyhow::ensure!(status.success(), "git {} failed", args.join(" "));
-    Ok(())
+    let output = cmd.args(args).output()?;
+    let text = combined_output(&output);
+    anyhow::ensure!(
+        output.status.success(),
+        "git {} failed:\n{text}",
+        args.join(" ")
+    );
+    Ok(text)
+}
+
+/// stdout followed by stderr, both lossily decoded — good enough for a
+/// human-readable step log, not meant to be parsed back.
+pub(crate) fn combined_output(output: &Output) -> String {
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&stderr);
+    }
+    text
 }

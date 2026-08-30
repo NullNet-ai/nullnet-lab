@@ -12,6 +12,7 @@
 #![allow(dead_code)]
 
 mod backends;
+mod build_steps;
 mod builder_config;
 mod builds;
 pub(crate) mod enums;
@@ -90,6 +91,10 @@ impl Db {
 
     pub(crate) fn builds(&self) -> builds::BuildRepository {
         builds::BuildRepository::new(self.conn.clone())
+    }
+
+    pub(crate) fn build_steps(&self) -> build_steps::BuildStepRepository {
+        build_steps::BuildStepRepository::new(self.conn.clone())
     }
 
     pub(crate) fn topologies(&self) -> topologies::TopologyRepository {

@@ -470,44 +470,43 @@ async fn topology_deploy_lifecycle_tracks_status_log_and_ca_cert() {
 }
 
 #[tokio::test]
-async fn build_log_accumulates_across_appends() {
+async fn build_steps_are_created_running_and_finish_independently() {
     let db = temp_db().await;
     let build = db.builds().create("main").await.unwrap();
-    assert_eq!(build.log, "");
+    assert!(db.build_steps().list_for_build(&build.id).await.unwrap().is_empty());
 
-    db.builds()
-        .append_log(&build.id, "cloning/fetching the nullnet checkout")
-        .await
-        .unwrap();
-    db.builds()
-        .append_log(&build.id, "resolving git ref 'main'")
+    let clone_step = db.build_steps().start(&build.id, 0, "clone/fetch checkout").await.unwrap();
+    assert_eq!(clone_step.status, "running");
+    assert!(clone_step.finished_at.is_none());
+    let checkout_step = db.build_steps().start(&build.id, 1, "checkout").await.unwrap();
+
+    // Finishing one step must not disturb another still-running one, and
+    // the build's own status is untouched by any of this — steps only
+    // ever record what `builder::local::run_step` did, never drive the
+    // build row themselves.
+    db.build_steps()
+        .finish(&clone_step.id, super::enums::BuildStepStatus::Success, "cloned")
         .await
         .unwrap();
 
-    let row = db.builds().get(&build.id).await.unwrap().unwrap();
-    assert_eq!(
-        row.log,
-        "cloning/fetching the nullnet checkout\nresolving git ref 'main'"
-    );
+    let steps = db.build_steps().list_for_build(&build.id).await.unwrap();
+    assert_eq!(steps.len(), 2);
+    // In execution order (`seq` ascending), not insertion/update order.
+    assert_eq!(steps[0].id, clone_step.id);
+    assert_eq!(steps[0].status, "success");
+    assert_eq!(steps[0].output, "cloned");
+    assert!(steps[0].finished_at.is_some());
+    assert_eq!(steps[1].id, checkout_step.id);
+    assert_eq!(steps[1].status, "running");
+    assert!(steps[1].finished_at.is_none());
 
-    // append_log must not disturb a status set via set_status in between.
-    db.builds()
-        .set_status(
-            &build.id,
-            super::enums::BuildStatus::Building,
-            None,
-            None,
-            None,
-        )
+    db.build_steps()
+        .finish(&checkout_step.id, super::enums::BuildStepStatus::Failed, "no such ref")
         .await
         .unwrap();
-    db.builds()
-        .append_log(&build.id, "running cargo xtask build --release")
-        .await
-        .unwrap();
-    let row = db.builds().get(&build.id).await.unwrap().unwrap();
-    assert_eq!(row.status, "building");
-    assert!(row.log.ends_with("running cargo xtask build --release"));
+    let steps = db.build_steps().list_for_build(&build.id).await.unwrap();
+    assert_eq!(steps[1].status, "failed");
+    assert_eq!(steps[1].output, "no such ref");
 }
 
 #[tokio::test]

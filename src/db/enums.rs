@@ -68,6 +68,16 @@ text_enum!(BuildStatus {
     Failed => "failed",
 });
 
+// One row per build step (clone, checkout, each cargo command, package…),
+// replacing the old flat `builds.log` blob — a step's row is only ever
+// created once it actually starts, so there's no `Pending` variant here
+// (unlike `BuildStatus`, a build step never sits queued on its own).
+text_enum!(BuildStepStatus {
+    Running => "running",
+    Success => "success",
+    Failed => "failed",
+});
+
 text_enum!(GoldenTemplateStatus {
     Pending => "pending",
     Provisioning => "provisioning",

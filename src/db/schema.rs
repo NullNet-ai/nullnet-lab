@@ -24,7 +24,19 @@ diesel::table! {
         created_at -> BigInt,
         updated_at -> BigInt,
         error_message -> Nullable<Text>,
-        log -> Text,
+    }
+}
+
+diesel::table! {
+    build_steps (id) {
+        id -> Text,
+        build_id -> Text,
+        seq -> Integer,
+        name -> Text,
+        status -> Text,
+        output -> Text,
+        started_at -> BigInt,
+        finished_at -> Nullable<BigInt>,
     }
 }
 
@@ -109,10 +121,12 @@ diesel::joinable!(nodes -> backends (backend_id));
 diesel::joinable!(nodes -> topologies (topology_id));
 diesel::joinable!(secrets -> topologies (topology_id));
 diesel::joinable!(golden_templates -> backends (backend_id));
+diesel::joinable!(build_steps -> builds (build_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
     backends,
     builds,
+    build_steps,
     topologies,
     nodes,
     secrets,

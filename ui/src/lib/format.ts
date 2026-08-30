@@ -20,3 +20,16 @@ export function formatUptime(seconds: number): string {
   if (hours > 0) return `${hours}h ${minutes}m`
   return `${minutes}m`
 }
+
+/** Renders a duration in seconds as `1h 2m`/`3m 4s`/`5s` — a build/step's
+ * elapsed or total time, precise enough at the seconds level (unlike
+ * `formatUptime`, which only bothers down to minutes). */
+export function formatDuration(seconds: number): string {
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor((seconds % 3600) / 60)
+  const secs = Math.floor(seconds % 60)
+
+  if (hours > 0) return `${hours}h ${minutes}m`
+  if (minutes > 0) return `${minutes}m ${secs}s`
+  return `${secs}s`
+}

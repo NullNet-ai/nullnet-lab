@@ -3,6 +3,7 @@ import { API } from './api/client'
 import type { Backend, Build, Capability, Node, Topology } from './api/types'
 import { AppShell } from './components/layout/AppShell'
 import { BackendsPage } from './components/backends/BackendsPage'
+import { BuildDetailPage } from './components/builds/BuildDetailPage'
 import { BuildsPage } from './components/builds/BuildsPage'
 import { NodesPage } from './components/nodes/NodesPage'
 import { SettingsPage } from './components/settings/SettingsPage'
@@ -25,10 +26,12 @@ export default function App() {
 
   const [view, setView] = useState<View>('topologies')
   const [openTopologyId, setOpenTopologyId] = useState<string | null>(null)
+  const [openBuildId, setOpenBuildId] = useState<string | null>(null)
 
   const navigate = (v: View) => {
     setView(v)
     setOpenTopologyId(null)
+    setOpenBuildId(null)
   }
 
   // One shared poll instead of `TopologiesSection`/`BuildsSection`/
@@ -115,15 +118,23 @@ export default function App() {
         />
       )}
 
-      {view === 'builds' && (
-        <BuildsPage
-          builds={builds.data}
-          buildsError={builds.error}
-          buildsLoading={builds.loading}
-          reloadBuilds={builds.reload}
-          topologies={topologies.data ?? []}
-        />
-      )}
+      {view === 'builds' &&
+        (openBuildId ? (
+          <BuildDetailPage
+            buildId={openBuildId}
+            topologies={topologies.data ?? []}
+            onBack={() => setOpenBuildId(null)}
+          />
+        ) : (
+          <BuildsPage
+            builds={builds.data}
+            buildsError={builds.error}
+            buildsLoading={builds.loading}
+            reloadBuilds={builds.reload}
+            topologies={topologies.data ?? []}
+            onOpen={setOpenBuildId}
+          />
+        ))}
 
       {view === 'settings' && <SettingsPage capability={capability.data} onBuilderChange={capability.reload} />}
     </AppShell>

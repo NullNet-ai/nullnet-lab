@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
@@ -8,6 +8,11 @@ use super::error::to_response;
 use crate::builder::queue::{BuildQueueHandle, BuildTask};
 use crate::{builder, db};
 
+/// Deliberately has no log/error text of its own — the Builds tab's list
+/// only ever renders this, so it stays scannable at a glance (Jenkins-
+/// style: status, ref, commit, age). The detail — steps, their captured
+/// output, the failure message — lives on `BuildDetailView`
+/// (`get_build`), one level down.
 #[derive(Serialize)]
 pub(crate) struct BuildView {
     id: String,
@@ -17,8 +22,6 @@ pub(crate) struct BuildView {
     artifact_path: Option<String>,
     created_at: i64,
     updated_at: i64,
-    error_message: Option<String>,
-    log: String,
 }
 
 impl From<db::models::Build> for BuildView {
@@ -31,10 +34,44 @@ impl From<db::models::Build> for BuildView {
             artifact_path: b.artifact_path,
             created_at: b.created_at,
             updated_at: b.updated_at,
-            error_message: b.error_message,
-            log: b.log,
         }
     }
+}
+
+#[derive(Serialize)]
+pub(crate) struct BuildStepView {
+    id: String,
+    seq: i32,
+    name: String,
+    status: String,
+    output: String,
+    started_at: i64,
+    finished_at: Option<i64>,
+}
+
+impl From<db::models::BuildStep> for BuildStepView {
+    fn from(s: db::models::BuildStep) -> Self {
+        Self {
+            id: s.id,
+            seq: s.seq,
+            name: s.name,
+            status: s.status,
+            output: s.output,
+            started_at: s.started_at,
+            finished_at: s.finished_at,
+        }
+    }
+}
+
+/// One build plus its full step history, in execution order — everything
+/// `BuildView` leaves out. Backs the Builds tab's per-build detail view
+/// (GitHub-Actions-style: each step its own expandable card).
+#[derive(Serialize)]
+pub(crate) struct BuildDetailView {
+    #[serde(flatten)]
+    build: BuildView,
+    error_message: Option<String>,
+    steps: Vec<BuildStepView>,
 }
 
 pub(crate) async fn list_builds(State(db): State<db::Db>) -> impl IntoResponse {
@@ -44,6 +81,25 @@ pub(crate) async fn list_builds(State(db): State<db::Db>) -> impl IntoResponse {
             .await
             .map(|rows| rows.into_iter().map(BuildView::from).collect::<Vec<_>>()),
     )
+}
+
+pub(crate) async fn get_build(State(db): State<db::Db>, Path(id): Path<String>) -> impl IntoResponse {
+    let build = match db.builds().get(&id).await {
+        Ok(Some(b)) => b,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let steps = match db.build_steps().list_for_build(&id).await {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let error_message = build.error_message.clone();
+    Json(BuildDetailView {
+        build: BuildView::from(build),
+        error_message,
+        steps: steps.into_iter().map(BuildStepView::from).collect(),
+    })
+    .into_response()
 }
 
 #[derive(Deserialize)]

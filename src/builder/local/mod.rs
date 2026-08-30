@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use super::Builder;
 use crate::capability;
 use crate::db::Db;
-use crate::db::enums::BuildStatus;
+use crate::db::enums::{BuildStatus, BuildStepStatus};
 
 pub(crate) struct LocalBuilderConfig {
     pub(crate) repo_url: String,
@@ -49,22 +49,22 @@ impl LocalBuilder {
     }
 }
 
-/// The three commands run for one build, in order — the same ones
+/// The three cargo commands run for one build, in order — the same ones
 /// `setup-client.sh`/`setup-server.sh`/`setup-proxy.sh` each run, just
-/// against one shared checkout. Paired with a log line so a queued build's
-/// live log shows real progress, not just a single "building" status for
-/// however many minutes the whole thing takes.
+/// against one shared checkout. Each becomes its own `build_steps` row
+/// (see `run_step`), named here rather than derived from `args` so the
+/// Builds UI shows a human-readable step instead of a raw argv.
 const CARGO_STEPS: &[(&str, &[&str])] = &[
     (
-        "running cargo xtask build --release (client + ebpf)",
+        "cargo xtask build --release (client + ebpf)",
         &["xtask", "build", "--release"],
     ),
     (
-        "running cargo build -p nullnet-server --release",
+        "cargo build -p nullnet-server --release",
         &["build", "-p", "nullnet-server", "--release"],
     ),
     (
-        "running cargo build -p nullnet-proxy --release",
+        "cargo build -p nullnet-proxy --release",
         &["build", "-p", "nullnet-proxy", "--release"],
     ),
 ];
@@ -97,15 +97,17 @@ impl Builder for LocalBuilder {
     }
 
     /// Runs a complete build for `git_ref`, updating `build_id`'s row in
-    /// `db` as it progresses (both `status` and, at each step boundary, an
-    /// incremental log line). Reuses a cached artifact if one already
-    /// exists for this (commit, rustc version, target triple).
+    /// `db` as it progresses — both its own `status`, and, via `run_step`,
+    /// one `build_steps` row per step (clone/fetch, resolve ref, checkout,
+    /// each cargo command, package), each carrying its own captured
+    /// stdout+stderr. Reuses a cached artifact if one already exists for
+    /// this (commit, rustc version, target triple).
     ///
     /// Every git/cargo call here is genuinely blocking (`std::process::
-    /// Command::status()`/`output()`, no `.await` in between) — each is run
-    /// inside its own `tokio::task::spawn_blocking` rather than directly in
-    /// this `async fn`'s body, so a build (which can run for many minutes)
-    /// doesn't tie up a tokio worker thread as if it were real async work.
+    /// Command::output()`, no `.await` in between) — each runs inside
+    /// `run_step`'s own `spawn_blocking`, so a build (which can run for
+    /// many minutes) doesn't tie up a tokio worker thread as if it were
+    /// real async work.
     async fn build(&self, db: &Db, build_id: &str, git_ref: &str) -> anyhow::Result<()> {
         let missing = self.preflight();
         if !missing.is_empty() {
@@ -119,44 +121,55 @@ impl Builder for LocalBuilder {
         let workspace = self.config.workspace_dir.clone();
         let artifacts_dir = self.config.artifacts_dir.clone();
         let repo_url = self.config.repo_url.clone();
+        let mut seq = Seq::new();
 
-        db.builds()
-            .append_log(build_id, "cloning/fetching the nullnet checkout")
-            .await?;
         {
             let workspace = workspace.clone();
-            blocking(move || {
-                git::ensure_cloned(&repo_url, &workspace)?;
-                git::fetch(&workspace)
+            run_step(db, build_id, seq.next(), "clone/fetch checkout", move || {
+                let cloned = git::ensure_cloned(&repo_url, &workspace)?;
+                let fetched = git::fetch(&workspace)?;
+                Ok(((), format!("{cloned}\n{fetched}")))
             })
             .await?;
         }
 
-        db.builds()
-            .append_log(build_id, &format!("resolving git ref '{git_ref}'"))
-            .await?;
         let git_ref_owned = git_ref.to_string();
         let commit_sha = {
             let workspace = workspace.clone();
-            blocking(move || git::resolve_commit(&workspace, &git_ref_owned)).await?
+            run_step(
+                db,
+                build_id,
+                seq.next(),
+                &format!("resolve git ref '{git_ref}'"),
+                move || {
+                    let sha = git::resolve_commit(&workspace, &git_ref_owned)?;
+                    let output = format!("resolved '{git_ref_owned}' to {sha}");
+                    Ok((sha, output))
+                },
+            )
+            .await?
         };
 
         let key = cache_key(&commit_sha);
         let cached = artifacts_dir.join(&key);
 
         if artifact::is_complete(&cached) {
-            db.builds()
-                .append_log(
-                    build_id,
-                    "found a cached artifact for this commit — skipping the build",
-                )
+            let path_str = path_string(&cached);
+            {
+                let path_str = path_str.clone();
+                run_step(db, build_id, seq.next(), "check artifact cache", move || {
+                    let output =
+                        format!("found a cached artifact at {path_str} — skipping the build");
+                    Ok(((), output))
+                })
                 .await?;
+            }
             db.builds()
                 .set_status(
                     build_id,
                     BuildStatus::Success,
                     Some(&commit_sha),
-                    Some(&path_string(&cached)),
+                    Some(&path_str),
                     None,
                 )
                 .await?;
@@ -173,24 +186,27 @@ impl Builder for LocalBuilder {
             )
             .await?;
 
-        db.builds()
-            .append_log(build_id, &format!("checking out {commit_sha}"))
-            .await?;
         {
             let workspace = workspace.clone();
             let sha = commit_sha.clone();
-            if let Err(e) = blocking(move || git::checkout(&workspace, &sha)).await {
+            let step_name = format!("checkout {commit_sha}");
+            if let Err(e) = run_step(db, build_id, seq.next(), &step_name, move || {
+                let output = git::checkout(&workspace, &sha)?;
+                Ok(((), output))
+            })
+            .await
+            {
                 return fail(db, build_id, &commit_sha, e).await;
             }
         }
 
-        for (message, args) in CARGO_STEPS {
-            db.builds().append_log(build_id, message).await?;
+        for (name, args) in CARGO_STEPS {
             let workspace = workspace.clone();
             let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-            let result = blocking(move || {
+            let result = run_step(db, build_id, seq.next(), name, move || {
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                run_cargo(&workspace, &args)
+                let output = run_cargo(&workspace, &args)?;
+                Ok(((), output))
             })
             .await;
             if let Err(e) = result {
@@ -198,12 +214,17 @@ impl Builder for LocalBuilder {
             }
         }
 
-        db.builds()
-            .append_log(build_id, "packaging the build artifact")
-            .await?;
         let artifact_path = {
             let workspace = workspace.clone();
-            match blocking(move || artifact::package(&workspace, &artifacts_dir, &key)).await {
+            let key = key.clone();
+            let artifacts_dir = artifacts_dir.clone();
+            match run_step(db, build_id, seq.next(), "package artifact", move || {
+                let path = artifact::package(&workspace, &artifacts_dir, &key)?;
+                let output = format!("packaged into {}", path_string(&path));
+                Ok((path, output))
+            })
+            .await
+            {
                 Ok(path) => path,
                 Err(e) => return fail(db, build_id, &commit_sha, e).await,
             }
@@ -221,6 +242,56 @@ impl Builder for LocalBuilder {
     }
 }
 
+/// A plain incrementing counter for `build_steps.seq` — its own tiny type
+/// instead of a bare `i32` so `build()`'s dozen call sites can't
+/// accidentally reuse or skip a sequence number by hand.
+struct Seq(i32);
+
+impl Seq {
+    fn new() -> Self {
+        Self(0)
+    }
+
+    fn next(&mut self) -> i32 {
+        let s = self.0;
+        self.0 += 1;
+        s
+    }
+}
+
+/// Runs one build step end to end: creates its `build_steps` row
+/// (`Running`, started now), runs `f` on tokio's blocking-task pool, then
+/// finalizes the row `Success`/`Failed` with whatever text `f` produced —
+/// its captured command output on success, or the failure's own message on
+/// error (best-effort: a failure to even *record* that is swallowed, since
+/// the build's own failure is what actually matters and is still
+/// propagated below). Returns `f`'s value on success so a step that
+/// produces data a later step needs (`resolve_commit`'s sha,
+/// `package`'s path) still hands it back to the caller like a plain
+/// function call would.
+async fn run_step<F, T>(db: &Db, build_id: &str, seq: i32, name: &str, f: F) -> anyhow::Result<T>
+where
+    F: FnOnce() -> anyhow::Result<(T, String)> + Send + 'static,
+    T: Send + 'static,
+{
+    let step = db.build_steps().start(build_id, seq, name).await?;
+    match blocking(f).await {
+        Ok((value, output)) => {
+            db.build_steps()
+                .finish(&step.id, BuildStepStatus::Success, &output)
+                .await?;
+            Ok(value)
+        }
+        Err(e) => {
+            let _ = db
+                .build_steps()
+                .finish(&step.id, BuildStepStatus::Failed, &e.to_string())
+                .await;
+            Err(e)
+        }
+    }
+}
+
 /// Runs a blocking closure on tokio's blocking-task pool, flattening the
 /// `JoinError` (only possible if the closure panics — this codebase has no
 /// other caller that needs to distinguish that from the closure's own
@@ -235,8 +306,10 @@ where
         .map_err(|e| anyhow::anyhow!("build step panicked: {e}"))?
 }
 
-/// Records a build's failure (status + the same message as its last log
-/// line) and returns it as the `Err` this function's callers propagate.
+/// Records a build's failure (status + message) and returns it as the
+/// `Err` this function's callers propagate. The failing step itself
+/// already recorded its own `build_steps` row via `run_step` — this only
+/// ever sets the *build's* overall status.
 async fn fail(db: &Db, build_id: &str, commit_sha: &str, e: anyhow::Error) -> anyhow::Result<()> {
     let message = e.to_string();
     db.builds()
@@ -255,13 +328,21 @@ fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn run_cargo(workspace: &Path, args: &[&str]) -> anyhow::Result<()> {
-    let status = Command::new("cargo")
+/// Captures stdout+stderr instead of inheriting the parent process's (as
+/// `.status()` would) — see `git::run_git`'s doc comment for why: this
+/// text becomes the step's `output` in `build_steps` either way.
+fn run_cargo(workspace: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let output = Command::new("cargo")
         .current_dir(workspace)
         .args(args)
-        .status()?;
-    anyhow::ensure!(status.success(), "cargo {} failed", args.join(" "));
-    Ok(())
+        .output()?;
+    let text = git::combined_output(&output);
+    anyhow::ensure!(
+        output.status.success(),
+        "cargo {} failed:\n{text}",
+        args.join(" ")
+    );
+    Ok(text)
 }
 
 /// Cache key: commit + rustc version + target triple, so a rebuild only

@@ -125,6 +125,7 @@ pub(crate) fn router(
             "/api/builds",
             get(builds::list_builds).post(builds::create_build),
         )
+        .route("/api/builds/{id}", get(builds::get_build))
         .route("/api/git-refs", get(builds::list_git_refs))
         .route(
             "/api/nodes",

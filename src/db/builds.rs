@@ -55,10 +55,13 @@ impl BuildRepository {
             .map_err(Into::into)
     }
 
+    /// Newest first — the Builds tab (and every list backing it) reads
+    /// this as a Jenkins-style build history, not an arbitrary table.
     pub(crate) async fn list(&self) -> anyhow::Result<Vec<Build>> {
         let mut conn = self.conn.lock().await;
         dsl::builds
             .select(Build::as_select())
+            .order(dsl::created_at.desc())
             .load(&mut *conn)
             .await
             .map_err(Into::into)
@@ -78,35 +81,8 @@ impl BuildRepository {
             artifact_path,
             updated_at: Some(now()),
             error_message,
-            log: None,
         };
         let mut conn = self.conn.lock().await;
-        diesel::update(dsl::builds.filter(dsl::id.eq(id)))
-            .set(&update)
-            .execute(&mut *conn)
-            .await?;
-        Ok(())
-    }
-
-    /// Appends one line to the build's step log — same read-modify-write-
-    /// under-lock shape as `nodes::append_log`/`topologies::append_deploy_log`.
-    pub(crate) async fn append_log(&self, id: &str, line: &str) -> anyhow::Result<()> {
-        let mut conn = self.conn.lock().await;
-        let current: String = dsl::builds
-            .filter(dsl::id.eq(id))
-            .select(dsl::log)
-            .get_result(&mut *conn)
-            .await?;
-        let new_log = if current.is_empty() {
-            line.to_string()
-        } else {
-            format!("{current}\n{line}")
-        };
-        let update = BuildUpdate {
-            log: Some(&new_log),
-            updated_at: Some(now()),
-            ..Default::default()
-        };
         diesel::update(dsl::builds.filter(dsl::id.eq(id)))
             .set(&update)
             .execute(&mut *conn)
