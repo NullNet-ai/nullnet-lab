@@ -122,7 +122,13 @@ async fn run_queue(db: Db, mut rx: mpsc::Receiver<BuildTask>, jobs: BuildJobs, c
         let jobs_for_task = jobs.clone();
         tokio::spawn(async move {
             let _permit = permit; // held until this task finishes
-            run_build_job(&db, task.topology_id.as_deref(), &task.build_id, &task.git_ref).await;
+            run_build_job(
+                &db,
+                task.topology_id.as_deref(),
+                &task.build_id,
+                &task.git_ref,
+            )
+            .await;
             jobs_for_task.remove(&task.job_key);
         });
     }

@@ -161,7 +161,9 @@ impl Builder for LocalBuilder {
             let cached_path = path_string(&cached);
             run_pending_step(db, &steps[2], move || {
                 let output = if is_cached {
-                    format!("found a cached artifact at {cached_path} — reusing it, no rebuild needed")
+                    format!(
+                        "found a cached artifact at {cached_path} — reusing it, no rebuild needed"
+                    )
                 } else {
                     "no cached artifact for this commit — building fresh".to_string()
                 };

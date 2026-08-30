@@ -59,7 +59,12 @@ async fn run_inner(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::R
     let nodes = db.nodes().list_by_topology(topology_id).await?;
     let (server_node, proxy_node) = validate_topology(&nodes)?;
 
-    log(db, topology_id, "cleaning up any previous deployment on each node").await;
+    log(
+        db,
+        topology_id,
+        "cleaning up any previous deployment on each node",
+    )
+    .await;
     for node in &nodes {
         let ip = node
             .ip

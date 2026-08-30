@@ -290,7 +290,9 @@ pub(crate) async fn check_reachability(
     for id in &body.node_ids {
         match db.nodes().get(id).await {
             Ok(Some(n)) => nodes.push(n),
-            Ok(None) => return (StatusCode::BAD_REQUEST, format!("no such node: {id}")).into_response(),
+            Ok(None) => {
+                return (StatusCode::BAD_REQUEST, format!("no such node: {id}")).into_response();
+            }
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         }
     }

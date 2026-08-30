@@ -536,7 +536,13 @@ async fn topology_deploy_lifecycle_tracks_status_log_and_ca_cert() {
 async fn build_steps_are_created_pending_start_independently_and_finish_independently() {
     let db = temp_db().await;
     let build = db.builds().create("main").await.unwrap();
-    assert!(db.build_steps().list_for_build(&build.id).await.unwrap().is_empty());
+    assert!(
+        db.build_steps()
+            .list_for_build(&build.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let clone_step = db
         .build_steps()
@@ -558,7 +564,11 @@ async fn build_steps_are_created_pending_start_independently_and_finish_independ
     // drive the build row themselves.
     db.build_steps().start(&clone_step.id).await.unwrap();
     db.build_steps()
-        .finish(&clone_step.id, super::enums::BuildStepStatus::Success, "cloned")
+        .finish(
+            &clone_step.id,
+            super::enums::BuildStepStatus::Success,
+            "cloned",
+        )
         .await
         .unwrap();
 
@@ -577,7 +587,11 @@ async fn build_steps_are_created_pending_start_independently_and_finish_independ
 
     db.build_steps().start(&checkout_step.id).await.unwrap();
     db.build_steps()
-        .finish(&checkout_step.id, super::enums::BuildStepStatus::Failed, "no such ref")
+        .finish(
+            &checkout_step.id,
+            super::enums::BuildStepStatus::Failed,
+            "no such ref",
+        )
         .await
         .unwrap();
     let steps = db.build_steps().list_for_build(&build.id).await.unwrap();

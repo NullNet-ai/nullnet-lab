@@ -114,7 +114,11 @@ fn build_probe_script(targets: &[(String, String)]) -> String {
         .join("\n")
 }
 
-fn parse_probe_output(from_id: &str, targets: &[(String, String)], output: &str) -> Vec<PairResult> {
+fn parse_probe_output(
+    from_id: &str,
+    targets: &[(String, String)],
+    output: &str,
+) -> Vec<PairResult> {
     let verdicts: HashMap<&str, bool> = output
         .lines()
         .filter_map(|line| {
