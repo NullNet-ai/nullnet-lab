@@ -17,6 +17,10 @@ testable before moving to the next.
 - [x] Build artifact cache keyed by (commit sha, rustc version, target triple).
 - [x] `Builder` trait; `LocalBuilder` is the only impl today.
 - [x] Build queue: serializes builds through one persistent worker task; `builds.log`.
+- [x] Manual build delete (`DELETE /api/builds/{id}`, row + steps + artifact
+      files, refusing an active or in-use build) and automatic retention
+      (`NULLNET_MAX_BUILDS`, default 20 — oldest builds pruned after each
+      new one finishes, skipping active/in-use ones).
 
 ## Phase 3 — Machine capability gate
 - [x] Hard gate: RAM/disk/CPU check, floor set from a real successful build (6 GB RAM).

@@ -1,6 +1,7 @@
 pub(crate) mod git_refs;
 mod local;
 pub(crate) mod queue;
+pub(crate) mod retention;
 
 pub(crate) use local::{LocalBuilder, LocalBuilderConfig};
 

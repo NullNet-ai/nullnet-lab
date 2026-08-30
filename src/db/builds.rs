@@ -89,4 +89,38 @@ impl BuildRepository {
             .await?;
         Ok(())
     }
+
+    /// Deletes this build's row — `build_steps.build_id` is `ON DELETE
+    /// CASCADE`, so its whole step history goes with it. Doesn't touch
+    /// anything on disk; see `builder::retention::delete_build`, the only
+    /// caller, for the artifact-file side of a build deletion.
+    pub(crate) async fn delete(&self, id: &str) -> anyhow::Result<()> {
+        let mut conn = self.conn.lock().await;
+        diesel::delete(dsl::builds.filter(dsl::id.eq(id)))
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    /// `true` if some *other* build row still has this exact
+    /// `artifact_path` — the artifact cache is keyed by commit+rustc+
+    /// target (see `builder::local::cache_key`), so a cache hit means
+    /// several builds legitimately share one packaged directory. Checked
+    /// before deleting a build's artifact files, so deleting one build
+    /// never deletes files another still-existing build (possibly a
+    /// Topology's current one) depends on.
+    pub(crate) async fn artifact_path_used_elsewhere(
+        &self,
+        artifact_path: &str,
+        exclude_id: &str,
+    ) -> anyhow::Result<bool> {
+        let mut conn = self.conn.lock().await;
+        let count: i64 = dsl::builds
+            .filter(dsl::artifact_path.eq(artifact_path))
+            .filter(dsl::id.ne(exclude_id))
+            .count()
+            .get_result(&mut *conn)
+            .await?;
+        Ok(count > 0)
+    }
 }

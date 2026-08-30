@@ -102,6 +102,41 @@ pub(crate) async fn get_build(State(db): State<db::Db>, Path(id): Path<String>) 
     .into_response()
 }
 
+/// Deletes one build outright: its full step history, the row itself, and
+/// its packaged artifact files on disk (unless another still-existing
+/// build shares them — see `builder::retention::delete_build`). Refuses
+/// (`409`) a build that's still queued/running, or one a Topology
+/// currently points at as its `current_build_id` — reassign or delete that
+/// Topology first. Also backs the automatic retention sweep
+/// (`builder::retention::prune_old_builds`), which applies the same two
+/// guards itself before ever calling `delete_build`.
+pub(crate) async fn delete_build(State(db): State<db::Db>, Path(id): Path<String>) -> impl IntoResponse {
+    let build = match db.builds().get(&id).await {
+        Ok(Some(b)) => b,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if builder::retention::is_active(&build.status) {
+        return (StatusCode::CONFLICT, "this build is still queued or running").into_response();
+    }
+    match builder::retention::is_in_use(&db, &id).await {
+        Ok(true) => {
+            return (
+                StatusCode::CONFLICT,
+                "this build is a Topology's current build — reassign or delete that Topology first",
+            )
+                .into_response();
+        }
+        Ok(false) => {}
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+
+    match builder::retention::delete_build(&db, &id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct CreateBuildRequest {
     git_ref: String,

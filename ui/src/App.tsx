@@ -124,6 +124,7 @@ export default function App() {
             buildId={openBuildId}
             topologies={topologies.data ?? []}
             onBack={() => setOpenBuildId(null)}
+            reloadBuilds={builds.reload}
           />
         ) : (
           <BuildsPage

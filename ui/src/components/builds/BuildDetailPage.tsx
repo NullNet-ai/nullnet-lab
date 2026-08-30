@@ -5,6 +5,7 @@ import { useFetch } from '../../hooks/useFetch'
 import { useIntervalWhen } from '../../hooks/useIntervalWhen'
 import { formatDuration, formatTimestamp } from '../../lib/format'
 import { StatusBadge } from '../layout/StatusBadge'
+import { DeleteBuildButton } from './DeleteBuildButton'
 
 const ACTIVE_BUILD_STATUSES = new Set(['pending', 'building'])
 
@@ -27,10 +28,12 @@ export function BuildDetailPage({
   buildId,
   topologies,
   onBack,
+  reloadBuilds,
 }: {
   buildId: string
   topologies: Topology[]
   onBack: () => void
+  reloadBuilds: () => void
 }) {
   const {
     data: build,
@@ -68,9 +71,18 @@ export function BuildDetailPage({
       {build && (
         <>
           <div className="mb-4 rounded-xl border border-slate-800 bg-slate-900 p-4">
-            <div className="mb-3 flex flex-wrap items-center gap-2.5">
-              <StatusBadge status={build.status} />
-              <span className="font-display text-lg font-bold">{build.git_ref}</span>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <StatusBadge status={build.status} />
+                <span className="font-display text-lg font-bold">{build.git_ref}</span>
+              </div>
+              <DeleteBuildButton
+                buildId={buildId}
+                onDeleted={() => {
+                  onBack()
+                  reloadBuilds()
+                }}
+              />
             </div>
             <dl className="grid grid-cols-2 gap-x-6 gap-y-2.5 border-t border-slate-800 pt-3 text-sm sm:grid-cols-4">
               <div>

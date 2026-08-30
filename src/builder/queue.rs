@@ -128,11 +128,22 @@ async fn run_queue(db: Db, mut rx: mpsc::Receiver<BuildTask>, jobs: BuildJobs, c
     }
 }
 
+/// Runs one build (`run_build_job_inner`), then — regardless of how it
+/// turned out — sweeps old builds down to the configured retention cap
+/// (`retention::prune_old_builds`). Pruning belongs here rather than
+/// inside `run_build_job_inner` itself so every exit path (no builder
+/// configured, the build failing outright, succeeding with or without a
+/// Topology to link) gets it without repeating the call at each `return`.
+async fn run_build_job(db: &Db, topology_id: Option<&str>, build_id: &str, git_ref: &str) {
+    run_build_job_inner(db, topology_id, build_id, git_ref).await;
+    let _ = super::retention::prune_old_builds(db).await;
+}
+
 /// Unchanged from `api::topologies`'s original per-request version — only
 /// *where* it's called from changed (the queue's worker, not a direct
 /// `tokio::spawn` in the HTTP handler) — plus `topology_id` now being
 /// optional, for a standalone build with nothing to point at on success.
-async fn run_build_job(db: &Db, topology_id: Option<&str>, build_id: &str, git_ref: &str) {
+async fn run_build_job_inner(db: &Db, topology_id: Option<&str>, build_id: &str, git_ref: &str) {
     let b = match super::from_db(db).await {
         Ok(Some(b)) => b,
         Ok(None) => {
