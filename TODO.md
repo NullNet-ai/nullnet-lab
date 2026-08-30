@@ -66,6 +66,14 @@ testable before moving to the next.
 - [x] Node role editing after creation (`PATCH /api/nodes/{id}/roles`).
 - [x] Enforce exactly one `runs_server` + one `runs_proxy` per Topology at
       assignment/role-edit time, not only inside `deploy::run`.
+- [x] Roles belong to the Topology, not the node: a node is created role-
+      less (no more role picker in `AddNodeForm`/`CreateNodeRequest`),
+      `assign_topology` resets `runs_server`/`runs_proxy` back to `false`
+      the moment a node actually moves to a different Topology (or the
+      pool) so a role never silently carries over, and `set_node_roles`
+      now refuses (`409`) on a node with no Topology at all. Role editing
+      only appears on Topology-scoped surfaces (`TopologyNodesPanel`, the
+      wizard's role step) — the plain Nodes tab shows it read-only.
 - [x] `deploy::teardown_node`: best-effort SSH cleanup (stop services, remove
       unit files, wipe `/root/nullnet`), wired into node reassignment and
       Topology delete. Not yet live-verified against the real Proxmox box.

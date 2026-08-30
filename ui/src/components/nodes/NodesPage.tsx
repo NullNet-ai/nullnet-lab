@@ -8,8 +8,19 @@ import { AddNodeForm } from './AddNodeForm'
 import { AssignNodeTopologyCell } from './AssignNodeTopologyCell'
 import { DeleteNodeButton } from './DeleteNodeButton'
 import { NodePowerButtons } from './NodePowerButtons'
-import { NodeRolesCell } from './NodeRolesCell'
 import { NodeStatusCell } from './NodeStatusCell'
+
+/** Plain, read-only summary of a node's current role — editing one lives
+ * only on its Topology's own page (`TopologyNodesPanel`'s `NodeRolesCell`)
+ * or the topology-creation wizard, never here: a role is that Topology's
+ * decision about the node, not the node's own to hand-edit from its pooled
+ * listing. */
+function roleSummary(n: Node): string {
+  if (n.runs_server && n.runs_proxy) return 'server + proxy'
+  if (n.runs_server) return 'server'
+  if (n.runs_proxy) return 'proxy'
+  return n.topology_id ? 'client only' : '—'
+}
 
 /** Nodes grouped by the backend they're pooled on, instead of one flat
  * table — a node's backend is what actually limits which Topology it can
@@ -33,21 +44,13 @@ export function NodesPage({
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
 
-  const save = async (fields: {
-    topologyId: string
-    backendId: string
-    name: string
-    runsServer: boolean
-    runsProxy: boolean
-  }) => {
+  const save = async (fields: { topologyId: string; backendId: string; name: string }) => {
     setSaving(true)
     setSaveError(null)
     try {
       const body: CreateNodeRequest = {
         backend_id: fields.backendId,
         name: fields.name,
-        runs_server: fields.runsServer,
-        runs_proxy: fields.runsProxy,
         ...(fields.topologyId ? { topology_id: fields.topologyId } : {}),
       }
       await fetchJson(API.nodes, {
@@ -75,7 +78,7 @@ export function NodesPage({
     <div>
       <PageHeader
         title="Nodes"
-        subtitle="Pooled per backend. Assign to a topology and set roles from here, or from that topology's page."
+        subtitle="Pooled per backend. Assign to a topology from here — its role is that topology's own decision, set from its page."
         action={
           !adding && (
             <button
@@ -130,9 +133,7 @@ export function NodesPage({
                       {(byBackend.get(b.id) ?? []).map((n) => (
                         <tr key={n.id} className="border-b border-slate-900 last:border-0">
                           <td className="py-2 pr-4">{n.name}</td>
-                          <td className="py-2 pr-4">
-                            <NodeRolesCell node={n} onChanged={reloadNodes} />
-                          </td>
+                          <td className="py-2 pr-4 text-slate-400">{roleSummary(n)}</td>
                           <td className="py-2 pr-4">
                             <AssignNodeTopologyCell node={n} topologies={topologies} onChanged={reloadNodes} />
                           </td>

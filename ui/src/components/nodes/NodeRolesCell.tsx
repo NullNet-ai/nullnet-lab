@@ -2,13 +2,16 @@ import { useState } from 'react'
 import { API, fetchJson } from '../../api/client'
 import type { Node, SetNodeRolesRequest } from '../../api/types'
 
-/** Editable `runs_server`/`runs_proxy` checkboxes for one node row — Phase 5
- * only let these be set at `create_node` time; this is Phase 7's way to flip
- * them afterward. Every node also always runs nullnet-client, shown as
- * plain text since it's universal, not a choice. Same busy/error/
- * `onChanged` pattern as `AssignNodeTopologyCell`; the backend enforces
- * "exactly one server + one proxy per topology" and returns its rejection
- * as plain text on `409`, surfaced here as-is. */
+/** Editable `runs_server`/`runs_proxy` checkboxes for one node — deliberately
+ * only ever rendered from a Topology-scoped surface (`TopologyNodesPanel`,
+ * the topology-creation wizard's role step), never the plain Nodes tab: a
+ * role is that Topology's decision about the node, not the node's own, and
+ * the backend enforces that directly (`409` on a node with no Topology at
+ * all — see `api::nodes::set_node_roles`). Every node also always runs
+ * nullnet-client, shown as plain text since it's universal, not a choice.
+ * Same busy/error/`onChanged` pattern as `AssignNodeTopologyCell`; the
+ * backend also enforces "exactly one server + one proxy per topology" and
+ * returns its rejection as plain text on `409`, surfaced here as-is. */
 export function NodeRolesCell({ node, onChanged }: { node: Node; onChanged: () => void }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)

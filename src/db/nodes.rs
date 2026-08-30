@@ -25,13 +25,18 @@ impl NodeRepository {
     /// `topology_id` is optional — a node is a resource pooled on a backend
     /// first, not owned by a Topology from creation; leave it `None` to add
     /// it to the pool unassigned, or pass one to assign it immediately.
+    ///
+    /// Always created role-less (`runs_server`/`runs_proxy` both `false`) —
+    /// a role is a Topology's decision about one of its own nodes, not a
+    /// property of the node itself (see `assign_topology`, which resets it
+    /// right back to this the moment the node leaves that decision behind);
+    /// `set_roles` is the only way to give it one, and only once it's
+    /// actually assigned somewhere.
     pub(crate) async fn create(
         &self,
         backend_id: &str,
         topology_id: Option<&str>,
         name: &str,
-        runs_server: bool,
-        runs_proxy: bool,
     ) -> anyhow::Result<Node> {
         let id = Uuid::new_v4().to_string();
         let ts = now();
@@ -40,8 +45,8 @@ impl NodeRepository {
             backend_id,
             topology_id,
             name,
-            runs_server,
-            runs_proxy,
+            runs_server: false,
+            runs_proxy: false,
             status: NodeStatus::Preparing.as_str(),
             created_at: ts,
             updated_at: ts,
@@ -268,6 +273,13 @@ impl NodeRepository {
     /// either way) — a `Preparing`/`Offline`/`Error` node stays that way;
     /// assignment alone must never make an offline node look "occupied and
     /// healthy".
+    ///
+    /// Also resets `runs_server`/`runs_proxy` back to `false` whenever
+    /// `topology_id` is actually *changing* (moving to a different Topology,
+    /// or leaving to the pool) — a role belongs to whichever Topology
+    /// decided it, so it must never silently carry over into the next one a
+    /// node joins. Calling this again with the *same* `topology_id` (no
+    /// real move) leaves whatever role it already has alone.
     pub(crate) async fn assign_topology(
         &self,
         id: &str,
@@ -288,11 +300,14 @@ impl NodeRepository {
         } else {
             current.status.as_str()
         };
+        let moving = current.topology_id.as_deref() != topology_id;
         diesel::update(dsl::nodes.filter(dsl::id.eq(id)))
             .set((
                 dsl::topology_id.eq(topology_id),
                 dsl::status.eq(new_status),
                 dsl::updated_at.eq(now()),
+                dsl::runs_server.eq(if moving { false } else { current.runs_server }),
+                dsl::runs_proxy.eq(if moving { false } else { current.runs_proxy }),
             ))
             .execute(&mut *conn)
             .await?;

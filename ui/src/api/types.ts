@@ -189,9 +189,13 @@ export type GitRefs = {
 
 /** `topology_id` is `null` until assigned — a node is a resource pooled on a
  * backend first, not owned by a Topology from creation. `runs_server`/
- * `runs_proxy` are independent, not mutually exclusive (a node can run
- * both); every node also always runs nullnet-client, which is universal
- * and isn't its own field. */
+ * `runs_proxy` are a *Topology's* decision about this node, not the node's
+ * own — always `false` on a freshly created or freshly (re)assigned node,
+ * only ever set afterward via `SetNodeRolesRequest`, and reset back to
+ * `false` the moment it leaves for a different Topology (or the pool).
+ * Independent, not mutually exclusive (a node can run both); every node
+ * also always runs nullnet-client, which is universal and isn't its own
+ * field. */
 export type Node = {
   id: string
   backend_id: string
@@ -210,13 +214,13 @@ export type Node = {
 }
 
 /** Body for `POST /api/nodes`. `topology_id` is optional — leave it out to add
- * the node to the backend's pool unassigned. */
+ * the node to the backend's pool unassigned. Always created role-less — a
+ * role is a Topology's decision about one of its own nodes (see
+ * `SetNodeRolesRequest`), never a property picked at node-creation time. */
 export type CreateNodeRequest = {
   topology_id?: string
   backend_id: string
   name: string
-  runs_server: boolean
-  runs_proxy: boolean
 }
 
 /** Body for `POST /api/nodes/{id}/power`. */
