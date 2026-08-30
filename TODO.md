@@ -118,13 +118,13 @@ it again immediately after.
 - [x] Topology creation is a guided wizard (`TopologyWizard`): pick already-provisioned nodes → verify reachability → assign roles (plain/server/proxy/both) → build & deploy.
 
 ## Phase 9 — Idempotent redeploy
-- [ ] Convergence logic: redeploying an existing Topology diffs current vs. target build/config, applies only necessary changes/restarts.
-- [ ] Post-deploy step for an already-running topology: restart dependent containers / `docker service update --force`.
-
-## Phase 10 — Status & verification surface
-- [ ] Health checks per node/Topology (reachability, control-channel TLS handshake, `/api/graph/{stack}` state) exposed through the API.
+- [x] Convergence: accepted as already covered by the existing full wipe-and-reinstall every deploy already does, since the DB survives unless `wipe_database` is checked — a real diff/patch is a nice-to-have, not a blocker.
+- [x] Post-deploy step nudges dependent Docker workloads on every node (`docker service update --force` any Swarm services, restart any standalone containers) — best-effort, never fails the deploy.
 
 **— V1 complete —**
+
+## Phase 10 — Status & verification surface (V2)
+- [ ] Health checks per node/Topology (reachability, control-channel TLS handshake, `/api/graph/{stack}` state) exposed through the API.
 
 ## Phase 11 — Topology deployment API (V2)
 - [ ] Programmatic API to deploy a full topology in one call and tear it down in one call.

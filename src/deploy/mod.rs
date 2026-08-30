@@ -199,6 +199,8 @@ async fn run_inner(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::R
         .await;
         let env = env_template::render_client_env(server_ip);
         deploy_role(ip, key_path, artifact_dir, "nullnet-client", &env).await?;
+
+        nudge_dependent_docker(db, topology_id, node, ip, key_path).await;
     }
 
     Ok(())
@@ -351,6 +353,54 @@ async fn deploy_role(
     )
     .await?;
     Ok(())
+}
+
+/// Best-effort nudge for anything running in Docker on this node that might
+/// depend on nullnet's own network path — nullnet's own `AGENTS.md` Gate 3
+/// calls out exactly these two manual steps after restarting nullnet the
+/// old, fully-manual way: a Swarm-mode service only picks up a changed
+/// network peer/config on `docker service update --force`, and a plain
+/// standalone container needs an outright restart to reattach. Always exits
+/// 0 — no `docker` binary, no Swarm, or no containers at all are all fine
+/// outcomes here, not failures, since most topologies are demoed without any
+/// real dependent workload on them yet.
+const NUDGE_DOCKER_CMD: &str = "if command -v docker >/dev/null 2>&1; then \
+     docker service ls -q 2>/dev/null | xargs -r -n1 docker service update --force >/dev/null 2>&1; \
+     docker ps -q 2>/dev/null | xargs -r docker restart >/dev/null 2>&1; \
+     fi; true";
+
+/// Runs `NUDGE_DOCKER_CMD` on `node` and folds the outcome into the deploy
+/// log rather than failing the whole deploy on it — see the command's own
+/// doc comment for why this is deliberately best-effort. Called once per
+/// node, right after that node's own nullnet-client has been (re)deployed.
+async fn nudge_dependent_docker(
+    db: &Db,
+    topology_id: &str,
+    node: &Node,
+    ip: &str,
+    key_path: &Path,
+) {
+    match ssh::exec(ip, key_path, NUDGE_DOCKER_CMD).await {
+        Ok(_) => {
+            log(
+                db,
+                topology_id,
+                &format!("nudged any dependent Docker workloads on {}", node.name),
+            )
+            .await;
+        }
+        Err(e) => {
+            log(
+                db,
+                topology_id,
+                &format!(
+                    "couldn't nudge Docker workloads on {} (continuing anyway): {e}",
+                    node.name
+                ),
+            )
+            .await;
+        }
+    }
 }
 
 /// Polls for the CA `nullnet-server` generates on its own first boot —
