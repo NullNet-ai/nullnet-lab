@@ -9,10 +9,11 @@ import { CreateBuildForm } from './CreateBuildForm'
 
 /** Full build history across every Topology, plus a way to start a new one
  * from here directly instead of only from that Topology's own page
- * (`TopologyBuildPanel`'s `TriggerBuildForm`) — same underlying call
- * either way, just with an explicit Topology picker up front. Reselecting
- * an existing build for a Topology still only happens on that Topology's
- * own page. */
+ * (`TopologyBuildPanel`'s `TriggerBuildForm`) — with an optional Topology
+ * picker up front: pick one to build for it directly (same call
+ * `TriggerBuildForm` makes), or leave it unassigned to just build ahead of
+ * time and assign it to a Topology later. Reselecting an existing build
+ * for a Topology still only happens on that Topology's own page. */
 export function BuildsPage({
   builds,
   buildsError,

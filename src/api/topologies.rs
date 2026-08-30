@@ -316,7 +316,8 @@ pub(crate) async fn trigger_build(
     jobs.register(topology_id.clone());
     queue
         .submit(BuildTask {
-            topology_id,
+            job_key: topology_id.clone(),
+            topology_id: Some(topology_id),
             build_id: build.id.clone(),
             git_ref: git_ref.to_string(),
         })

@@ -124,6 +124,13 @@ export type TriggerBuildRequest = {
   git_ref: string
 }
 
+/** Body for `POST /api/builds` — a standalone build, not tied to any
+ * Topology at creation (same shape as `TriggerBuildRequest`, just against
+ * a route with nothing to point at on success). */
+export type CreateBuildRequest = {
+  git_ref: string
+}
+
 /** Body for `PATCH /api/topologies/{id}/build` — points `current_build_id`
  * at any existing **Success** build, independent of triggering a new one. */
 export type SetTopologyBuildRequest = {

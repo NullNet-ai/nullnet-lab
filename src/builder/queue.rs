@@ -22,16 +22,21 @@ use super::Builder;
 use crate::db::Db;
 use crate::db::enums::BuildStatus;
 
-/// Tracks each Topology's in-flight (queued-or-running) build by `topology_id` —
-/// a presence set, not an `AbortHandle` registry like `api::nodes::
+/// Tracks each in-flight (queued-or-running) build by a job key — a
+/// presence set, not an `AbortHandle` registry like `api::nodes::
 /// NodeJobs`/`api::backends::GoldenTemplateJobs`: with no `DELETE /api/
 /// topologies/{id}` endpoint yet, nothing ever needs to cancel a build, only
-/// ask "is one already in flight for this Topology" (the `409` guard in
-/// `api::topologies::trigger_build`). `register` is called at *submit* time
-/// (right after `db.builds().create`), not once the worker actually starts
-/// the build, so two rapid triggers for the same Topology can't both queue
-/// before the flag is set. Revisit as a real registry if/when Topology
-/// deletion needs to cancel a queued-but-not-yet-started build.
+/// ask "is one already in flight for this key" (the `409` guard in
+/// `api::topologies::trigger_build`). For a Topology-scoped build the key is
+/// the Topology's id, so a second trigger for the same Topology is rejected
+/// while one's in flight; a standalone build (`api::builds::create_build`,
+/// not tied to any Topology) has no such race to guard against, so it keys
+/// on the new Build's own id instead, which is always unique and thus never
+/// rejects anything — see `BuildTask::job_key`. `register` is called at
+/// *submit* time (right after `db.builds().create`), not once the worker
+/// actually starts the build, so two rapid triggers can't both queue before
+/// the flag is set. Revisit as a real registry if/when Topology deletion
+/// needs to cancel a queued-but-not-yet-started build.
 #[derive(Clone, Default)]
 pub(crate) struct BuildJobs {
     running: Arc<Mutex<HashSet<String>>>,
@@ -42,21 +47,30 @@ impl BuildJobs {
         Self::default()
     }
 
-    pub(crate) fn register(&self, topology_id: String) {
-        self.running.lock().unwrap().insert(topology_id);
+    pub(crate) fn register(&self, job_key: String) {
+        self.running.lock().unwrap().insert(job_key);
     }
 
-    fn remove(&self, topology_id: &str) {
-        self.running.lock().unwrap().remove(topology_id);
+    fn remove(&self, job_key: &str) {
+        self.running.lock().unwrap().remove(job_key);
     }
 
-    pub(crate) fn is_running(&self, topology_id: &str) -> bool {
-        self.running.lock().unwrap().contains(topology_id)
+    pub(crate) fn is_running(&self, job_key: &str) -> bool {
+        self.running.lock().unwrap().contains(job_key)
     }
 }
 
 pub(crate) struct BuildTask {
-    pub(crate) topology_id: String,
+    /// The `BuildJobs` dedupe key this task was registered under — see
+    /// `BuildJobs`'s doc comment for what it is in each case. Cleared from
+    /// `BuildJobs` once this task finishes, regardless of outcome.
+    pub(crate) job_key: String,
+    /// `None` for a standalone build — `run_build_job` then skips pointing
+    /// any Topology's `current_build_id` at the result. A `Build` row
+    /// itself has no `topology_id` column (see `db::models::Build`), so a
+    /// build has never actually needed a Topology to exist; only this
+    /// link, made explicit here, is optional.
+    pub(crate) topology_id: Option<String>,
     pub(crate) build_id: String,
     pub(crate) git_ref: String,
 }
@@ -108,16 +122,17 @@ async fn run_queue(db: Db, mut rx: mpsc::Receiver<BuildTask>, jobs: BuildJobs, c
         let jobs_for_task = jobs.clone();
         tokio::spawn(async move {
             let _permit = permit; // held until this task finishes
-            run_build_job(&db, &task.topology_id, &task.build_id, &task.git_ref).await;
-            jobs_for_task.remove(&task.topology_id);
+            run_build_job(&db, task.topology_id.as_deref(), &task.build_id, &task.git_ref).await;
+            jobs_for_task.remove(&task.job_key);
         });
     }
 }
 
 /// Unchanged from `api::topologies`'s original per-request version — only
 /// *where* it's called from changed (the queue's worker, not a direct
-/// `tokio::spawn` in the HTTP handler).
-async fn run_build_job(db: &Db, topology_id: &str, build_id: &str, git_ref: &str) {
+/// `tokio::spawn` in the HTTP handler) — plus `topology_id` now being
+/// optional, for a standalone build with nothing to point at on success.
+async fn run_build_job(db: &Db, topology_id: Option<&str>, build_id: &str, git_ref: &str) {
     let b = match super::from_db(db).await {
         Ok(Some(b)) => b,
         Ok(None) => {
@@ -163,7 +178,11 @@ async fn run_build_job(db: &Db, topology_id: &str, build_id: &str, git_ref: &str
     }
 
     // `Builder::build` already recorded success/failure on the build row
-    // itself; only actually link it to the Topology on success.
+    // itself; only actually link it to the Topology on success, and only
+    // if there's a Topology to link it to at all.
+    let Some(topology_id) = topology_id else {
+        return;
+    };
     match db.builds().get(build_id).await {
         Ok(Some(row)) if row.status == BuildStatus::Success.as_str() => {
             let _ = db
@@ -212,7 +231,8 @@ mod tests {
             jobs.register(topology_id.clone());
             queue
                 .submit(BuildTask {
-                    topology_id: topology_id.clone(),
+                    job_key: topology_id.clone(),
+                    topology_id: Some(topology_id.clone()),
                     build_id: build.id,
                     git_ref: "main".to_string(),
                 })
