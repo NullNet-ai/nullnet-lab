@@ -6,7 +6,7 @@ testable before moving to the next.
 ## Phase 0 — Foundations
 - [x] Tech stack: axum + rust-embed-served React/TS/Vite UI in one binary.
 - [x] Docker images: `Dockerfile` (full build toolchain) and `Dockerfile.lts` (light).
-- [ ] CI: build both Docker images and push, tagged, to GHCR.
+- [x] CI: build both Docker images and push, tagged, to GHCR.
 
 ## Phase 1 — Core persistence & domain model
 - [x] Data model: `Backend`, `Node`, `Topology`, `Secret`, `Build` + migrations (Diesel/SQLite).
