@@ -144,6 +144,7 @@ it again immediately after.
 - [ ] Multi-node fanout of one stack (today: one nullable `node_id`, one node per stack).
 - [ ] Compose-content history/rollback (today: `PATCH` overwrites in place, last-write-wins).
 - [ ] Secrets/env-var interpolation for compose content (today: `compose_yaml` stored and pushed verbatim).
+- [x] Node service log viewer: `GET /api/nodes/{id}/logs/{service}` — live `journalctl -u {nullnet-server,nullnet-proxy,nullnet-client}` tail, not persisted; `TopologyDetailPage`'s new "Logs" block renders one collapsible, auto-refreshing viewer per node per service actually running there.
 
 ## Standing open items
 - [ ] Rustup Docker-overlay `EXDEV` failure: `ebpf/rust-toolchain.toml` (in

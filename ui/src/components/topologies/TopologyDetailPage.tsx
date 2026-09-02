@@ -8,6 +8,7 @@ import { RenameTopologyForm } from './RenameTopologyForm'
 import { TopologyBuildPanel } from './TopologyBuildPanel'
 import { TopologyConfigForm } from './TopologyConfigForm'
 import { TopologyDeployStatusCell } from './TopologyDeployStatusCell'
+import { TopologyLogsPanel } from './TopologyLogsPanel'
 import { TopologyNodesPanel } from './TopologyNodesPanel'
 
 /** Everything Phase 7 bolted onto the flat Topologies table as bare
@@ -56,6 +57,10 @@ export function TopologyDetailPage({
 
       <Block title="Nodes" aside={<span className="text-xs text-slate-500">exactly one server + one proxy required</span>}>
         <TopologyNodesPanel topology={topology} nodes={nodes} backends={backends} onChanged={onChanged} />
+      </Block>
+
+      <Block title="Logs" aside={<span className="text-xs text-slate-500">live journalctl tail per node/service</span>}>
+        <TopologyLogsPanel topology={topology} nodes={nodes} />
       </Block>
 
       <Block title="Stacks" aside={<span className="text-xs text-slate-500">docker-compose workloads, pinned to a node</span>}>

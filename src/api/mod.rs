@@ -163,6 +163,10 @@ pub(crate) fn router(
             post(nodes::restart_node_container),
         )
         .route(
+            "/api/nodes/{id}/logs/{service}",
+            get(nodes::get_node_service_log),
+        )
+        .route(
             "/api/stacks",
             get(stacks::list_stacks).post(stacks::create_stack),
         )

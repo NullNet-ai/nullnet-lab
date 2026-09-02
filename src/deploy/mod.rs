@@ -452,6 +452,46 @@ async fn deploy_role(
     Ok(())
 }
 
+/// The only three systemd units `deploy_role` ever installs — the sole
+/// valid values for a `service` path segment, checked by `validate_service`
+/// before it's ever interpolated into an SSH command string (same
+/// defense-in-depth `deploy::stacks::validate_name` follows for stack/
+/// container names, since this is user-facing input too — a node/topology
+/// operator picks which log to view).
+pub(crate) const NULLNET_SERVICES: [&str; 3] =
+    ["nullnet-server", "nullnet-proxy", "nullnet-client"];
+
+pub(crate) fn validate_service(service: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        NULLNET_SERVICES.contains(&service),
+        "unknown service {service:?} — must be one of {NULLNET_SERVICES:?}"
+    );
+    Ok(())
+}
+
+/// Tails one nullnet systemd unit's journal on `ip` — `journalctl -u
+/// {service}`, the standard way to inspect a systemd-managed process's
+/// output: `deploy_role` installs each role as a systemd unit (`systemctl
+/// enable --now`), not a plain nohup'd process, so there's no flat log file
+/// to `cat` instead. Never fails just because the unit has never started —
+/// `journalctl` itself still exits `0` and prints `-- No entries --`.
+/// Callers must run `validate_service` first; this re-checks it too so it's
+/// never callable with an unvalidated `service` by accident.
+pub(crate) async fn fetch_service_log(
+    ip: &str,
+    key_path: &Path,
+    service: &str,
+    lines: u32,
+) -> anyhow::Result<String> {
+    validate_service(service)?;
+    ssh::exec(
+        ip,
+        key_path,
+        &format!("journalctl -u {service} --no-pager -n {lines}"),
+    )
+    .await
+}
+
 /// Best-effort nudge for anything running in Docker on this node that might
 /// depend on nullnet's own network path — nullnet's own `AGENTS.md` Gate 3
 /// calls out exactly these two manual steps after restarting nullnet the
@@ -664,5 +704,19 @@ mod tests {
                 .to_string()
                 .contains("no IP yet")
         );
+    }
+
+    #[test]
+    fn validate_service_accepts_the_three_known_units() {
+        for s in NULLNET_SERVICES {
+            assert!(validate_service(s).is_ok());
+        }
+    }
+
+    #[test]
+    fn validate_service_rejects_anything_else() {
+        assert!(validate_service("nullnet-bogus").is_err());
+        assert!(validate_service("nullnet-server; rm -rf /").is_err());
+        assert!(validate_service("").is_err());
     }
 }

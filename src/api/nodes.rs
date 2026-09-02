@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
@@ -606,6 +606,53 @@ pub(crate) async fn restart_node_container(
     };
     match deploy::stacks::restart_container(ip, key.path(), &container).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LogsQuery {
+    /// How many trailing lines to tail — defaults to 200, clamped to
+    /// `[1, 2000]` so a stray huge value can't turn this into an
+    /// accidental full-journal dump over SSH.
+    lines: Option<u32>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct NodeLogsResponse {
+    service: String,
+    log: String,
+}
+
+/// Live `journalctl -u {service}` tail for one of this node's nullnet
+/// systemd units — same "what's true right now" reasoning as
+/// `get_node_containers`, not persisted or cached. `service` must be one of
+/// `deploy::NULLNET_SERVICES`; anything else is a `400` before any DB
+/// lookup or SSH round trip happens, same as `restart_node_container`
+/// validates `container` up front.
+pub(crate) async fn get_node_service_log(
+    State(db): State<db::Db>,
+    Path((id, service)): Path<(String, String)>,
+    Query(query): Query<LogsQuery>,
+) -> impl IntoResponse {
+    if let Err(e) = deploy::validate_service(&service) {
+        return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    }
+    let node = match db.nodes().get(&id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(ip) = node.ip.as_deref() else {
+        return (StatusCode::CONFLICT, "this node has no IP yet").into_response();
+    };
+    let key = match deploy::node_key(&db, &node).await {
+        Ok(k) => k,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let lines = query.lines.unwrap_or(200).clamp(1, 2000);
+    match deploy::fetch_service_log(ip, key.path(), &service, lines).await {
+        Ok(log) => Json(NodeLogsResponse { service, log }).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
     }
 }

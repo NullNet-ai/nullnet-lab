@@ -326,3 +326,17 @@ export type ContainerInfo = {
 export type NodeContainersResponse = {
   containers: ContainerInfo[]
 }
+
+/** The only three systemd units nullnet-lab ever installs — see
+ * `deploy::NULLNET_SERVICES`. Every node always runs `nullnet-client`;
+ * `nullnet-proxy`/`nullnet-server` only run where `Node.runs_proxy`/
+ * `runs_server` is set. */
+export type NullnetService = 'nullnet-server' | 'nullnet-proxy' | 'nullnet-client'
+
+/** `GET /api/nodes/{id}/logs/{service}` — a live `journalctl -u {service}`
+ * tail, not persisted or cached (same "what's true right now" reasoning as
+ * `NodeContainersResponse`). */
+export type NodeLogsResponse = {
+  service: string
+  log: string
+}
