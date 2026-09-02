@@ -508,6 +508,108 @@ pub(crate) async fn set_node_roles(
     }
 }
 
+#[derive(Serialize)]
+pub(crate) struct ContainerView {
+    id: String,
+    name: String,
+    image: String,
+    state: String,
+    status: String,
+    /// Set only when `stack` below matches one of this node's own pinned
+    /// Stacks — `None` for a container `docker compose` never labeled (or
+    /// one nullnet-lab simply doesn't know about).
+    stack_id: Option<String>,
+    stack_name: Option<String>,
+    managed: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct NodeContainersResponse {
+    containers: Vec<ContainerView>,
+}
+
+/// Live SSH query, not cached or persisted — container state is inherently
+/// "what's true right now" (same reasoning as `check_reachability`, the one
+/// other place this codebase does a fast inline SSH round trip instead of a
+/// background job). Every container `docker ps -a` finds is returned, not
+/// just ones from a Stack this node knows about — tagged `managed: true`
+/// when its compose-project label matches one of this node's pinned
+/// Stacks, so the legacy/out-of-band containers `deploy::
+/// nudge_dependent_docker` already tolerates get a clear "not ours" badge
+/// instead of being hidden.
+pub(crate) async fn get_node_containers(
+    State(db): State<db::Db>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let node = match db.nodes().get(&id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(ip) = node.ip.as_deref() else {
+        return (StatusCode::CONFLICT, "this node has no IP yet").into_response();
+    };
+    let key = match deploy::node_key(&db, &node).await {
+        Ok(k) => k,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let containers = match deploy::stacks::list_containers(ip, key.path()).await {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    };
+    let stacks = db.stacks().list_by_node(&id).await.unwrap_or_default();
+
+    let views = containers
+        .into_iter()
+        .map(|c| {
+            let matched = c
+                .stack
+                .as_deref()
+                .and_then(|project| stacks.iter().find(|s| s.name == project));
+            ContainerView {
+                id: c.id,
+                name: c.name,
+                image: c.image,
+                state: c.state,
+                status: c.status,
+                stack_id: matched.map(|s| s.id.clone()),
+                stack_name: c.stack,
+                managed: matched.is_some(),
+            }
+        })
+        .collect();
+
+    Json(NodeContainersResponse { containers: views }).into_response()
+}
+
+/// Restarts one container on this node by name — same image, no pull. For
+/// a pull-and-recreate, see `deploy::stacks::update` (one level up, at the
+/// Stack, not one container inside it).
+pub(crate) async fn restart_node_container(
+    State(db): State<db::Db>,
+    Path((id, container)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Err(e) = deploy::stacks::validate_name(&container) {
+        return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    }
+    let node = match db.nodes().get(&id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(ip) = node.ip.as_deref() else {
+        return (StatusCode::CONFLICT, "this node has no IP yet").into_response();
+    };
+    let key = match deploy::node_key(&db, &node).await {
+        Ok(k) => k,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    match deploy::stacks::restart_container(ip, key.path(), &container).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    }
+}
+
 /// Decrypts `backend_id`'s stored credential and constructs its adapter.
 /// `None` on any failure along the way (backend gone, bad credential,
 /// unknown kind) — every caller here treats that as "can't reach the

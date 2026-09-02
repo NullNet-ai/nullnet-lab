@@ -12,6 +12,7 @@ mod capability;
 mod error;
 mod health;
 mod nodes;
+mod stacks;
 mod topologies;
 
 use axum::Router;
@@ -38,6 +39,7 @@ struct AppState {
     build_jobs: topologies::BuildJobs,
     build_queue: BuildQueueHandle,
     deploy_jobs: topologies::DeployJobs,
+    stack_jobs: stacks::StackJobs,
 }
 
 impl FromRef<AppState> for db::Db {
@@ -76,6 +78,12 @@ impl FromRef<AppState> for topologies::DeployJobs {
     }
 }
 
+impl FromRef<AppState> for stacks::StackJobs {
+    fn from_ref(state: &AppState) -> Self {
+        state.stack_jobs.clone()
+    }
+}
+
 pub(crate) fn router(
     db: db::Db,
     build_jobs: topologies::BuildJobs,
@@ -88,6 +96,7 @@ pub(crate) fn router(
         build_jobs,
         build_queue,
         deploy_jobs: topologies::DeployJobs::new(),
+        stack_jobs: stacks::StackJobs::new(),
     };
     Router::new()
         .route("/api/health", get(health::health))
@@ -145,6 +154,24 @@ pub(crate) fn router(
             patch(nodes::assign_node_topology),
         )
         .route("/api/nodes/{id}/roles", patch(nodes::set_node_roles))
+        .route(
+            "/api/nodes/{id}/containers",
+            get(nodes::get_node_containers),
+        )
+        .route(
+            "/api/nodes/{id}/containers/{container}/restart",
+            post(nodes::restart_node_container),
+        )
+        .route(
+            "/api/stacks",
+            get(stacks::list_stacks).post(stacks::create_stack),
+        )
+        .route(
+            "/api/stacks/{id}",
+            patch(stacks::patch_stack).delete(stacks::delete_stack),
+        )
+        .route("/api/stacks/{id}/apply", post(stacks::apply_stack))
+        .route("/api/stacks/{id}/update", post(stacks::update_stack))
         .fallback(static_handler)
         .with_state(state)
 }

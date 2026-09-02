@@ -10,6 +10,7 @@
 pub(crate) mod env_template;
 pub(crate) mod reachability;
 pub(crate) mod ssh;
+pub(crate) mod stacks;
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 use ssh::TempKeyFile;
 
 use crate::db::Db;
-use crate::db::enums::{BuildStatus, DeployStatus, NodeStatus};
+use crate::db::enums::{BuildStatus, DeployStatus, NodeStatus, StackStatus};
 use crate::db::models::Node;
 
 const CA_POLL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -201,6 +202,7 @@ async fn run_inner(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::R
         deploy_role(ip, key_path, artifact_dir, "nullnet-client", &env).await?;
 
         nudge_dependent_docker(db, topology_id, node, ip, key_path).await;
+        apply_stacks_for_node(db, topology_id, node, ip, key_path).await;
     }
 
     Ok(())
@@ -252,11 +254,42 @@ async fn clean_node(ip: &str, key_path: &Path) -> anyhow::Result<()> {
 /// `api::nodes::assign_node_topology` whenever `topology_id` changes away
 /// from a Topology that has ever deployed successfully.
 ///
+/// Also tears down (and unpins) every Stack currently pinned to this node —
+/// a Stack's config lives on the Topology, not the node, but whatever
+/// `docker compose` actually started on this specific node has to come down
+/// with it, same as nullnet's own services do.
+///
 /// Deliberately swallows every error into the node's own log rather than
 /// propagating it — the node may already be unreachable (powered off,
 /// destroyed on the backend, network changed), and none of that is a
 /// reason to block the reassignment that triggered this.
 pub(crate) async fn teardown_node(db: &Db, node: &Node) {
+    if let Some(ip) = node.ip.as_deref()
+        && let Ok(key) = node_key(db, node).await
+        && let Ok(pinned) = db.stacks().list_by_node(&node.id).await
+    {
+        for stack in pinned {
+            match stacks::remove(ip, key.path(), &stack.name).await {
+                Ok(()) => {
+                    let _ = db
+                        .stacks()
+                        .append_log(&stack.id, &format!("torn down (node {} left)", node.name))
+                        .await;
+                }
+                Err(e) => {
+                    let _ = db
+                        .stacks()
+                        .append_log(
+                            &stack.id,
+                            &format!("best-effort teardown failed (node may be unreachable): {e}"),
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+    let _ = db.stacks().clear_node_assignment_for_node(&node.id).await;
+
     let Some(ip) = node.ip.as_deref() else {
         // Never got an IP (still preparing, or provisioning never got that
         // far) — nothing could ever have been deployed to it.
@@ -290,6 +323,70 @@ pub(crate) async fn teardown_node(db: &Db, node: &Node) {
                     &format!("teardown: best-effort cleanup failed (node may be unreachable): {e}"),
                 )
                 .await;
+        }
+    }
+}
+
+/// Best-effort (re)applies every Stack currently pinned to `node` — called
+/// once per node, right after `nudge_dependent_docker`, so a Stack's
+/// workload survives a node being wiped and redeployed rather than silently
+/// vanishing until an operator remembers to reapply it by hand. Never
+/// `update` (never pulls) — a routine redeploy must not silently re-pull a
+/// `:latest` tag; that's `POST /api/stacks/{id}/update`'s job, triggered
+/// explicitly. Never fails the surrounding deploy, same contract as
+/// `nudge_dependent_docker`.
+async fn apply_stacks_for_node(db: &Db, topology_id: &str, node: &Node, ip: &str, key_path: &Path) {
+    let pinned = match db.stacks().list_by_node(&node.id).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            log(
+                db,
+                topology_id,
+                &format!(
+                    "couldn't list stacks for {} (continuing anyway): {e}",
+                    node.name
+                ),
+            )
+            .await;
+            return;
+        }
+    };
+    for stack in pinned {
+        if stack.topology_id != topology_id {
+            // Defensive: a stack should only ever be pinned to a node
+            // that's actually assigned to its own Topology, but nothing
+            // enforces that invariant at the DB layer, so skip rather than
+            // apply someone else's stack here.
+            continue;
+        }
+        match stacks::apply(ip, key_path, &stack.name, &stack.compose_yaml).await {
+            Ok(_) => {
+                let _ = db
+                    .stacks()
+                    .finish_apply(&stack.id, StackStatus::Running, None)
+                    .await;
+                log(
+                    db,
+                    topology_id,
+                    &format!("applied stack '{}' on {}", stack.name, node.name),
+                )
+                .await;
+            }
+            Err(e) => {
+                let _ = db
+                    .stacks()
+                    .finish_apply(&stack.id, StackStatus::Failed, Some(&e.to_string()))
+                    .await;
+                log(
+                    db,
+                    topology_id,
+                    &format!(
+                        "couldn't apply stack '{}' on {} (continuing anyway): {e}",
+                        stack.name, node.name
+                    ),
+                )
+                .await;
+            }
         }
     }
 }

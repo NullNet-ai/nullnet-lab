@@ -133,6 +133,18 @@ it again immediately after.
 ## Phase 12 — AI assistant (V2)
 - [ ] In-UI assistant answering questions about the system, with context over Lab state and docs.
 
+## Phase 13 — Application workload deployment (docker-compose stacks)
+- [x] `Stack` data model (`stacks` table): owned by a Topology, pinned to at most one of its currently assigned nodes — same "Topology is durable, Node is disposable" pattern as node roles, so a stack's config survives a node being wiped/reassigned/replaced.
+- [x] `deploy::stacks`: pushes a stack's compose file to `/root/nullnet-lab-stacks/{name}/` (deliberately outside `/root/nullnet`, so `clean_node`'s wipe never takes it out) and drives `docker compose up -d` / `pull && up -d` / `down` over the existing SSH transport.
+- [x] Every stack name / container name is validated against a strict charset before ever being interpolated into a command string run over SSH as root — the first place in this codebase user-authored data reaches that path.
+- [x] `deploy::run`'s per-node loop best-effort reapplies every stack pinned to that node on every redeploy (never `update` — never re-pulls); `teardown_node` best-effort tears a node's pinned stacks down (and unpins them) when it leaves its Topology.
+- [x] API: `GET/POST /api/stacks`, `PATCH/DELETE /api/stacks/{id}`, `POST /api/stacks/{id}/apply|update`; `GET /api/nodes/{id}/containers` (live `docker ps -a` query, tags each container `managed` against this node's pinned stacks) and `POST /api/nodes/{id}/containers/{name}/restart`.
+- [x] UI: `StacksPanel` on `TopologyDetailPage` (define/pin/apply/update/delete, inline compose editor); first-ever per-node detail page (`NodeDetailPage`, modeled on `BuildDetailPage`) showing live containers with a restart action, linked from `NodesPage`.
+- [ ] Live-verified end-to-end against the real Proxmox box — covered so far only by unit tests (`deploy::stacks`, `db::stacks`) and `cargo build`/`clippy`/`fmt`/`tsc`/`eslint`, not a real `docker compose` run on a real node.
+- [ ] Multi-node fanout of one stack (today: one nullable `node_id`, one node per stack).
+- [ ] Compose-content history/rollback (today: `PATCH` overwrites in place, last-write-wins).
+- [ ] Secrets/env-var interpolation for compose content (today: `compose_yaml` stored and pushed verbatim).
+
 ## Standing open items
 - [ ] Rustup Docker-overlay `EXDEV` failure: `ebpf/rust-toolchain.toml` (in
       the `nullnet` repo) pins a floating `channel = "nightly"`, so rustup

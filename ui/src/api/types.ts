@@ -266,3 +266,63 @@ export type ReachabilityPair = {
 export type CheckReachabilityResponse = {
   pairs: ReachabilityPair[]
 }
+
+/** `stacks` row status — see `db::enums::StackStatus`. A stack row only
+ * ever exists once created (like `Node`/`GoldenTemplate`), so there's no
+ * "never applied at all" `null` state the way `Topology.deploy_status`
+ * needs — `pending` covers that instead. */
+export type StackStatusValue = 'pending' | 'applying' | 'running' | 'failed'
+
+/** One docker-compose stack, owned by a Topology and pinned to at most one
+ * of its currently assigned nodes — see `src/db/migrations/
+ * 2026-09-01-000018_create_stacks` for why this belongs to the Topology
+ * rather than the Node. `node_id` is `null` until pinned. */
+export type Stack = {
+  id: string
+  topology_id: string
+  node_id: string | null
+  name: string
+  compose_yaml: string
+  status: StackStatusValue
+  log: string
+  error_message: string | null
+  applied_at: number | null
+  created_at: number
+  updated_at: number
+}
+
+/** Body for `POST /api/stacks`. `node_id` is optional — leave it out to
+ * define the stack before deciding which of the topology's nodes runs it. */
+export type CreateStackRequest = {
+  topology_id: string
+  name: string
+  compose_yaml?: string
+  node_id?: string
+}
+
+/** Body for `PATCH /api/stacks/{id}`. Every field optional — omitted means
+ * "leave unchanged"; `node_id: null` unpins, `node_id: <id>` pins (moving
+ * straight from one pinned node to another is handled in one call). */
+export type UpdateStackRequest = {
+  compose_yaml?: string
+  node_id?: string | null
+}
+
+/** `GET /api/nodes/{id}/containers` — every container `docker ps -a` finds
+ * on this node, managed by nullnet-lab or not. `managed` is true only when
+ * `stack_id` matched one of this node's own pinned Stacks by compose-
+ * project label. */
+export type ContainerInfo = {
+  id: string
+  name: string
+  image: string
+  state: string
+  status: string
+  stack_id: string | null
+  stack_name: string | null
+  managed: boolean
+}
+
+export type NodeContainersResponse = {
+  containers: ContainerInfo[]
+}
