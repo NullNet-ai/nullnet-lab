@@ -99,3 +99,16 @@ text_enum!(DeployStatus {
     Success => "success",
     Failed => "failed",
 });
+
+// Pending: created, never applied. Applying: an apply/update job is
+// currently running for this stack. Running: the last apply/update
+// succeeded. Failed: the last apply/update failed (see the row's
+// `error_message`). Like `Node`/`GoldenTemplate`, a stack row only ever
+// exists once created, so there's no "never applied at all" `None` state to
+// carve out the way `DeployStatus` needs on `Topology`.
+text_enum!(StackStatus {
+    Pending => "pending",
+    Applying => "applying",
+    Running => "running",
+    Failed => "failed",
+});

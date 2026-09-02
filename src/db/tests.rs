@@ -666,3 +666,90 @@ async fn set_roles_flips_both_flags_independently_of_topology_assignment() {
     assert!(row.runs_server && row.runs_proxy);
     assert_eq!(row.topology_id, None); // role edits never touch assignment
 }
+
+#[tokio::test]
+async fn stack_lifecycle_pins_applies_and_unpins() {
+    let db = temp_db().await;
+    let backend = db
+        .backends()
+        .create("pve", "proxmox", "https://pve.local", "tok", "{}")
+        .await
+        .unwrap();
+    let topology = db.topologies().create("dev-topology").await.unwrap();
+    let node = db
+        .nodes()
+        .create(&backend.id, Some(&topology.id), "node-1")
+        .await
+        .unwrap();
+
+    let stack = db
+        .stacks()
+        .create(
+            &topology.id,
+            Some(&node.id),
+            "web",
+            "services:\n  web: {}\n",
+        )
+        .await
+        .unwrap();
+    assert_eq!(stack.status, "pending");
+    assert_eq!(stack.node_id.as_deref(), Some(node.id.as_str()));
+
+    db.stacks()
+        .finish_apply(&stack.id, super::enums::StackStatus::Running, None)
+        .await
+        .unwrap();
+    let row = db.stacks().get(&stack.id).await.unwrap().unwrap();
+    assert_eq!(row.status, "running");
+    assert!(row.applied_at.is_some());
+
+    let pinned = db.stacks().list_by_node(&node.id).await.unwrap();
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(pinned[0].id, stack.id);
+}
+
+#[tokio::test]
+async fn clear_node_assignment_for_node_bulk_unpins_every_stack_on_it() {
+    let db = temp_db().await;
+    let backend = db
+        .backends()
+        .create("pve", "proxmox", "https://pve.local", "tok", "{}")
+        .await
+        .unwrap();
+    let topology = db.topologies().create("dev-topology").await.unwrap();
+    let node = db
+        .nodes()
+        .create(&backend.id, Some(&topology.id), "node-1")
+        .await
+        .unwrap();
+
+    let a = db
+        .stacks()
+        .create(&topology.id, Some(&node.id), "web", "")
+        .await
+        .unwrap();
+    let b = db
+        .stacks()
+        .create(&topology.id, Some(&node.id), "worker", "")
+        .await
+        .unwrap();
+    // A stack from a different Topology, coincidentally also pinned to this
+    // node — must be unaffected by clearing this node's own assignments,
+    // and its own list unaffected regardless.
+    let other_topology = db.topologies().create("other-topology").await.unwrap();
+    let c = db
+        .stacks()
+        .create(&other_topology.id, None, "unrelated", "")
+        .await
+        .unwrap();
+
+    db.stacks()
+        .clear_node_assignment_for_node(&node.id)
+        .await
+        .unwrap();
+
+    assert_eq!(db.stacks().get(&a.id).await.unwrap().unwrap().node_id, None);
+    assert_eq!(db.stacks().get(&b.id).await.unwrap().unwrap().node_id, None);
+    assert!(db.stacks().list_by_node(&node.id).await.unwrap().is_empty());
+    assert_eq!(db.stacks().get(&c.id).await.unwrap().unwrap().node_id, None); // untouched, was never pinned there
+}

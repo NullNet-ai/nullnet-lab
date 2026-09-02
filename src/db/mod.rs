@@ -21,6 +21,7 @@ pub(crate) mod models;
 pub(crate) mod nodes;
 mod schema;
 pub(crate) mod secrets;
+mod stacks;
 #[cfg(test)]
 mod tests;
 mod topologies;
@@ -111,6 +112,10 @@ impl Db {
 
     pub(crate) fn secrets(&self) -> secrets::SecretRepository {
         secrets::SecretRepository::new(self.conn.clone())
+    }
+
+    pub(crate) fn stacks(&self) -> stacks::StackRepository {
+        stacks::StackRepository::new(self.conn.clone())
     }
 }
 

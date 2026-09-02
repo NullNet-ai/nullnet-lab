@@ -1,6 +1,7 @@
-import type { Backend, Build, Node, Topology } from '../../api/types'
+import type { Backend, Build, Node, Stack, Topology } from '../../api/types'
 import { Block } from '../layout/Block'
 import { StatusBadge } from '../layout/StatusBadge'
+import { StacksPanel } from '../stacks/StacksPanel'
 import { DeleteTopologyButton } from './DeleteTopologyButton'
 import { DeployTopologyButton } from './DeployTopologyButton'
 import { RenameTopologyForm } from './RenameTopologyForm'
@@ -18,6 +19,7 @@ export function TopologyDetailPage({
   nodes,
   builds,
   backends,
+  stacks,
   onBack,
   onChanged,
   onDeleted,
@@ -26,6 +28,7 @@ export function TopologyDetailPage({
   nodes: Node[]
   builds: Build[]
   backends: Backend[]
+  stacks: Stack[]
   onBack: () => void
   onChanged: () => void
   onDeleted: () => void
@@ -53,6 +56,10 @@ export function TopologyDetailPage({
 
       <Block title="Nodes" aside={<span className="text-xs text-slate-500">exactly one server + one proxy required</span>}>
         <TopologyNodesPanel topology={topology} nodes={nodes} backends={backends} onChanged={onChanged} />
+      </Block>
+
+      <Block title="Stacks" aside={<span className="text-xs text-slate-500">docker-compose workloads, pinned to a node</span>}>
+        <StacksPanel topology={topology} stacks={stacks} nodes={nodes} onChanged={onChanged} />
       </Block>
 
       <Block title="Build">

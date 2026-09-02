@@ -1,7 +1,8 @@
 use diesel::prelude::*;
 
 use super::schema::{
-    backends, build_steps, builder_config, builds, golden_templates, nodes, secrets, topologies,
+    backends, build_steps, builder_config, builds, golden_templates, nodes, secrets, stacks,
+    topologies,
 };
 
 #[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
@@ -293,6 +294,64 @@ pub(crate) struct NewBuilderConfigRow<'a> {
     pub(crate) kind: &'a str,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
+}
+
+/// One docker-compose stack, owned by a Topology and pinned to at most one
+/// of its currently assigned nodes — see the migration's own doc comment
+/// (`2026-09-01-000018_create_stacks`) for why this belongs to the Topology
+/// rather than the Node.
+#[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
+#[diesel(table_name = stacks)]
+#[diesel(primary_key(id))]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct Stack {
+    pub(crate) id: String,
+    pub(crate) topology_id: String,
+    /// `None` until pinned to one of the Topology's nodes — see
+    /// `StackRepository::assign_node`, the only way this ever changes.
+    pub(crate) node_id: Option<String>,
+    pub(crate) name: String,
+    pub(crate) compose_yaml: String,
+    pub(crate) status: String,
+    pub(crate) log: String,
+    pub(crate) error_message: Option<String>,
+    /// Only moves forward on a successful apply/update — see
+    /// `StackRepository::finish_apply`.
+    pub(crate) applied_at: Option<i64>,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+#[derive(Insertable, Debug, Clone)]
+#[diesel(table_name = stacks)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct NewStack<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) topology_id: &'a str,
+    pub(crate) node_id: Option<&'a str>,
+    pub(crate) name: &'a str,
+    pub(crate) compose_yaml: &'a str,
+    pub(crate) status: &'a str,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+/// Partial update: every field is `Option`, and diesel's `AsChangeset` skips
+/// any column whose field is `None` — callers only pass what changed.
+/// `node_id` is deliberately not here — it sometimes needs to be explicitly
+/// nulled (unpinning a stack), which this "`None` = don't touch" convention
+/// can't express, so it gets its own `StackRepository::assign_node` setter
+/// instead (same reason `nodes.topology_id` isn't in `NodeUpdate`).
+#[derive(AsChangeset, Debug, Clone, Default)]
+#[diesel(table_name = stacks)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct StackUpdate<'a> {
+    pub(crate) compose_yaml: Option<&'a str>,
+    pub(crate) status: Option<&'a str>,
+    pub(crate) log: Option<&'a str>,
+    pub(crate) error_message: Option<&'a str>,
+    pub(crate) applied_at: Option<i64>,
+    pub(crate) updated_at: Option<i64>,
 }
 
 #[derive(Queryable, Selectable, Identifiable, Debug, Clone)]

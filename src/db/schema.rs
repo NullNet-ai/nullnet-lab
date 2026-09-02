@@ -104,6 +104,22 @@ diesel::table! {
 }
 
 diesel::table! {
+    stacks (id) {
+        id -> Text,
+        topology_id -> Text,
+        node_id -> Nullable<Text>,
+        name -> Text,
+        compose_yaml -> Text,
+        status -> Text,
+        log -> Text,
+        error_message -> Nullable<Text>,
+        applied_at -> Nullable<BigInt>,
+        created_at -> BigInt,
+        updated_at -> BigInt,
+    }
+}
+
+diesel::table! {
     golden_templates (id) {
         id -> Text,
         backend_id -> Text,
@@ -122,6 +138,8 @@ diesel::joinable!(nodes -> topologies (topology_id));
 diesel::joinable!(secrets -> topologies (topology_id));
 diesel::joinable!(golden_templates -> backends (backend_id));
 diesel::joinable!(build_steps -> builds (build_id));
+diesel::joinable!(stacks -> topologies (topology_id));
+diesel::joinable!(stacks -> nodes (node_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
     backends,
@@ -132,4 +150,5 @@ diesel::allow_tables_to_appear_in_same_query!(
     secrets,
     builder_config,
     golden_templates,
+    stacks,
 );

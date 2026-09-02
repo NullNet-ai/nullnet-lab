@@ -32,6 +32,7 @@ export function NodesPage({
   reloadNodes,
   topologies,
   backends,
+  onOpen,
 }: {
   nodes: Node[] | null
   nodesError: string | null
@@ -39,6 +40,8 @@ export function NodesPage({
   reloadNodes: () => void
   topologies: Topology[]
   backends: Backend[]
+  /** Opens this node's `NodeDetailPage` (live container list) — see `App`. */
+  onOpen: (nodeId: string) => void
 }) {
   const [adding, setAdding] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -126,6 +129,7 @@ export function NodesPage({
                         <th className="border-b border-slate-800 pb-2 pr-4 font-medium">IP</th>
                         <th className="border-b border-slate-800 pb-2 pr-4 font-medium">status</th>
                         <th className="border-b border-slate-800 pb-2 pr-4 font-medium">power</th>
+                        <th className="border-b border-slate-800 pb-2 pr-4 font-medium"></th>
                         <th className="border-b border-slate-800 pb-2 font-medium"></th>
                       </tr>
                     </thead>
@@ -145,6 +149,14 @@ export function NodesPage({
                           </td>
                           <td className="py-2 pr-4">
                             <NodePowerButtons node={n} onChanged={reloadNodes} />
+                          </td>
+                          <td className="py-2 pr-4">
+                            <button
+                              onClick={() => onOpen(n.id)}
+                              className="text-xs text-slate-400 underline decoration-slate-600 underline-offset-2 hover:text-slate-200"
+                            >
+                              containers →
+                            </button>
                           </td>
                           <td className="py-2">
                             <DeleteNodeButton nodeId={n.id} onDeleted={reloadNodes} />
