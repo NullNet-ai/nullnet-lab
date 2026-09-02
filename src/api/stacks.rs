@@ -304,30 +304,47 @@ async fn precheck_action(
 /// Shared precheck + job bookkeeping for `apply_stack`/`update_stack` — the
 /// two differ only in which `deploy::stacks` function actually runs against
 /// the node, so that alone is left to each caller's own spawned task.
+///
+/// `Err` is boxed — `axum::response::Response` is well over clippy's
+/// `result_large_err` threshold (128 bytes), and this function returns
+/// through several early `Err` paths, so leaving it unboxed would make
+/// every one of those a large stack copy.
 async fn precheck_and_start(
     db: &db::Db,
     jobs: &StackJobs,
     id: &str,
-) -> Result<(db::models::Stack, Node), axum::response::Response> {
+) -> Result<(db::models::Stack, Node), Box<axum::response::Response>> {
     let stack = match db.stacks().get(id).await {
         Ok(Some(row)) => row,
-        Ok(None) => return Err(StatusCode::NOT_FOUND.into_response()),
-        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
+        Ok(None) => return Err(Box::new(StatusCode::NOT_FOUND.into_response())),
+        Err(e) => {
+            return Err(Box::new(
+                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            ));
+        }
     };
     if jobs.is_running(id) {
-        return Err((
-            StatusCode::CONFLICT,
-            "an apply/update is already running for this stack",
-        )
-            .into_response());
+        return Err(Box::new(
+            (
+                StatusCode::CONFLICT,
+                "an apply/update is already running for this stack",
+            )
+                .into_response(),
+        ));
     }
     let node = match precheck_action(db, &stack).await {
         Ok(Ok(node)) => node,
-        Ok(Err(message)) => return Err((StatusCode::CONFLICT, message).into_response()),
-        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
+        Ok(Err(message)) => return Err(Box::new((StatusCode::CONFLICT, message).into_response())),
+        Err(e) => {
+            return Err(Box::new(
+                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            ));
+        }
     };
     if let Err(e) = db.stacks().set_status(id, StackStatus::Applying).await {
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response());
+        return Err(Box::new(
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        ));
     }
     Ok((stack, node))
 }
@@ -343,7 +360,7 @@ pub(crate) async fn apply_stack(
 ) -> impl IntoResponse {
     let (stack, node) = match precheck_and_start(&db, &jobs, &id).await {
         Ok(ok) => ok,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
 
     let jobs_for_task = jobs.clone();
@@ -387,7 +404,7 @@ pub(crate) async fn update_stack(
 ) -> impl IntoResponse {
     let (stack, node) = match precheck_and_start(&db, &jobs, &id).await {
         Ok(ok) => ok,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
 
     let jobs_for_task = jobs.clone();
