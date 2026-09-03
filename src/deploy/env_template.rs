@@ -16,14 +16,19 @@ use crate::db::secrets::TopologySecrets;
 
 /// V1 defaults, now operator-overridable per-Topology (Phase 7's
 /// `net_type`/`*_ports` columns) — these remain what a Topology gets until
-/// an operator sets an override. Covers the two known "you lose access"
+/// an operator sets an override. Covers the known "you lose access"
 /// gotchas: losing SSH (22) the moment the client's default-deny firewall
-/// attaches, and Docker Swarm's manager/gossip/overlay ports (2377/7946/
-/// 4789) going dark on a strict node.
+/// attaches, Docker Swarm's manager/gossip/overlay ports (2377/7946/4789)
+/// going dark on a strict node, and — on the *egress* side — a strict
+/// node's own `docker compose pull` going dark against image registries
+/// (80/443) the moment its `nullnet-client` first attaches the firewall
+/// (only the topology's one egress-gateway/proxy node is otherwise
+/// unrestricted; every other node, including a freshly added one on its
+/// very first deploy, is bound by this list from the start).
 const DEFAULT_NET_TYPE: &str = "VXLAN";
 const DEFAULT_INGRESS_TCP: &str = "22,2377";
 const DEFAULT_INGRESS_UDP: &str = "7946,4789";
-const DEFAULT_EGRESS_TCP: &str = "2377";
+const DEFAULT_EGRESS_TCP: &str = "80,443,2377";
 const DEFAULT_EGRESS_UDP: &str = "53,123,7946,4789";
 
 /// `INGRESS_ALLOW_TCP_PORTS` isn't just an operator-facing preference — it's
@@ -219,10 +224,13 @@ mod tests {
         assert!(env.contains("PROXY_IP=10.0.0.5"));
         assert!(env.contains("CONTROL_SERVICE_TLS_SAN=10.0.0.9"));
         assert!(env.contains("NET_TYPE=VXLAN"));
-        // The two known "you lose access" gotchas: SSH, and Docker Swarm's
+        // The known "you lose access" gotchas: SSH, and Docker Swarm's
         // manager/gossip/overlay ports.
         assert!(env.contains("INGRESS_ALLOW_TCP_PORTS=22,2377"));
         assert!(env.contains("INGRESS_ALLOW_UDP_PORTS=7946,4789"));
+        // And the egress-side gotcha: a strict node's own `docker compose
+        // pull` needs 80/443 open to reach image registries at all.
+        assert!(env.contains("EGRESS_ALLOW_TCP_PORTS=80,443,2377"));
     }
 
     #[test]
