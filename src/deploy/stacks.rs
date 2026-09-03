@@ -38,6 +38,23 @@ pub(crate) fn validate_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// nullnet-server pauses a service's backend container(s) once idle (see
+/// `members/nullnet-server`'s own timeout/reaper) to save resources
+/// between proxied connections — entirely outside nullnet-lab's control or
+/// knowledge. Docker refuses a plain `start` (what `docker compose up -d`
+/// issues for an already-created container) against a paused container:
+/// `Error response from daemon: cannot start a paused container, try
+/// unpause instead`. Run before every `up -d` so a stack that happens to be
+/// paused reapplies cleanly instead of erroring; harmless (and ignored via
+/// `;`, not `&&`) when nothing is paused, including on a stack's very first
+/// `apply` where no containers exist yet at all.
+fn unpause_then_up(name: &str, dir: &str) -> String {
+    format!(
+        "docker compose -p {name} -f {dir}/docker-compose.yml unpause 2>/dev/null; \
+         docker compose -p {name} -f {dir}/docker-compose.yml up -d --remove-orphans"
+    )
+}
+
 /// Pushes `compose_yaml` and runs `docker compose up -d` — no image pull,
 /// so a routine reapply (e.g. from `apply_stacks_for_node` on every
 /// redeploy) never silently re-pulls a `:latest` tag. Returns combined
@@ -58,12 +75,7 @@ pub(crate) async fn apply(
         compose_yaml,
     )
     .await?;
-    ssh::exec(
-        ip,
-        key_path,
-        &format!("docker compose -p {name} -f {dir}/docker-compose.yml up -d --remove-orphans"),
-    )
-    .await
+    ssh::exec(ip, key_path, &unpause_then_up(name, &dir)).await
 }
 
 /// Pushes `compose_yaml` (same as `apply` — an `update` must never depend
@@ -94,12 +106,7 @@ pub(crate) async fn update(
         &format!("docker compose -p {name} -f {dir}/docker-compose.yml pull"),
     )
     .await?;
-    ssh::exec(
-        ip,
-        key_path,
-        &format!("docker compose -p {name} -f {dir}/docker-compose.yml up -d --remove-orphans"),
-    )
-    .await
+    ssh::exec(ip, key_path, &unpause_then_up(name, &dir)).await
 }
 
 /// `docker compose down` (no `-v` — named volumes survive) then removes the
