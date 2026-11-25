@@ -164,6 +164,33 @@ pub(crate) async fn update_topology(
         return (StatusCode::BAD_REQUEST, "name must not be blank").into_response();
     }
 
+    if let Some(kind) = &body.net_type
+        && !(kind.eq_ignore_ascii_case("VXLAN") || kind.eq_ignore_ascii_case("VLAN"))
+    {
+        return (StatusCode::BAD_REQUEST, "NET_TYPE must be VXLAN or VLAN").into_response();
+    }
+    for ports in [
+        &body.ingress_tcp_ports,
+        &body.ingress_udp_ports,
+        &body.egress_tcp_ports,
+        &body.egress_udp_ports,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if ports.contains(['\n', '\r'])
+            || (!ports.is_empty()
+                && ports
+                    .split(',')
+                    .any(|port| port.trim().parse::<u16>().is_err()))
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                "expected comma-separated port numbers",
+            )
+                .into_response();
+        }
+    }
     let update = db::models::TopologyUpdate {
         name: body.name.as_deref(),
         net_type: body.net_type.as_deref(),

@@ -8,10 +8,10 @@ import type { Topology, UpdateTopologyRequest } from '../../api/types'
  * by hand — there's no live endpoint that reports these back. */
 const DEFAULTS = {
   net_type: 'VXLAN',
-  ingress_tcp_ports: '22,2377',
-  ingress_udp_ports: '7946,4789',
-  egress_tcp_ports: '2377',
-  egress_udp_ports: '53,123,7946,4789',
+  ingress_tcp_ports: '22,2377,7946,50051,8080,80,443',
+  ingress_udp_ports: '7946,4789,68',
+  egress_tcp_ports: '80,443,2377,7946',
+  egress_udp_ports: '53,123,7946,4789,67',
 }
 
 type Field = keyof typeof DEFAULTS

@@ -629,7 +629,7 @@ async fn topology_update_renames_and_sets_config_overrides_independently() {
         .update(
             &topology.id,
             super::models::TopologyUpdate {
-                net_type: Some("BRIDGE"),
+                net_type: Some("VLAN"),
                 ingress_tcp_ports: Some("22"),
                 ..Default::default()
             },
@@ -638,7 +638,7 @@ async fn topology_update_renames_and_sets_config_overrides_independently() {
         .unwrap();
     let row = db.topologies().get(&topology.id).await.unwrap().unwrap();
     assert_eq!(row.name, "renamed-topology"); // untouched by a config-only update
-    assert_eq!(row.net_type.as_deref(), Some("BRIDGE"));
+    assert_eq!(row.net_type.as_deref(), Some("VLAN"));
     assert_eq!(row.ingress_tcp_ports.as_deref(), Some("22"));
 }
 
