@@ -1,3 +1,5 @@
+mod benchmark;
+mod restart;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
@@ -27,6 +29,7 @@ pub(crate) struct Report {
     action: String,
     checks: HashMap<String, String>,
     lines: Vec<String>,
+    results: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Default)]
@@ -120,7 +123,7 @@ pub(crate) async fn start(
     State(lock): State<DeployJobs>,
     Path((id, action)): Path<(String, String)>,
 ) -> Response {
-    if !matches!(action.as_str(), "install" | "run") {
+    if !matches!(action.as_str(), "install" | "run" | "benchmark") {
         return StatusCode::NOT_FOUND.into_response();
     }
     match db.topologies().get(&id).await {
@@ -141,6 +144,7 @@ pub(crate) async fn start(
             status: "running".into(),
             action: action.clone(),
             checks: HashMap::new(),
+            results: Vec::new(),
             lines: vec![format!("Starting {action}")],
         },
     );
@@ -221,6 +225,15 @@ async fn execute(db: Db, jobs: &MeshJobs, id: &str, action: &str) -> anyhow::Res
             .await?;
         host.write("service.py", include_str!("../deploy/mesh_service.py"))
             .await?;
+        host.write(
+            "mesh_benchmark.py",
+            include_str!("../deploy/mesh_benchmark.py"),
+        )
+        .await?;
+        if action == "run" {
+            host.write("mesh_restart.py", include_str!("../deploy/mesh_restart.py"))
+                .await?;
+        }
         hosts.push(host);
     }
     let server = hosts
@@ -288,101 +301,126 @@ async fn execute(db: Db, jobs: &MeshJobs, id: &str, action: &str) -> anyhow::Res
         jobs.line(id, proxy.call(&format!("endpoints {}", proxy.ip)).await?);
         return Ok(());
     }
-    let run = Uuid::new_v4().simple().to_string();
-    async fn snapshot(host: &Host, peer: &Host) -> anyhow::Result<serde_json::Value> {
-        let json = host
-            .call(&format!("snapshot {} {}", host.ip, peer.ip))
-            .await?;
-        Ok(serde_json::from_str(&json)?)
+    if action == "benchmark" {
+        return benchmark::run(server, proxy, manager, worker, jobs, id).await;
     }
+    jobs.check(id, "baseline", "running");
+    benchmark::clean(server, manager, worker).await?;
+    jobs.check(id, "baseline", "passed");
     let since = ssh::exec(&server.ip.to_string(), server.key.path(), "date +%s")
         .await?
         .trim()
         .parse::<u64>()?;
-    proxy.call(&format!("start-sink {run}")).await?;
-    // Establish the workload paths before sampling so setup packets cannot pass a data check.
-    let baseline = async {
-        let m = format!("warmup manager {} {run} {}", proxy.ip, manager.ip);
-        let w = format!("warmup worker {} {run} {}", proxy.ip, worker.ip);
-        let (left, right) = tokio::join!(manager.call(&m), worker.call(&w));
-        left?;
-        right?;
-        tokio::try_join!(snapshot(manager, worker), snapshot(worker, manager))
+    let traffic = async {
+        let run = Uuid::new_v4().simple().to_string();
+        async fn snapshot(host: &Host, peer: &Host) -> anyhow::Result<serde_json::Value> {
+            let json = host
+                .call(&format!("snapshot {} {}", host.ip, peer.ip))
+                .await?;
+            Ok(serde_json::from_str(&json)?)
+        }
+        proxy.call(&format!("start-sink {run}")).await?;
+        // Establish the workload paths before sampling so setup packets cannot pass a data check.
+        let baseline = async {
+            let m = format!("warmup manager {} {run} {}", proxy.ip, manager.ip);
+            let w = format!("warmup worker {} {run} {}", proxy.ip, worker.ip);
+            let (left, right) = tokio::join!(manager.call(&m), worker.call(&w));
+            left?;
+            right?;
+            tokio::try_join!(snapshot(manager, worker), snapshot(worker, manager))
+        }
+        .await;
+        let (mgr_before, worker_before) = match baseline {
+            Ok(pair) => pair,
+            Err(e) => {
+                proxy.call(&format!("stop-sink {run}")).await?;
+                return Err(e);
+            }
+        };
+        let m = format!("traffic manager {} {run} {}", proxy.ip, manager.ip);
+        let w = format!("traffic worker {} {run} {}", proxy.ip, worker.ip);
+        jobs.check(id, "setup", "passed");
+        async fn probe(host: &Host, args: &str, check: &str, jobs: &MeshJobs, id: &str) -> bool {
+            jobs.check(id, check, "running");
+            match host.call(args).await {
+                Ok(lines) => {
+                    jobs.line(id, lines);
+                    jobs.check(id, check, "passed");
+                    true
+                }
+                Err(e) => {
+                    jobs.line(id, e.to_string());
+                    jobs.check(id, check, "failed");
+                    false
+                }
+            }
+        }
+        let (mgr_check, worker_check) = if manager.ip == proxy.ip {
+            ("local", "remote")
+        } else {
+            ("remote", "local")
+        };
+        let (left, right) = tokio::join!(
+            probe(manager, &m, mgr_check, jobs, id),
+            probe(worker, &w, worker_check, jobs, id)
+        );
+        proxy.call(&format!("stop-sink {run}")).await?;
+        ensure!(left && right, "Traffic checks failed");
+        jobs.check(id, "encryption", "running");
+        let (mgr_after, worker_after) =
+            tokio::try_join!(snapshot(manager, worker), snapshot(worker, manager))?;
+        let samples = HashMap::from([
+            (manager.ip, [mgr_before, mgr_after]),
+            (worker.ip, [worker_before, worker_after]),
+        ]);
+        server
+            .write("counter-samples.json", &serde_json::to_string(&samples)?)
+            .await?;
+        let esp = format!("verify-esp {} {}", manager.ip, worker.ip);
+        let endpoints = format!("{since} {} {} {}", manager.ip, worker.ip, proxy.ip);
+        let macsec = format!("verify-macsec {endpoints}");
+        let egress_macsec = format!("verify-egress-macsec {endpoints}");
+        let ingress_macsec = format!("verify-ingress-macsec {endpoints}");
+        let vxlan = format!("verify-vxlan {endpoints}");
+        let (esp_ok, macsec_ok, ingress_macsec_ok, egress_macsec_ok, vxlan_ok) = tokio::join!(
+            probe(server, &esp, "encryption", jobs, id),
+            probe(server, &macsec, "macsec", jobs, id),
+            probe(server, &ingress_macsec, "ingress_macsec", jobs, id),
+            probe(server, &egress_macsec, "egress_macsec", jobs, id),
+            probe(server, &vxlan, "vxlan", jobs, id),
+        );
+        jobs.check(id, "sessions", "running");
+        jobs.line(
+            id,
+            server
+                .call(&format!(
+                    "evidence {since} {} {} {}",
+                    manager.ip, worker.ip, proxy.ip
+                ))
+                .await?,
+        );
+        jobs.check(id, "sessions", "passed");
+        ensure!(
+            esp_ok && macsec_ok && ingress_macsec_ok && egress_macsec_ok && vxlan_ok,
+            "Encryption verification failed"
+        );
+        Ok(())
     }
     .await;
-    let (mgr_before, worker_before) = match baseline {
-        Ok(pair) => pair,
-        Err(e) => {
-            proxy.call(&format!("stop-sink {run}")).await?;
-            return Err(e);
-        }
-    };
-    let m = format!("traffic manager {} {run} {}", proxy.ip, manager.ip);
-    let w = format!("traffic worker {} {run} {}", proxy.ip, worker.ip);
-    jobs.check(id, "setup", "passed");
-    async fn probe(host: &Host, args: &str, check: &str, jobs: &MeshJobs, id: &str) -> bool {
-        jobs.check(id, check, "running");
-        match host.call(args).await {
-            Ok(lines) => {
-                jobs.line(id, lines);
-                jobs.check(id, check, "passed");
-                true
-            }
-            Err(e) => {
-                jobs.line(id, e.to_string());
-                jobs.check(id, check, "failed");
-                false
-            }
-        }
+    jobs.check(id, "teardown", "running");
+    benchmark::clean(server, manager, worker).await?;
+    let counts = server.bench(&format!("closed-networks {since}")).await?;
+    for direction in ["ingress", "backend", "egress"] {
+        jobs.line(
+            id,
+            format!(
+                "{direction}: {} distinct network IDs closed",
+                counts[direction]
+            ),
+        );
+        jobs.check(id, &format!("closed_{direction}"), "passed");
     }
-    let (mgr_check, worker_check) = if manager.ip == proxy.ip {
-        ("local", "remote")
-    } else {
-        ("remote", "local")
-    };
-    let (left, right) = tokio::join!(
-        probe(manager, &m, mgr_check, jobs, id),
-        probe(worker, &w, worker_check, jobs, id)
-    );
-    proxy.call(&format!("stop-sink {run}")).await?;
-    ensure!(left && right, "Traffic checks failed");
-    jobs.check(id, "encryption", "running");
-    let (mgr_after, worker_after) =
-        tokio::try_join!(snapshot(manager, worker), snapshot(worker, manager))?;
-    let samples = HashMap::from([
-        (manager.ip, [mgr_before, mgr_after]),
-        (worker.ip, [worker_before, worker_after]),
-    ]);
-    server
-        .write("counter-samples.json", &serde_json::to_string(&samples)?)
-        .await?;
-    let esp = format!("verify-esp {} {}", manager.ip, worker.ip);
-    let endpoints = format!("{since} {} {} {}", manager.ip, worker.ip, proxy.ip);
-    let macsec = format!("verify-macsec {endpoints}");
-    let egress_macsec = format!("verify-egress-macsec {endpoints}");
-    let ingress_macsec = format!("verify-ingress-macsec {endpoints}");
-    let vxlan = format!("verify-vxlan {endpoints}");
-    let (esp_ok, macsec_ok, ingress_macsec_ok, egress_macsec_ok, vxlan_ok) = tokio::join!(
-        probe(server, &esp, "encryption", jobs, id),
-        probe(server, &macsec, "macsec", jobs, id),
-        probe(server, &ingress_macsec, "ingress_macsec", jobs, id),
-        probe(server, &egress_macsec, "egress_macsec", jobs, id),
-        probe(server, &vxlan, "vxlan", jobs, id),
-    );
-    jobs.check(id, "sessions", "running");
-    jobs.line(
-        id,
-        server
-            .call(&format!(
-                "evidence {since} {} {} {}",
-                manager.ip, worker.ip, proxy.ip
-            ))
-            .await?,
-    );
-    jobs.check(id, "sessions", "passed");
-    ensure!(
-        esp_ok && macsec_ok && ingress_macsec_ok && egress_macsec_ok && vxlan_ok,
-        "Encryption verification failed"
-    );
-    Ok(())
+    jobs.check(id, "teardown", "passed");
+    restart::run(server, proxy, manager, worker, jobs, id).await?;
+    traffic
 }
