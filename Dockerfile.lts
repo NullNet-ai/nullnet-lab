@@ -1,7 +1,5 @@
 # Light image: just nullnet-lab itself, no LocalBuilder prerequisites.
-# For running the "remote" builder kind (or before any builder is chosen) —
-# the management server doesn't need git/cargo/protoc/node/bpf-linker to
-# dispatch a build elsewhere. If "local" is still picked in this image, the
+# For managing existing artifacts. Git is needed for the ref picker. If "local" is still picked in this image, the
 # software gate reports build capability locked (soft lock, per
 # builder::local::preflight) rather than refusing to start.
 #
@@ -32,7 +30,7 @@ FROM debian:bookworm-slim
 # `deploy::ssh` shells out to `ssh`/`scp` to reach a node rather than
 # embedding an SSH client library (see src/deploy/ssh.rs).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates genisoimage openssh-client \
+        ca-certificates git genisoimage openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/target/release/nullnet-lab /usr/local/bin/nullnet-lab

@@ -1,4 +1,4 @@
-mod artifact;
+pub(crate) mod artifact;
 mod git;
 mod preflight;
 #[cfg(test)]
@@ -62,12 +62,12 @@ const CARGO_STEPS: &[(&str, &[&str])] = &[
         &["xtask", "build", "--release"],
     ),
     (
-        "cargo build -p nullnet-server --release",
-        &["build", "-p", "nullnet-server", "--release"],
+        "cargo build --locked -p nullnet-server --release",
+        &["build", "--locked", "-p", "nullnet-server", "--release"],
     ),
     (
-        "cargo build -p nullnet-proxy --release",
-        &["build", "-p", "nullnet-proxy", "--release"],
+        "cargo build --locked -p nullnet-proxy --release",
+        &["build", "--locked", "-p", "nullnet-proxy", "--release"],
     ),
 ];
 
@@ -458,7 +458,7 @@ fn repair_nightly_toolchain() -> anyhow::Result<String> {
 /// happens when one of those actually changed. Specific to building on this
 /// machine — a future remote builder would key its own cache differently.
 pub(crate) fn cache_key(commit_sha: &str) -> String {
-    format!("{commit_sha}-{}-{}", rustc_version(), target_triple())
+    format!("{commit_sha}-v2-{}-{}", rustc_version(), target_triple())
 }
 
 fn rustc_version() -> String {

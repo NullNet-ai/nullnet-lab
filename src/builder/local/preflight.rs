@@ -13,6 +13,12 @@ use std::process::Command;
 pub(crate) fn check() -> Vec<String> {
     let mut missing = Vec::new();
 
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        missing.push("an x86_64 Linux builder to produce binaries for the amd64 lab nodes".into());
+    }
+    if !on_path("tar") {
+        missing.push("tar (needed to package client runtime files)".into());
+    }
     if !on_path("git") {
         missing.push("git (needed to fetch nullnet)".to_string());
     }

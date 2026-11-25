@@ -151,9 +151,9 @@ fn cache_key_changes_with_commit_but_not_arbitrarily() {
 #[test]
 #[ignore = "clones+builds the real local nullnet repo; slow, needs the real toolchain"]
 fn real_build_of_server_and_proxy_against_local_nullnet_checkout() {
-    let repo = "/mnt/c/Users/anton/OneDrive/Desktop/dna/nullnet";
+    let repo = std::env::var("NULLNET_REPO_URL").unwrap_or_else(|_| "../nullnet".into());
     let workspace = temp_dir("real-nullnet");
-    git::ensure_cloned(repo, &workspace).unwrap();
+    git::ensure_cloned(&repo, &workspace).unwrap();
     git::fetch(&workspace).unwrap();
     let sha = git::resolve_commit(&workspace, "main").unwrap();
     git::checkout(&workspace, &sha).unwrap();
