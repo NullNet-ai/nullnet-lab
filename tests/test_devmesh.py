@@ -1,13 +1,17 @@
 """Contracts shared by the Swarm preset, Nullnet import and HTTP verifier."""
+import asyncio
+import ipaddress
 import json
 import sys
 import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "deploy"))
 import devmesh as mesh
+import mesh_benchmark as bench
 
 
 class DevelopmentMeshTests(unittest.TestCase):
@@ -92,6 +96,107 @@ class DevelopmentMeshTests(unittest.TestCase):
         ledger["dependencies"].clear()
         with self.assertRaises(ValueError):
             mesh.check_tree(ledger, "ledger", "r", True)
+
+
+class BenchmarkTests(unittest.TestCase):
+    def test_cold_clients_unique_within_each_stage(self):
+        pool = ipaddress.ip_network("127.64.0.0/16")
+        async def run():
+            seen = []
+            async def ok(proxy, service, name, context, source, trace):
+                seen.append(source)
+            with patch.object(bench, "https", ok), patch.object(bench.ssl, "create_default_context"):
+                mesh.root = Path(".")
+                mesh.stack = "test"
+                for _ in range(2):
+                    await bench.load("127.0.0.1", "api", pool, 4, 1, bench.time.monotonic())
+            self.assertEqual(len(set(seen[:4])), 4)
+            self.assertEqual(seen[:4], seen[4:])
+        asyncio.run(run())
+
+    def test_shared_network_requires_both_teardowns_and_counts_only_once(self):
+        pool = ipaddress.ip_network("127.64.0.0/16")
+        mesh.stack = "test"
+        samples = [[s, "multiplexing", 0, 0, 1, 0] for s in range(121)]
+        samples.append([300, "normal", 0, 0, 0, 0])
+        observed = {"since": 100, "samples": samples, "idle": True, "transitions": ["multiplexing"], "normal_in_window": False}
+        response = {"sessions": [
+            {"peer_ip": str(pool[i+1]), "net_id": 42, "started_at": 101, "ended_at": 399, "blocked": False}
+            for i in range(120)], "next_before_id": None}
+        load = {"ok": list(range(120)), "errors": [], "missed": 0}
+        side = {"opened": {"42": 0.1}, "closed": {"42": 299}}
+        with tempfile.TemporaryDirectory() as directory, patch.object(mesh, "api", return_value=lambda _: json.dumps(response)):
+            path = Path(directory) / "samples.json"
+            path.write_text(json.dumps([load, side, side, observed]))
+            row = bench.summarize("api", pool, 1, 120, path)
+            self.assertEqual((row["clients"], row["cycles"], row["window_cycles"]), (120, 1, 0))
+            self.assertTrue(row["drained"])
+            self.assertTrue(row["assisted"])
+            observed["normal_in_window"] = True
+            path.write_text(json.dumps([load, side, side, observed]))
+            self.assertFalse(bench.summarize("api", pool, 1, 120, path)["assisted"])
+            path.write_text(json.dumps([load, side, {"opened": side["opened"], "closed": {}}, observed]))
+            row = bench.summarize("api", pool, 1, 120, path)
+            self.assertEqual(row["cycles"], 0)
+            self.assertFalse(row["drained"])
+
+
+    def test_only_cycles_completed_in_the_second_minute_count(self):
+        pool = ipaddress.ip_network("127.64.0.0/16")
+        ids = ["1", "2", "3", "4", "5"]
+        side = {"opened": dict.fromkeys(ids, 1), "closed": dict(zip(ids, [59, 61, 85, 120, 121]))}
+        load = {"ok": list(range(5)), "errors": [], "missed": 0}
+        samples = [[s, "normal", 0, 0, 0, 1] for s in range(122)]
+        telemetry = {"since": 0, "samples": samples, "transitions": [], "normal_in_window": True, "idle": True}
+        rows = [{"peer_ip": str(pool[i+1]), "net_id": net, "started_at": 1, "ended_at": 121,
+                 "blocked": False} for i, net in enumerate(ids)]
+        with tempfile.TemporaryDirectory() as directory, patch.object(mesh, "api", return_value=lambda _: json.dumps({"sessions": rows, "next_before_id": None})):
+            path = Path(directory) / "samples.json"
+            path.write_text(json.dumps([load, side, side, telemetry]))
+            row = bench.summarize("api", pool, 1, 120, path)
+        self.assertEqual((row["seconds"], row["cycles"], row["window_cycles"]), (60, 5, 3))
+        self.assertEqual(row["windows"], [0.05, 0.05, 0.05])
+
+    def test_combined_rate_uses_concurrent_windows_and_both_paths(self):
+        common = {"complete": True, "stable": True, "assisted": False, "overflow_only": False, "min_active": 300, "normal": True,
+                  "drained": True, "modes": ["normal"], "peak_queue": 0}
+        paths = {"Same-host": dict(common, windows=[2, 8, 2]),
+                 "Cross-host": dict(common, windows=[8, 2, 8])}
+        result = bench.combine(paths, 10, 120, False)
+        self.assertEqual((result["rate"], result["cps"]), (20, 10))
+        paths["Cross-host"]["stable"] = False
+        self.assertFalse(bench.combine(paths, 10, 120, False)["stable"])
+
+    def test_multiplexed_population_is_diagnostic(self):
+        common = dict(complete=True, stable=True, normal=False, assisted=False, overflow_only=True,
+                      drained=True, modes=["normal"], peak_queue=0, windows=[35]*3, min_active=2100)
+        paths = {"Same-host": dict(common), "Cross-host": dict(common)}
+        self.assertTrue(bench.combine(paths, 35, 120, False)["overflow_only"])
+        paths["Same-host"]["min_active"] += 1
+        paths["Cross-host"]["min_active"] -= 1
+        result = bench.combine(paths, 35, 120, False)
+        self.assertTrue(result["overflow_only"])
+        self.assertEqual(result["reference_active_per_path"], 2100)
+        self.assertEqual(result["paths"]["Cross-host"]["min_active"], 2099)
+
+    def test_active_floor_detects_a_gap_between_snapshots_on_either_endpoint(self):
+        proxy = {"opened": {"a": 1, "b": 79}, "closed": {"a": 80, "b": 121}}
+        task = {"opened": {"a": 2, "b": 80.1}, "closed": {"a": 81, "b": 122}}
+        self.assertEqual(bench.minimum_active(["a","b"], proxy, task, 60, 120), 0)
+        task["opened"]["b"] = 80
+        self.assertEqual(bench.minimum_active(["a","b"], proxy, task, 60, 120), 1)
+
+    def test_teardown_requires_each_direction_and_rejects_an_open_session(self):
+        rows = [{"direction": kind, "net_id": i+1, "blocked": False, "started_at": 100, "ended_at": 180}
+                for i, kind in enumerate(("ingress", "egress", "backend"))]
+        with patch.object(mesh, "api", return_value=lambda _: json.dumps({"sessions": rows, "next_before_id": None})):
+            self.assertEqual(bench.closed_networks(100), {"ingress": 1, "egress": 1, "backend": 1})
+            rows[2]["ended_at"] = None
+            with self.assertRaisesRegex(RuntimeError, "backend network"):
+                bench.closed_networks(100)
+            rows.pop()
+            with self.assertRaisesRegex(RuntimeError, "Missing teardown history for backend"):
+                bench.closed_networks(100)
 
 
 if __name__ == "__main__":
