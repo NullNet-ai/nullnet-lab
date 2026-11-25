@@ -3,12 +3,7 @@
 //! `mod.rs`'s `apply_stacks_for_node`/`teardown_node` for how this gets
 //! called from the deploy pipeline.
 //!
-//! Lives in a directory outside `/root/nullnet` (see `STACKS_ROOT`)
-//! deliberately: `deploy::CLEAN_NODE_CMD` (`clean_node`/`teardown_node`)
-//! `rm -rf`s that whole tree on every ordinary nullnet redeploy, and a
-//! stack's compose file must survive that — nullnet's own binary/service
-//! lifecycle and an operator's app-stack lifecycle are independent
-//! concerns.
+//! Compose projects have their own directory and lifecycle on each node.
 
 use std::path::Path;
 

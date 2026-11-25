@@ -137,10 +137,7 @@ export type SetTopologyBuildRequest = {
   build_id: string
 }
 
-/** Body for `POST /api/topologies/{id}/deploy`. `wipe_database` defaults to
- * `false` (preserve) when omitted — nullnet-server's database sits outside
- * the wipe every deploy already does to each node's binaries/services, so
- * it survives a redeploy unless this is explicitly set. */
+/** Explicitly reset the server's users and configuration during a deploy. */
 export type TriggerDeployRequest = {
   wipe_database: boolean
 }
