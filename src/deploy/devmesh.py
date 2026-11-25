@@ -375,7 +375,7 @@ def traffic(role, proxy, run, client, warmup=False):
     print("\n".join(report))
 
 
-def evidence(since, manager, worker, proxy):
+def evidence(since, manager, worker, proxy, after_row=0):
     request = api()
     expected = {("backend", domain(n), domain(d), manager if n in MANAGER else worker) for n, deps in PEERS.items() for d in deps}
     expected.update(("ingress", domain(n), client, proxy) for n in ENTRIES for client in (manager, worker))
@@ -383,7 +383,7 @@ def evidence(since, manager, worker, proxy):
     def complete():
         rows = json.loads(request(f"sessions/{stack}/history?since={since}&limit=500"))["sessions"]
         for r in rows:
-            if r["blocked"]:
+            if r["blocked"] or r["id"] <= int(after_row):
                 continue
             target = r["peer_ip"]
             node = r["detail"].get("proxy_ip" if r["direction"] == "ingress" else "node_ip")
