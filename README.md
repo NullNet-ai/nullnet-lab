@@ -36,3 +36,17 @@ The lab sets `IPINFO_DISABLED=true`. Before a benchmark, check the current serve
 ## Verification
 
 Run `cargo fmt -- --check`, `cargo clippy --locked -- -D warnings` and `cargo test --locked` on Linux. The ignored real-build test takes its source from `NULLNET_REPO_URL` or the sibling `../nullnet` checkout. Manual Proxmox and builder scenarios are under `tests/`.
+
+## Two-node development mesh
+
+In the topology detail page, choose **Install development mesh** after deploying Nullnet with encrypted VXLAN and GeoIP disabled. The installer uses the two assigned nodes, reuses an existing Swarm manager and worker, or initializes a fresh pair with the non-proxy node as manager. A worker already in another Swarm is left in place. Both nodes need Docker and access to the `python:3.13-alpine` image. The server needs its lab bootstrap login to work without MFA. The preset imports its own namespaced stack through the Nullnet API.
+
+The manager hosts web, catalog, inventory, cache and audit. The worker hosts api, orders, search, billing and ledger. Each service has its own Docker network, TLS certificate and backend port. All ten services have HTTPS entry points on proxy ports 20443 through 20452. Use **Add probe ports to topology config** and deploy the configuration before testing. This preserves existing outbound rules and allows the non-proxy node to connect to those listeners.
+
+**Run traffic checks** runs three rounds from each of the two node IPs. For each service, `/health` checks ingress without backend traffic, `/peers` checks all its directed backend dependencies with one-hop HTTPS calls, and `/chain` recursively follows its application dependencies. Every service both sends and receives same-host and cross-host backend requests. A request-scoped failure makes audit return 503 and checks propagation to web as 502. Each of the ten containers also tests egress to a temporary lab-owned responder at `198.18.255.241:18080` on the proxy.
+
+The report checks TLS, HTTP status, identity and trace, matches all 20 ingress client/service combinations to Nullnet sessions using their client and proxy IPs, verifies the backend and egress sessions, and warms the paths with one round, then compares Linux counters across the three measured rounds. The cross-host VXLAN check matches session network IDs to tunnels carrying TX and RX packets at both ends. The ESP check requires matching AES-GCM security associations to advance at the sender and receiver in both directions between the nodes. ESP counters cover the workload as a whole.
+
+For same-host sessions, the lab checks encrypted outgoing packets and decrypted incoming bytes on both MACsec endpoints for the session network ID. The results show separate results for backend, egress and local proxy-to-task ingress. Nullnet versions using a direct local ingress policy redirect can pass all HTTPS probes and fail the ingress MACsec check. A failed encryption check fails the workload.
+
+The preset stack, CA and Swarm services remain available for repeat runs. The most recent operation report is held by the running controller. On Debian lab nodes the per-topology CA and fixture files are under `/root/nullnet-lab-presets/<stack>/`. To retire a preset, remove its namespaced stack on the Swarm manager with `docker stack rm <stack>` and delete the matching stack in the Nullnet configuration UI.
