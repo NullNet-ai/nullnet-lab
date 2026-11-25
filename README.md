@@ -1,172 +1,38 @@
-# Nullnet-Lab: Project Overview
+# Nullnet-Lab
 
-## Why this exists
+Nullnet-Lab provisions Linux VMs on Proxmox, builds a selected Nullnet revision and deploys it across a topology. It also places application workloads. Each workload stack is a Docker Compose project pinned to a single VM. Use several stacks to distribute services across hosts.
 
-Every change to nullnet must be verified end-to-end on a real, multi-node Linux
-deployment before it can ship (see `nullnet/AGENTS.md`, Gate 3). Today that
-verification is entirely manual: rebuild each binary, copy `.env` files and
-`ca-cert.pem` by hand, restart the right systemd units, remember to
-`docker service update --force` the Swarm stack, remember to allowlist
-`2377,7946,4789` or the worker goes `Down`. It's slow, error-prone, and it
-discourages testing multi-node topologies precisely when they matter most.
+## Run the controller
 
-**Nullnet-Lab** automates all of that: build, deploy, configure, and tear down
-a nullnet topology on demand, on infrastructure the team already uses.
+Set `LAB_ENCRYPTION_KEY` to 32 raw bytes or 64 hex characters and keep it across restarts. The controller uses it to encrypt topology secrets, node SSH keys and backend credentials in SQLite. Start with `cargo run --locked` and open `http://localhost:8085`. Building the controller requires Rust, Node and npm for the embedded UI. Run it on a trusted management network.
 
-## What it is
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | `nullnet-lab.db` | Controller database |
+| `NULLNET_REPO_URL` | `https://github.com/NullNet-ai/nullnet.git` | Source repository, also accepts a local checkout path |
+| `NULLNET_WORKSPACE_DIR` | `workspace/nullnet` | Disposable builder checkout. The builder force-checks out the selected revision and cleans ignored and untracked files on a cache miss. Give it a dedicated directory. |
+| `NULLNET_ARTIFACTS_DIR` | `artifacts` | Release bundles shared by builds of the same commit, compiler and host triple |
 
-A locally-run (single service, can run in Docker) system that:
-- Talks to infrastructure backends (Proxmox first) to create/destroy nodes and
-  run software on them.
-- Builds nullnet from any git ref (branch, tag, or commit), including the
-  dual-toolchain build (stable workspace + nightly `ebpf/`).
-- Remembers backends, nodes, and **Topologies** (a named set of nodes running a
-  specific nullnet build, wired together as a working deployment) across
-  sessions.
-- Provides a UI to drive all of the above.
+The full Docker image includes the local Linux build toolchain. Mount a persistent volume at `/data`. The light image in `Dockerfile.lts` serves the controller without a compiler. Local is the currently implemented builder.
 
-## Core concepts
+## Deploy a topology
 
-- **Backend** — an infrastructure provider capable of hosting nodes (e.g. a
-  Proxmox cluster). Nullnet-Lab talks to it through a common interface so more
-  backends can be added later without changing the rest of the system.
-- **Node** — a single VM (or, later, other compute unit) provisioned on a
-  backend, capable of running Docker containers. Every node always runs
-  nullnet-client; it can independently also run the server and/or proxy role
-  (not mutually exclusive — a single node can run both). A node is a resource
-  pooled on its backend first — it doesn't need a Topology to exist, and is
-  only `occupied` once actually assigned to one.
-- **Topology** — a named, persisted nullnet deployment: a specific build, a
-  specific set of nodes (needing *exactly* one `server` node and exactly
-  one `proxy` node among them to be a deployable topology — nullnet's own
-  design is single-server/single-proxy, `PROXY_IP`/`CONTROL_SERVICE_ADDR`
-  are both single values, not lists), and its own generated secrets
-  (`JWT_SIGNING_KEY`, `MFA_ENCRYPTION_KEY`, `CERT_ENCRYPTION_KEY`, an admin
-  bootstrap login) — never shared across Topologies, mirroring how SETUP.md
-  treats these key classes today. The CA is *not* one of nullnet-lab's own
-  generated secrets — `nullnet-server` generates its own on first boot, and
-  a deploy fetches and redistributes that.
+1. Register a Proxmox backend and wait for its golden template. New templates use the Debian 13 generic amd64 kernel, Docker, the Compose plugin and Nullnet client packages. Cloned nodes use DHCP.
+2. Create nodes, assign them to a topology and check reachability. Assign exactly one server and one proxy. They may share a node. Every node runs the client.
+3. Select a branch, tag or commit and build. The builder runs `cargo xtask build --release` for the client and embedded eBPF, then locked release builds for server and proxy. The artifact includes all three binaries, their systemd units, and the selected revision's client host configuration and runtime helpers.
+4. Deploy the build. The controller stages artifacts on every node, installs missing client packages, then activates the server, distributes its CA, starts the proxy and finally starts clients. All roles use the selected build. Redeployment preserves the server database and TLS state. **Wipe database** explicitly resets users and Nullnet configuration.
+5. Add Compose YAML in the topology's Stacks panel, pin each stack to its node and apply it. Use the Nullnet admin UI at `https://<server-ip>:8080` to configure service discovery, endpoints and permitted dependencies, or import a Nullnet stack definition there. The Compose file describes what Docker runs. The Nullnet definition describes which services may communicate.
 
-## Feature list
+Ordinary redeploys reapply assigned Compose projects and leave unrelated Docker containers and Swarm services running. For a container damaged by an older Nullnet client, use the node's explicit restart action.
 
-### V1
+## Updating an existing lab
 
-- **Backend integration (Proxmox)**
-  - Node creation / teardown
-  - Deploying built software onto a node
-  - Managing a node's software lifecycle (start/stop/restart the nullnet
-    service; restart dependent Docker containers / `docker service update
-    --force` a Swarm stack after a nullnet restart, per AGENTS.md Gate 3)
-  - Nodes run Docker containers
-  - Revoking/removing a node's access (decommission a node and invalidate its
-    credentials — exact scope to be nailed down, see "Open questions" below)
-- **Building nullnet** — dual-toolchain build (stable + nightly, via
-  `cargo xtask build`) from a chosen git branch/tag/commit, producing binaries
-  + all necessary resources.
-  - *Optional:* build artifact cache keyed by `(commit sha, rustc version,
-    target triple)`.
-  - Runs behind a `Builder` trait, not hardwired to this machine: today's
-    only implementation builds locally, but a future remote builder (a build
-    farm, an SSH'd-to host) is a new implementation of the same trait. Which
-    one is active is a one-time choice made through the UI and persisted in
-    the database — not an env var, so there's nothing extra to configure to
-    get started.
-- **Machine capability gate** — a hard resource check (RAM, disk space, CPU
-  cores) refuses outright on a host too small for the *configured* builder,
-  and a separate soft check reports exactly which prerequisites that builder
-  needs (for the local builder: `git`, `cargo`, `protoc`, a `nightly`
-  toolchain with `rust-src`, `bpf-linker`, `node`/`npm`) and how to install
-  them. Both run at startup. Before a builder is chosen, only a lenient
-  baseline applies — enough to run Nullnet-Lab's own small server, not to
-  compile nullnet — so first run isn't blocked before the operator has even
-  picked one.
-- **Persistent state** — backends, nodes, and Topologies survive restarts; an
-  Topology's own secrets are generated once at creation and persisted with it,
-  and its CA (fetched from the deployed server, not generated by
-  nullnet-lab) is cached the same way once a deploy has actually happened.
-- **Topology deployment** — trigger a build for the Topology, then generate/
-  template each active role's `.env`, land the built binaries + `.service`
-  units on each node over SSH (not nullnet's own `setup-*.sh`, which
-  compiles on the node itself — defeats the point of building once), deploy
-  the server first and fetch its self-generated CA, then push that CA and
-  start the remaining nodes' services.
-- **Idempotent redeploy** — redeploying an existing Topology converges it to the
-  target build/config (restarting only what actually changed) instead of only
-  supporting a first-time deploy.
-- **Status surface** — node reachability, control-channel TLS handshake state,
-  and `/api/graph/{stack}` are surfaced back through the API/UI — this is the
-  same evidence AGENTS.md Gate 3 asks a human to collect manually today.
-- **UI** — React + Tailwind. Ships incrementally: its first real screen is
-  the one-time builder-kind picker above, ahead of the Backend/Proxmox
-  abstraction work; a read-only view of current state
-  (backends/Topologies/builds/nodes) comes next, then management
-  actions (create/edit, trigger deploy/redeploy, live status) come once
-  there's something underneath them to act on.
+Trigger a fresh build after upgrading from the binaries-only artifact format. Select the resulting build for the topology. Existing templates and VMs retain their OS and kernel. A new backend template uses Debian 13, while redeploy installs missing client tools on existing nodes. Ensure an existing node's kernel supports the networking features of the selected revision.
 
-### V2
+The upstream `prepare.sh`, `deploy.sh` and `rollback.sh` operate on a source checkout on each host and track backups in `/opt/nullnet`. Lab-managed nodes receive prebuilt artifacts. Their deployment follows the same server/proxy-before-client ordering and uses the controller's build history. Selecting a previous build restores its binaries on redeploy. Restoring a database across incompatible schema changes requires a compatible backup.
 
-- **AI assistant** — answers questions about the system and helps navigate
-  setup/management from within the UI.
-- **Topology deployment API** — a programmatic API to stand up a full
-  topology (a Topology's nodes + config) in one call and tear it down in one
-  call, built for automated use rather than the interactive UI flow. Intended
-  use case: an integration test deploys a topology, fires a predefined
-  request through it, asserts the expected result, then tears the topology
-  down — making Nullnet-Lab usable as a CI primitive, not just a dev tool.
+The lab sets `IPINFO_DISABLED=true`. Before a benchmark, check the current server invocation's journal for `[geo] enrichment disabled by IPINFO_DISABLED`. Earlier Nullnet revisions may lack that switch.
 
-### Open questions (to discuss later, not scheduled into V1 or V2)
+## Verification
 
-- **Golden image maintenance** — how the base VM template (OS, kernel
-  version, Docker, prerequisite packages) is built and kept current as
-  nullnet's own requirements move (e.g. the TCX attach kernel floor).
-- Exact semantics of "remove access to a node" (decommission vs. credential
-  revocation vs. both).
-- Support for backends beyond Proxmox.
-- Network/bridge isolation strategy for running multiple Topologies
-  concurrently on one backend without net-id/IP collisions.
-
-## Running locally
-
-Two env vars matter today:
-
-```
-LAB_ENCRYPTION_KEY=<32 raw bytes or 64 hex chars>   # required — refuses to start without it
-DATABASE_URL=nullnet-lab.db                         # optional, defaults to ./nullnet-lab.db
-```
-
-`LAB_ENCRYPTION_KEY` encrypts Topology secrets (and backend credentials) at
-rest — generate one with `openssl rand -hex 32`, and keep it stable, since
-rotating it makes existing encrypted rows undecryptable. It's a key class of
-its own, never shared with anything nullnet-server encrypts. `cargo run`
-opens/migrates the SQLite database (bundled, no system SQLite needed) and
-serves the UI + API on `http://127.0.0.1:8085`.
-
-Building nullnet itself (the build runner) reads three more, all optional:
-
-```
-NULLNET_REPO_URL=https://github.com/NullNet-ai/nullnet.git   # default shown
-NULLNET_WORKSPACE_DIR=workspace/nullnet                       # default shown
-NULLNET_ARTIFACTS_DIR=artifacts                                # default shown
-```
-
-A build clones/fetches `NULLNET_REPO_URL` into `NULLNET_WORKSPACE_DIR` (one
-shared checkout, reused and re-checked-out per build — untracked files like
-`target/` are left alone between builds, so incremental compilation carries
-over), resolves the requested branch/tag/commit, and runs the same commands
-nullnet's own CI/setup scripts do: `cargo xtask build --release` (client +
-ebpf) then `cargo build -p nullnet-server --release` and `-p nullnet-proxy
---release`. A build needing `protoc`, a `nightly` toolchain with `rust-src`,
-`bpf-linker`, or `node`/`npm` and not finding one fails fast with exactly
-what's missing, before spending any time cloning or compiling. A prior
-successful build for the same `(commit, rustc version, target triple)` is
-reused from `NULLNET_ARTIFACTS_DIR` instead of rebuilding.
-
-## Tech stack (starting point, open to revision)
-
-- Backend/orchestrator: to be finalized — lightweight and flexible; a Rust
-  service (matching the rest of the codebase's idioms — `axum`, `diesel`,
-  SQLite) is the leading candidate.
-- UI: React + Tailwind.
-- First backend integration: Proxmox (entire dev team already uses it).
-- V1 runs locally, optionally in Docker, so it can run on a developer's own
-  setup.
+Run `cargo fmt -- --check`, `cargo clippy --locked -- -D warnings` and `cargo test --locked` on Linux. The ignored real-build test takes its source from `NULLNET_REPO_URL` or the sibling `../nullnet` checkout. Manual Proxmox and builder scenarios are under `tests/`.
