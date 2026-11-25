@@ -35,3 +35,6 @@ jobs:
 
       - name: test
         run: cargo test --verbose -- --nocapture
+
+      - name: Development mesh contracts
+        run: python3 -m unittest discover -s tests -p test_devmesh.py
