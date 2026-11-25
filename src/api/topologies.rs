@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use axum::Json;
@@ -19,7 +19,7 @@ pub(crate) use crate::builder::queue::BuildJobs;
 /// "is something running for this Topology" flag.
 #[derive(Clone, Default)]
 pub(crate) struct DeployJobs {
-    handles: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    running: Arc<Mutex<HashSet<String>>>,
 }
 
 impl DeployJobs {
@@ -27,16 +27,16 @@ impl DeployJobs {
         Self::default()
     }
 
-    fn register(&self, topology_id: String, handle: tokio::task::AbortHandle) {
-        self.handles.lock().unwrap().insert(topology_id, handle);
+    fn reserve(&self, topology_id: &str) -> bool {
+        self.running.lock().unwrap().insert(topology_id.to_owned())
     }
 
     fn remove(&self, topology_id: &str) {
-        self.handles.lock().unwrap().remove(topology_id);
+        self.running.lock().unwrap().remove(topology_id);
     }
 
     fn is_running(&self, topology_id: &str) -> bool {
-        self.handles.lock().unwrap().contains_key(topology_id)
+        self.running.lock().unwrap().contains(topology_id)
     }
 }
 
@@ -164,6 +164,33 @@ pub(crate) async fn update_topology(
         return (StatusCode::BAD_REQUEST, "name must not be blank").into_response();
     }
 
+    if let Some(kind) = &body.net_type
+        && !(kind.eq_ignore_ascii_case("VXLAN") || kind.eq_ignore_ascii_case("VLAN"))
+    {
+        return (StatusCode::BAD_REQUEST, "NET_TYPE must be VXLAN or VLAN").into_response();
+    }
+    for ports in [
+        &body.ingress_tcp_ports,
+        &body.ingress_udp_ports,
+        &body.egress_tcp_ports,
+        &body.egress_udp_ports,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if ports.contains(['\n', '\r'])
+            || (!ports.is_empty()
+                && ports
+                    .split(',')
+                    .any(|port| port.trim().parse::<u16>().is_err()))
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                "expected comma-separated port numbers",
+            )
+                .into_response();
+        }
+    }
     let update = db::models::TopologyUpdate {
         name: body.name.as_deref(),
         net_type: body.net_type.as_deref(),
@@ -345,8 +372,7 @@ pub(crate) async fn trigger_build(
 pub(crate) struct TriggerDeployRequest {
     /// Defaults to `false` (preserve) — nullnet-server is the only role
     /// with a database (`DATABASE_URL=/var/nullnet/data/nullnet.db`, see
-    /// `env_template::render_server_env`), untouched by the wipe every
-    /// deploy already does to `/root/nullnet` (see `deploy::clean_node`).
+    /// `env_template::render_server_env`). Ordinary deploys preserve it.
     /// Set `true` for a genuinely from-scratch deploy — a fresh admin
     /// bootstrap, no leftover users/config from whatever was here before.
     #[serde(default)]
@@ -365,20 +391,21 @@ pub(crate) async fn trigger_deploy(
     Path(topology_id): Path<String>,
     body: Option<Json<TriggerDeployRequest>>,
 ) -> impl IntoResponse {
-    if jobs.is_running(&topology_id) {
-        return (
-            StatusCode::CONFLICT,
-            "a deploy is already running for this topology",
-        )
-            .into_response();
-    }
     match precheck_deploy(&db, &topology_id).await {
         Ok(Ok(())) => {}
         Ok(Err(message)) => return (StatusCode::CONFLICT, message).into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 
+    if !jobs.reserve(&topology_id) {
+        return (
+            StatusCode::CONFLICT,
+            "a deploy is already running for this topology",
+        )
+            .into_response();
+    }
     if let Err(e) = db.topologies().start_deploy(&topology_id).await {
+        jobs.remove(&topology_id);
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
     let wipe_database = body.map(|Json(b)| b.wipe_database).unwrap_or_default();
@@ -417,11 +444,8 @@ async fn precheck_deploy(db: &db::Db, topology_id: &str) -> anyhow::Result<Resul
 }
 
 fn spawn_deploy_job(db: db::Db, jobs: DeployJobs, topology_id: String, wipe_database: bool) {
-    let jobs_for_task = jobs.clone();
-    let topology_id_for_task = topology_id.clone();
-    let handle = tokio::spawn(async move {
-        let _ = deploy::run(&db, &topology_id_for_task, wipe_database).await;
-        jobs_for_task.remove(&topology_id_for_task);
+    tokio::spawn(async move {
+        let _ = deploy::run(&db, &topology_id, wipe_database).await;
+        jobs.remove(&topology_id);
     });
-    jobs.register(topology_id, handle.abort_handle());
 }

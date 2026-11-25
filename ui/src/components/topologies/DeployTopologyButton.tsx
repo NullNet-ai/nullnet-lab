@@ -9,8 +9,7 @@ import type { Topology, TriggerDeployRequest } from '../../api/types'
  * rather than trying to duplicate that logic client-side.
  *
  * "wipe database" defaults unchecked (preserve) — nullnet-server is the
- * only role with a database, and it's untouched by the binary/service wipe
- * every deploy already does to each node (see `deploy::clean_node`).
+ * only role with a database. Ordinary redeploys preserve it.
  * Checking it also removes that database before redeploying, for a
  * genuinely from-scratch deploy (fresh admin bootstrap, no leftover users/
  * config) — same `window.confirm` guard as this app's delete buttons,

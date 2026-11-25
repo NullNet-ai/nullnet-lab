@@ -28,8 +28,7 @@ const CA_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// deploy-trigger job calls. Always finalizes `topologies().finish_deploy`
 /// with the right status/error before returning, whichever way it ends.
 /// `wipe_database` additionally removes nullnet-server's own database
-/// before redeploying it — see `clean_node`'s doc comment for why that's
-/// opt-in rather than part of the wipe every deploy already does.
+/// before starting the new server.
 pub(crate) async fn run(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::Result<()> {
     let result = run_inner(db, topology_id, wipe_database).await;
     match &result {
@@ -60,25 +59,6 @@ async fn run_inner(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::R
     let nodes = db.nodes().list_by_topology(topology_id).await?;
     let (server_node, proxy_node) = validate_topology(&nodes)?;
 
-    log(
-        db,
-        topology_id,
-        "cleaning up any previous deployment on each node",
-    )
-    .await;
-    for node in &nodes {
-        let ip = node
-            .ip
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("node '{}' has no IP yet", node.name))?;
-        let key = node_key(db, node).await?;
-        clean_node(ip, key.path()).await?;
-        if wipe_database && node.id == server_node.id {
-            log(db, topology_id, "wiping nullnet-server's database").await;
-            ssh::exec(ip, key.path(), "rm -rf /var/nullnet/data").await?;
-        }
-    }
-
     log(db, topology_id, "resolving the topology's build").await;
     let topology = db
         .topologies()
@@ -105,6 +85,10 @@ async fn run_inner(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::R
         .ok_or_else(|| anyhow::anyhow!("build has no artifact"))?;
     let artifact_dir = Path::new(artifact_dir);
 
+    anyhow::ensure!(
+        crate::builder::artifact::is_complete(artifact_dir),
+        "incomplete or older artifact bundle: rebuild the selected Nullnet revision before deploying"
+    );
     log(db, topology_id, "loading topology secrets").await;
     let mut secrets = db
         .secrets()
@@ -132,6 +116,66 @@ async fn run_inner(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::R
         .expect("validated by validate_topology");
     let server_key = node_key(db, server_node).await?;
 
+    // Stage every node before changing a running unit.
+    for node in &nodes {
+        let ip = node
+            .ip
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("node {} has no IP", node.name))?;
+        let key = node_key(db, node).await?;
+        log(db, topology_id, &format!("preparing {}", node.name)).await;
+        ssh::exec(ip, key.path(), "install -d -m 700 /root/nullnet/.stage").await?;
+        for role in NULLNET_SERVICES {
+            if (role == "nullnet-server" && !node.runs_server)
+                || (role == "nullnet-proxy" && !node.runs_proxy)
+            {
+                continue;
+            }
+            for file in [role.to_string(), format!("{role}.service")] {
+                ssh::upload(
+                    ip,
+                    key.path(),
+                    &artifact_dir.join(&file),
+                    &format!("/root/nullnet/.stage/{file}"),
+                )
+                .await?;
+            }
+        }
+        ssh::upload(
+            ip,
+            key.path(),
+            &artifact_dir.join("client-runtime.tar"),
+            "/root/nullnet/.stage/client-runtime.tar",
+        )
+        .await?;
+        ssh::exec(ip, key.path(), include_str!("prepare-client.sh")).await?;
+    }
+
+    for node in &nodes {
+        let ip = node.ip.as_deref().expect("checked during preparation");
+        let key = node_key(db, node).await?;
+        for (role, assigned) in [
+            ("nullnet-server", node.runs_server),
+            ("nullnet-proxy", node.runs_proxy),
+        ] {
+            if !assigned {
+                let remove = format!(
+                    "set -e
+                     if test -f /etc/systemd/system/{role}.service; then
+                         systemctl disable --now {role}
+                         rm -f /etc/systemd/system/{role}.service
+                         systemctl daemon-reload
+                     fi"
+                );
+                ssh::exec(ip, key.path(), &remove).await?;
+            }
+        }
+    }
+    if wipe_database {
+        log(db, topology_id, "wiping nullnet-server's database").await;
+        ssh::exec(server_ip, server_key.path(), "if test -f /etc/systemd/system/nullnet-server.service; then systemctl stop nullnet-server; fi && rm -rf /var/nullnet/data").await?;
+    }
+
     log(
         db,
         topology_id,
@@ -139,14 +183,7 @@ async fn run_inner(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::R
     )
     .await;
     let server_env = env_template::render_server_env(&secrets, server_ip, proxy_ip, &topology);
-    deploy_role(
-        server_ip,
-        server_key.path(),
-        artifact_dir,
-        "nullnet-server",
-        &server_env,
-    )
-    .await?;
+    deploy_role(server_ip, server_key.path(), "nullnet-server", &server_env).await?;
 
     log(db, topology_id, "waiting for the server to generate its CA").await;
     let ca_cert_pem = wait_for_ca(server_ip, server_key.path()).await?;
@@ -172,13 +209,6 @@ async fn run_inner(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::R
         let key_path = own_key.as_ref().map_or(server_key.path(), |k| k.path());
 
         log(db, topology_id, &format!("pushing the CA to {}", node.name)).await;
-        // `/root/nullnet` itself is normally only created as a side effect
-        // of `deploy_role`'s own `mkdir -p` — fine for the server node
-        // (already deployed to, earlier, above), but every other node here
-        // hasn't had anything land on it yet at this point in the loop, so
-        // writing straight into a directory that doesn't exist yet failed
-        // outright ("No such file or directory"). Idempotent either way.
-        ssh::exec(ip, key_path, "mkdir -p /root/nullnet").await?;
         ssh::write_remote_file(ip, key_path, "/root/nullnet/ca-cert.pem", &ca_cert_pem).await?;
 
         if node.runs_proxy {
@@ -189,9 +219,13 @@ async fn run_inner(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::R
             )
             .await;
             let env = env_template::render_proxy_env(server_ip);
-            deploy_role(ip, key_path, artifact_dir, "nullnet-proxy", &env).await?;
+            deploy_role(ip, key_path, "nullnet-proxy", &env).await?;
         }
-
+    }
+    for node in &nodes {
+        let ip = node.ip.as_deref().expect("checked during preparation");
+        let key = node_key(db, node).await?;
+        let key_path = key.path();
         log(
             db,
             topology_id,
@@ -199,9 +233,8 @@ async fn run_inner(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::R
         )
         .await;
         let env = env_template::render_client_env(server_ip);
-        deploy_role(ip, key_path, artifact_dir, "nullnet-client", &env).await?;
+        deploy_role(ip, key_path, "nullnet-client", &env).await?;
 
-        nudge_dependent_docker(db, topology_id, node, ip, key_path).await;
         apply_stacks_for_node(db, topology_id, node, ip, key_path).await;
     }
 
@@ -217,15 +250,7 @@ pub(crate) async fn node_key(db: &Db, node: &Node) -> anyhow::Result<TempKeyFile
     TempKeyFile::write(&private_key).await
 }
 
-/// Stops every nullnet-{server,proxy,client} unit, removes the unit files,
-/// and removes `/root/nullnet` outright — the full wipe both `clean_node`
-/// (before a fresh deploy) and `teardown_node` (a node leaving its
-/// Topology) need. Safe to run on a node that's never had anything deployed
-/// to it at all: `disable --now` on units that don't exist just reports so
-/// on stderr (swallowed by the `2>/dev/null`), and `rm -f`/`rm -rf` on paths
-/// that don't exist are already no-ops — the command's own exit status is
-/// always that of the final `rm -rf`, regardless of what the earlier ones
-/// individually reported (`;`, not `&&`, joins them).
+/// Remove the installed roles when a node leaves its topology.
 const CLEAN_NODE_CMD: &str = "systemctl disable --now nullnet-server nullnet-proxy nullnet-client 2>/dev/null; \
      rm -f /etc/systemd/system/nullnet-server.service \
            /etc/systemd/system/nullnet-proxy.service \
@@ -233,22 +258,7 @@ const CLEAN_NODE_CMD: &str = "systemctl disable --now nullnet-server nullnet-pro
      systemctl daemon-reload; \
      rm -rf /root/nullnet";
 
-/// Wipes any previous deploy off this node before landing a fresh one, so
-/// every deploy starts from a clean slate instead of layering new binaries/
-/// services on top of whatever an earlier (possibly partial, possibly for a
-/// different role mix) attempt left behind. This is more than tidiness:
-/// overwriting a role's binary while its old service is still running from
-/// a previous attempt fails outright (`ETXTBSY` — the kernel refuses to
-/// open a currently-executing file for writing), and a node whose role
-/// changed between deploys (was proxy+client, now just client) would
-/// otherwise keep the stale proxy running forever, since nothing else would
-/// ever tell it to stop.
-async fn clean_node(ip: &str, key_path: &Path) -> anyhow::Result<()> {
-    ssh::exec(ip, key_path, CLEAN_NODE_CMD).await?;
-    Ok(())
-}
-
-/// Best-effort reverse of `deploy_role` — same wipe `clean_node` does, but
+/// Best-effort reverse of `deploy_role`
 /// for a node leaving its Topology (moving to another one, or back to the
 /// pool) rather than one about to receive a fresh deploy. Called from
 /// `api::nodes::assign_node_topology` whenever `topology_id` changes away
@@ -327,14 +337,7 @@ pub(crate) async fn teardown_node(db: &Db, node: &Node) {
     }
 }
 
-/// Best-effort (re)applies every Stack currently pinned to `node` — called
-/// once per node, right after `nudge_dependent_docker`, so a Stack's
-/// workload survives a node being wiped and redeployed rather than silently
-/// vanishing until an operator remembers to reapply it by hand. Never
-/// `update` (never pulls) — a routine redeploy must not silently re-pull a
-/// `:latest` tag; that's `POST /api/stacks/{id}/update`'s job, triggered
-/// explicitly. Never fails the surrounding deploy, same contract as
-/// `nudge_dependent_docker`.
+/// Reapply only the Compose projects assigned to this node.
 async fn apply_stacks_for_node(db: &Db, topology_id: &str, node: &Node, ip: &str, key_path: &Path) {
     let pinned = match db.stacks().list_by_node(&node.id).await {
         Ok(rows) => rows,
@@ -403,52 +406,31 @@ async fn apply_stacks_for_node(db: &Db, topology_id: &str, node: &Node, ip: &str
 async fn deploy_role(
     ip: &str,
     key_path: &Path,
-    artifact_dir: &Path,
     role: &str,
     env_content: &str,
 ) -> anyhow::Result<()> {
-    ssh::exec(
-        ip,
-        key_path,
-        &format!("mkdir -p /root/nullnet/target/release /root/nullnet/members/{role}"),
-    )
-    .await?;
-    ssh::upload(
-        ip,
-        key_path,
-        &artifact_dir.join(role),
-        &format!("/root/nullnet/target/release/{role}"),
-    )
-    .await?;
-    ssh::exec(
-        ip,
-        key_path,
-        &format!("chmod +x /root/nullnet/target/release/{role}"),
-    )
-    .await?;
-    ssh::upload(
-        ip,
-        key_path,
-        &artifact_dir.join(format!("{role}.service")),
-        &format!("/root/nullnet/members/{role}/{role}.service"),
-    )
-    .await?;
-    ssh::write_remote_file(
-        ip,
-        key_path,
-        &format!("/root/nullnet/members/{role}/.env"),
-        env_content,
-    )
-    .await?;
-    ssh::exec(
-        ip,
-        key_path,
-        &format!(
-            "cp /root/nullnet/members/{role}/{role}.service /etc/systemd/system/{role}.service \
-             && systemctl daemon-reload && systemctl enable --now {role}"
-        ),
-    )
-    .await?;
+    let staged_env = format!("/root/nullnet/.stage/{role}.env");
+    ssh::write_remote_file(ip, key_path, &staged_env, env_content).await?;
+    if role == "nullnet-client" {
+        ssh::exec(ip, key_path, include_str!("configure-client.sh")).await?;
+    }
+    let install = format!(
+        "set -e
+         cd /root/nullnet
+         mkdir -p target/release members/{role}
+         chmod 755 .stage/{role}
+         mv -f .stage/{role} target/release/{role}
+         chmod 600 .stage/{role}.env
+         mv -f .stage/{role}.env members/{role}/.env
+         install -m 644 .stage/{role}.service members/{role}/{role}.service
+         install -m 644 .stage/{role}.service /etc/systemd/system/{role}.service
+         systemctl daemon-reload
+         systemctl enable {role}
+         systemctl restart {role}
+         sleep 3
+         systemctl is-active --quiet {role}"
+    );
+    ssh::exec(ip, key_path, &install).await?;
     Ok(())
 }
 
@@ -490,54 +472,6 @@ pub(crate) async fn fetch_service_log(
         &format!("journalctl -u {service} --no-pager -n {lines}"),
     )
     .await
-}
-
-/// Best-effort nudge for anything running in Docker on this node that might
-/// depend on nullnet's own network path — nullnet's own `AGENTS.md` Gate 3
-/// calls out exactly these two manual steps after restarting nullnet the
-/// old, fully-manual way: a Swarm-mode service only picks up a changed
-/// network peer/config on `docker service update --force`, and a plain
-/// standalone container needs an outright restart to reattach. Always exits
-/// 0 — no `docker` binary, no Swarm, or no containers at all are all fine
-/// outcomes here, not failures, since most topologies are demoed without any
-/// real dependent workload on them yet.
-const NUDGE_DOCKER_CMD: &str = "if command -v docker >/dev/null 2>&1; then \
-     docker service ls -q 2>/dev/null | xargs -r -n1 docker service update --force >/dev/null 2>&1; \
-     docker ps -q 2>/dev/null | xargs -r docker restart >/dev/null 2>&1; \
-     fi; true";
-
-/// Runs `NUDGE_DOCKER_CMD` on `node` and folds the outcome into the deploy
-/// log rather than failing the whole deploy on it — see the command's own
-/// doc comment for why this is deliberately best-effort. Called once per
-/// node, right after that node's own nullnet-client has been (re)deployed.
-async fn nudge_dependent_docker(
-    db: &Db,
-    topology_id: &str,
-    node: &Node,
-    ip: &str,
-    key_path: &Path,
-) {
-    match ssh::exec(ip, key_path, NUDGE_DOCKER_CMD).await {
-        Ok(_) => {
-            log(
-                db,
-                topology_id,
-                &format!("nudged any dependent Docker workloads on {}", node.name),
-            )
-            .await;
-        }
-        Err(e) => {
-            log(
-                db,
-                topology_id,
-                &format!(
-                    "couldn't nudge Docker workloads on {} (continuing anyway): {e}",
-                    node.name
-                ),
-            )
-            .await;
-        }
-    }
 }
 
 /// Polls for the CA `nullnet-server` generates on its own first boot —

@@ -49,15 +49,15 @@ use crate::db::Db;
 use crate::db::enums::GoldenTemplateStatus;
 
 const DEBIAN_IMAGE_URL: &str =
-    "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2";
-const IMAGE_FILENAME: &str = "nullnet-lab-golden-base.qcow2";
+    "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2";
+const IMAGE_FILENAME: &str = "nullnet-lab-golden-trixie-generic.qcow2";
 const CIDATA_PREFIX: &str = "nullnet-lab-golden-cidata";
 const DISK_GROW: &str = "+5G";
 const TEMPLATE_NAME: &str = "nullnet-lab-golden";
 
 /// How long to wait for the provisioning VM to power itself off before
 /// giving up. Generous: a real `apt-get update`/`install docker.io` plus
-/// downloading the Compose CLI plugin binary can take several minutes, and
+/// installing the client runtime packages can take several minutes, and
 /// this only ever runs once per backend.
 const PROVISION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const POWEROFF_POLL_INTERVAL: Duration = Duration::from_secs(10);
@@ -78,29 +78,15 @@ const DOWNLOAD_TASK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// merging). By request, accepted tradeoff: a node has no firewall at all
 /// from boot until `nullnet-client` is actually deployed to it, and one
 /// that's never deployed to (sitting idle in the pool) never gets one.
-// Compose v2 is a CLI plugin, not a daemon feature — Debian's own repos
-// don't package it at all (`docker-compose-plugin` doesn't exist there;
-// only the deprecated Python `docker-compose` v1 does, and that lacks the
-// `docker compose` subcommand `deploy::stacks` relies on), so
-// `apt-get install`ing it alongside `docker.io` just fails outright,
-// `set -e` kills the script before `poweroff`, and provisioning hangs
-// until `PROVISION_TIMEOUT` gives up. Instead, fetch the official static
-// binary straight from GitHub releases (pinned to v5.5.0; verified: a real
-// linux/amd64 ELF) into root's own `~/.docker/cli-plugins/` — since every
-// SSH session this codebase opens logs in as root, that's exactly where
-// the Docker CLI looks first, regardless of how the distro's `docker.io`
-// package happens to be built.
 const USER_DATA: &str = "#cloud-config
 runcmd:
   - set -e
   - export DEBIAN_FRONTEND=noninteractive
   - export NEEDRESTART_MODE=a
   - apt-get update
-  - apt-get install -y qemu-guest-agent docker.io curl
+  - apt-get install -y qemu-guest-agent docker.io docker-cli docker-compose curl iproute2 iptables conntrack ipset openvswitch-switch kmod procps udev iputils-ping python3
   - systemctl enable --now qemu-guest-agent
-  - mkdir -p /root/.docker/cli-plugins
-  - curl -fsSL -o /root/.docker/cli-plugins/docker-compose https://github.com/docker/compose/releases/download/v5.5.0/docker-compose-linux-x86_64
-  - chmod +x /root/.docker/cli-plugins/docker-compose
+  - docker compose version
   - sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
   - systemctl restart ssh
   - cloud-init clean --logs
@@ -137,7 +123,7 @@ pub(super) async fn provision(
     log(
         db,
         template_id,
-        "fetching the Debian 12 cloud image (skipped if already cached from a previous attempt)",
+        "fetching the Debian 13 generic image (skipped if already cached from a previous attempt)",
     )
     .await;
     download_image(backend).await?;

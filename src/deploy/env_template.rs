@@ -26,9 +26,9 @@ use crate::db::secrets::TopologySecrets;
 /// unrestricted; every other node, including a freshly added one on its
 /// very first deploy, is bound by this list from the start).
 const DEFAULT_NET_TYPE: &str = "VXLAN";
-const DEFAULT_INGRESS_TCP: &str = "22,2377";
+const DEFAULT_INGRESS_TCP: &str = "22,2377,7946";
 const DEFAULT_INGRESS_UDP: &str = "7946,4789";
-const DEFAULT_EGRESS_TCP: &str = "80,443,2377";
+const DEFAULT_EGRESS_TCP: &str = "80,443,2377,7946";
 const DEFAULT_EGRESS_UDP: &str = "53,123,7946,4789";
 
 /// `INGRESS_ALLOW_TCP_PORTS` isn't just an operator-facing preference — it's
@@ -43,6 +43,7 @@ const DEFAULT_EGRESS_UDP: &str = "53,123,7946,4789";
 /// 80/443, the one proxy node's whole job) unreachable in a way that's hard
 /// to notice until you go looking.
 const MANDATORY_INGRESS_TCP: &[&str] = &[
+    "22",    // lab deployment and recovery over SSH
     "50051", // nullnet-server's gRPC control channel, dialed by every proxy/client
     "8080",  // nullnet-server's admin UI/API
     "80",    // nullnet-proxy's HTTP listener
@@ -83,18 +84,6 @@ fn resolved_ingress_tcp_ports(topology: &Topology) -> String {
     )
 }
 
-/// The exact `INGRESS_ALLOW_UDP_PORTS` value this Topology deploys with —
-/// same reasoning as `resolved_ingress_tcp_ports`, just with no mandatory
-/// entries of our own to merge in (nothing nullnet-lab deploys needs a UDP
-/// port open by default).
-fn resolved_ingress_udp_ports(topology: &Topology) -> String {
-    topology
-        .ingress_udp_ports
-        .as_deref()
-        .unwrap_or(DEFAULT_INGRESS_UDP)
-        .to_string()
-}
-
 /// `nullnet-server`'s `.env` — the only role that reads secrets or port
 /// allowlists (the latter get pushed to every client/proxy at runtime over
 /// gRPC's `NetworkType`, not read locally by them). `admin_password` should
@@ -122,15 +111,25 @@ pub(crate) fn render_server_env(
     let admin_password = secrets.admin_password.as_deref().unwrap_or("");
     let net_type = topology.net_type.as_deref().unwrap_or(DEFAULT_NET_TYPE);
     let ingress_tcp = resolved_ingress_tcp_ports(topology);
-    let ingress_udp = resolved_ingress_udp_ports(topology);
+    let ingress_udp = merge_mandatory_ports(
+        topology
+            .ingress_udp_ports
+            .as_deref()
+            .unwrap_or(DEFAULT_INGRESS_UDP),
+        &["68"],
+    );
     let egress_tcp = topology
         .egress_tcp_ports
         .as_deref()
         .unwrap_or(DEFAULT_EGRESS_TCP);
-    let egress_udp = topology
-        .egress_udp_ports
-        .as_deref()
-        .unwrap_or(DEFAULT_EGRESS_UDP);
+    // Proxmox clones use DHCP. Preserve renewal in both directions.
+    let egress_udp = merge_mandatory_ports(
+        topology
+            .egress_udp_ports
+            .as_deref()
+            .unwrap_or(DEFAULT_EGRESS_UDP),
+        &["67"],
+    );
     format!(
         "NET_TYPE={net_type}\n\
          CERT_ENCRYPTION_KEY={cert}\n\
@@ -141,6 +140,7 @@ pub(crate) fn render_server_env(
          ADMIN_BOOTSTRAP_PASSWORD={admin_password}\n\
          PROXY_IP={proxy_ip}\n\
          CONTROL_SERVICE_TLS_SAN={server_ip}\n\
+         IPINFO_DISABLED=true\n\
          ENCRYPTION_ENABLED=true\n\
          INGRESS_ALLOW_TCP_PORTS={ingress_tcp}\n\
          INGRESS_ALLOW_UDP_PORTS={ingress_udp}\n\
@@ -224,13 +224,14 @@ mod tests {
         assert!(env.contains("PROXY_IP=10.0.0.5"));
         assert!(env.contains("CONTROL_SERVICE_TLS_SAN=10.0.0.9"));
         assert!(env.contains("NET_TYPE=VXLAN"));
+        assert!(env.contains("IPINFO_DISABLED=true\n"));
         // The known "you lose access" gotchas: SSH, and Docker Swarm's
         // manager/gossip/overlay ports.
-        assert!(env.contains("INGRESS_ALLOW_TCP_PORTS=22,2377"));
+        assert!(env.contains("INGRESS_ALLOW_TCP_PORTS=22,2377,7946"));
         assert!(env.contains("INGRESS_ALLOW_UDP_PORTS=7946,4789"));
         // And the egress-side gotcha: a strict node's own `docker compose
         // pull` needs 80/443 open to reach image registries at all.
-        assert!(env.contains("EGRESS_ALLOW_TCP_PORTS=80,443,2377"));
+        assert!(env.contains("EGRESS_ALLOW_TCP_PORTS=80,443,2377,7946"));
     }
 
     #[test]
@@ -247,20 +248,20 @@ mod tests {
     #[test]
     fn server_env_uses_per_topology_overrides_when_set() {
         let mut t = topology();
-        t.net_type = Some("BRIDGE".to_string());
+        t.net_type = Some("VLAN".to_string());
         t.ingress_tcp_ports = Some("22".to_string());
         t.ingress_udp_ports = Some("".to_string());
         t.egress_tcp_ports = Some("443".to_string());
         t.egress_udp_ports = Some("53".to_string());
         let env = render_server_env(&secrets(), "10.0.0.9", "10.0.0.5", &t);
-        assert!(env.contains("NET_TYPE=BRIDGE"));
+        assert!(env.contains("NET_TYPE=VLAN"));
         // The mandatory control-plane ports are merged in even over an
         // operator's own override, so a custom list can't accidentally lock
         // them out of the admin UI or control channel.
         assert!(env.contains("INGRESS_ALLOW_TCP_PORTS=22,50051,8080,80,443\n"));
-        assert!(env.contains("INGRESS_ALLOW_UDP_PORTS=\n"));
+        assert!(env.contains("INGRESS_ALLOW_UDP_PORTS=68\n"));
         assert!(env.contains("EGRESS_ALLOW_TCP_PORTS=443\n"));
-        assert!(env.contains("EGRESS_ALLOW_UDP_PORTS=53\n"));
+        assert!(env.contains("EGRESS_ALLOW_UDP_PORTS=53,67\n"));
     }
 
     #[test]

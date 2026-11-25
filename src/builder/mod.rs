@@ -3,6 +3,7 @@ mod local;
 pub(crate) mod queue;
 pub(crate) mod retention;
 
+pub(crate) use local::artifact;
 pub(crate) use local::{LocalBuilder, LocalBuilderConfig};
 
 use async_trait::async_trait;
