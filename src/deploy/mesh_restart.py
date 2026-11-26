@@ -1,5 +1,6 @@
 """Read-only network inventory and Swarm task identity checks for restart trials."""
 import collections
+import concurrent.futures
 import ctypes
 import ctypes.util
 import ipaddress
@@ -246,6 +247,87 @@ def inventory_differences(before, after, path):
         yield f"{path}: {before!r} -> {after!r}"
 
 
+def replace_task(proxy, client, trace):
+    # Audit is a single manager-pinned leaf, so this update replaces exactly one task.
+    service = mesh.stack + "_audit"
+    def current():
+        ids = mesh.cmd("docker", "ps", "-q", "--filter", f"label=com.docker.swarm.service.name={service}").split()
+        if len(ids) == 1:
+            row, = json.loads(mesh.cmd("docker", "inspect", ids[0]))
+            if row["State"]["Running"]:
+                return row["Config"]["Labels"]["com.docker.swarm.task.id"], row["State"]["Pid"]
+
+    original = current()
+    if not original:
+        raise RuntimeError(f"Expected one running task for {service}")
+    old, pid = original
+    namespace = os.stat(f"/proc/{pid}/ns/net")
+    unit = "nullnet-client"
+    invocation_id = invocation(unit)
+    agent = mesh.cmd("systemctl", "show", unit, "-p", "MainPID", "--value")
+    def holds_namespace():
+        for fd in Path(f"/proc/{agent}/fd").iterdir():
+            try:
+                if os.path.samestat(fd.stat(), namespace):
+                    return True
+            except FileNotFoundError:
+                pass
+        return False
+
+    link, = json.loads(mesh.cmd("nsenter", "-t", str(pid), "-n", "ip", "-j", "link", "show", "dev", "nnp_app"))
+    outer = link["link_index"]
+    if not holds_namespace() or not invocation_id:
+        raise RuntimeError(f"Nullnet has no live namespace handle for old task {old}")
+    def attached():
+        return any(link["ifindex"] == outer for link in json.loads(mesh.cmd("ip", "-j", "link")))
+    if not attached():
+        raise RuntimeError(f"Old task {old} has no host veth at ifindex {outer}")
+    mesh.cmd("docker", "service", "update", "--detach", "--no-resolve-image", "--force", service)
+    def replaced():
+        new = current()
+        return new and new[0] != old and not os.path.samestat(os.stat(f"/proc/{new[1]}/ns/net"), namespace)
+    mesh.wait_for(replaced, 20, f"a new task and namespace for {service}", interval=0.4)
+    new, _ = current()
+    def cleanup():
+        try:
+            mesh.wait_for(lambda: not holds_namespace() and not attached(), 15, "retired task cleanup", interval=0.4)
+        except mesh.WaitTimeout as error:
+            remaining = []
+            if holds_namespace():
+                remaining.append(f"client namespace descriptor for inode {namespace.st_ino}")
+            if attached():
+                remaining.append(f"host veth ifindex {outer}")
+            if remaining:
+                raise RuntimeError(f"Old task {old} retained " + " and ".join(remaining)) from error
+
+    def probe():
+        deadline = time.monotonic() + 15
+        while True:
+            seen = set()
+            try:
+                mesh.ingress("audit", proxy, client, trace, "health", observed=seen, timeout=3)
+                if ("ingress", client, new) not in seen:
+                    raise RuntimeError(f"Expected replacement task {new}, observed {seen}")
+                return
+            except (RuntimeError, ValueError, mesh.subprocess.TimeoutExpired) as error:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Replacement task {new} failed HTTPS: {error}") from error
+                time.sleep(0.4)
+    failures = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        results = [(name, pool.submit(check)) for name, check in [("cleanup", cleanup), ("HTTPS", probe)]]
+        for name, future in results:
+            try:
+                future.result()
+            except Exception as error:
+                failures.append(f"{name}: {error}")
+    if failures:
+        raise RuntimeError(f"Replacement {old} -> {new}: " + "; ".join(failures))
+    if invocation(unit) != invocation_id:
+        raise RuntimeError("Nullnet client restarted during task replacement")
+    return f"{service}: {old} replaced by {new}; released netns inode {namespace.st_ino} and veth {outer}; HTTPS 200"
+
+
 def main():
     mesh.root = Path(__file__).resolve().parent
     mesh.stack, action, *args = sys.argv[1:]
@@ -256,6 +338,8 @@ def main():
         members = state["task networking"]
         return (all("nnp_app" in task["interfaces"] for task in members.values())
                 and (args != ["proxy"] or "nnp_app" in state["interfaces"]))
+    elif action == "replace-task":
+        return replace_task(*args)
     elif action == "direct":
         direct = set()
         bpf_objects(direct)

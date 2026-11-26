@@ -20,5 +20,6 @@
   ["teardown", "Idle recovery", "Both nodes · all mesh networks"],
   ["closed_ingress", "Ingress teardown", "Session history"],
   ["closed_backend", "Backend teardown", "Session history"],
-  ["closed_egress", "Egress teardown", "Session history"]
+  ["closed_egress", "Egress teardown", "Session history"],
+  ["task_replacement", "Swarm task replacement", "Namespace release · replacement HTTPS"]
 ]

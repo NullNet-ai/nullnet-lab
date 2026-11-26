@@ -777,6 +777,26 @@ async fn traffic_checks(
             }
         }
     }
+    // The restart inventory requires the original tasks. Roll the leaf only after
+    // that assertion, then drain the one HTTPS session created by the replacement.
+    jobs.check(id, "task_replacement", "running");
+    let replacement = manager
+        .restart_check(&format!(
+            "replace-task {} {} {token}-replacement",
+            proxy.ip, manager.ip
+        ))
+        .await;
+    let drained = benchmark::clean(server, manager, worker).await;
+    match replacement.and_then(|detail| drained.map(|()| detail)) {
+        Ok(detail) => {
+            jobs.line(id, detail);
+            jobs.check(id, "task_replacement", "passed");
+        }
+        Err(error) => {
+            jobs.fail(id, "task_replacement", format!("{error:#}"));
+            return Err(error);
+        }
+    }
     restarts.and(ingress).and(traffic)
 }
 

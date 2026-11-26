@@ -431,12 +431,12 @@ def check_tree(body, name, trace, fault):
     return status
 
 
-def ingress(entry, proxy, client, trace, path, fault=False, observed=None):
+def ingress(entry, proxy, client, trace, path, fault=False, observed=None, timeout=90):
     port, name = INGRESS[entry], domain(entry)
-    result = cmd("curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", "90",
+    result = cmd("curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", str(timeout),
                  "--connect-timeout", "5", "--interface", client, "--cacert", root / "public-ca.pem", "--resolve", f"{name}:{port}:{proxy}",
                  "-H", "X-Lab-Trace: " + trace, "-H", "X-Lab-Fault: " + ("audit" if fault else ""),
-                 "-w", "\n%{http_code}", f"https://{name}:{port}/{path}", timeout=95)
+                 "-w", "\n%{http_code}", f"https://{name}:{port}/{path}", timeout=timeout + 5)
     raw, code = result.rsplit("\n", 1)
     body = json.loads(raw)
     if path == "chain":

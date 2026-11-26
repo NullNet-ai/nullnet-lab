@@ -63,7 +63,7 @@ The adaptive check drives new clients during a bounded eight-second pause in set
 
 ### Component restart checks
 
-**Run traffic checks** restarts the manager client, worker client, proxy and server individually. A fifth trial exercises the deployment order on each node: restart its server and proxy together where present, confirm they are active, then restart its client. These trials use the installed binaries and keep the Docker daemon and Swarm tasks running.
+**Run traffic checks** restarts the manager client, worker client, proxy and server individually. A fifth trial exercises the deployment order on each node: restart its server and proxy together where present, confirm they are active, then restart its client. These trials use the installed binaries and keep the Docker daemon and Swarm tasks running. After restart verification, the lab replaces the single manager-pinned audit task. It checks that the running client releases the old namespace descriptor and that the host-side policy veth disappears, then requires HTTPS through the proxy to return the replacement task ID and waits for idle.
 
 Each trial holds both an ingress connection and a verified cross-host egress response open while it exercises backend dependencies. Before replay, the lab checks that the current proxy process owns all ten ingress listeners. The proxy-only trial records the held ingress session and requires that exact session to close before replay. Client, server and deployment trials verify retirement of the captured gateway bridge, both FORWARD rules and the subnet MASQUERADE rule. Both nodes replay HTTPS traffic on the original containers.
 
