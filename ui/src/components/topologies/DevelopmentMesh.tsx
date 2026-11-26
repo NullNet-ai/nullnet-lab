@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import trafficChecks from '../../trafficChecks.json'
 import { API, fetchJson } from '../../api/client'
 import type { Node, Topology } from '../../api/types'
 import { useFetch } from '../../hooks/useFetch'
@@ -12,28 +13,15 @@ type BenchmarkRow = {
   skipped?: Record<string, number>; failures?: Record<string, number>
   by_mode?: Record<string, { cycles: number; seconds: number }>
 }
-type Report = { action: string; status: CheckState | ''; checks: Partial<Record<string, CheckState>>; lines: string[]; results: BenchmarkRow[] }
+type Report = { action: string; status: CheckState | ''; checks: Partial<Record<string, CheckState>>; lines: string[]; results: BenchmarkRow[]; failures?: Record<string, string>; run_failure?: string; elapsed_ms?: number; check_order?: string[]; check_elapsed_ms?: Record<string, number> }
 
-const trafficChecks = [
-  ['setup', 'Readiness', 'Services & probe setup'],
-  ['baseline', 'Clean start', 'No pending mesh networks'],
-  ['local', 'Same-host probes', 'Ingress · chains · egress'],
-  ['remote', 'Cross-host probes', 'Ingress · chains · egress'],
-  ['encryption', 'Cross-host ESP', 'Both nodes · both directions'],
-  ['vxlan', 'Cross-host VXLAN', 'TX & RX per tunnel'],
-  ['macsec', 'Backend MACsec', 'Same-host dependencies'],
-  ['egress_macsec', 'Egress MACsec', 'Local task to local proxy'],
-  ['ingress_macsec', 'Ingress MACsec', 'Local proxy to local task'],
-  ['closed_ingress', 'Ingress teardown', 'Session history'],
-  ['closed_backend', 'Backend teardown', 'Session history'],
-  ['closed_egress', 'Egress teardown', 'Session history'],
-  ['teardown', 'Idle recovery', 'Both nodes · all mesh networks'],
-  ['restart_manager', 'Manager client restart', 'Cleanup & traffic replay'],
-  ['restart_worker', 'Worker client restart', 'Cleanup & traffic replay'],
-  ['restart_proxy', 'Proxy restart', 'Cleanup & traffic replay'],
-  ['restart_server', 'Server restart', 'Cleanup & traffic replay'],
-  ['sessions', 'Nullnet sessions', 'Ingress · backend · egress'],
-] as const
+function duration(ms: number) {
+  if (ms < 1000) return '<1s'
+  const seconds = Math.floor(ms / 1000)
+  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+}
+
+
 
 const states = {
   passed: ['✓', 'Passed', 'text-good'],
@@ -78,23 +66,35 @@ function BenchmarkResults({ report }: { report: Report }) {
 
 function MeshResults({ report }: { report: Report }) {
   if (!report.status) return null
+  const startOrder = new Map(report.check_order?.map((key, index) => [key, index]))
+  const orderedChecks = [...trafficChecks].sort(([a], [b]) =>
+    (startOrder.get(a) ?? Infinity) - (startOrder.get(b) ?? Infinity))
   const traffic = report.action === 'run'
   const benchmark = report.action === 'benchmark'
   const [symbol, label, color] = states[report.status]
   return <section className="space-y-2 rounded-lg border border-slate-800 p-3">
     <div className="flex items-center justify-between gap-2" role="status">
       <strong>{benchmark ? 'Benchmarks' : traffic ? 'Traffic checks' : 'Installation'}</strong>
-      <span className={color}><span aria-hidden="true">{symbol}</span> {label}</span>
+      <span className={color}><span aria-hidden="true">{symbol}</span> {label}
+        {report.elapsed_ms != null && <span className="ml-2 tabular-nums">{duration(report.elapsed_ms)}</span>}
+      </span>
     </div>
+    {report.run_failure && <p className="break-words text-sm text-bad">{report.run_failure}</p>}
     {benchmark && <BenchmarkResults report={report} />}
     {traffic && <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-      {trafficChecks.map(([key, name, detail]) => {
+      {orderedChecks.map(([key, name, detail]) => {
         const state = report.checks[key] ?? (report.status === 'failed' ? 'skipped' : 'pending')
         const [icon, status, tone] = states[state]
+        const elapsed = report.check_elapsed_ms?.[key]
         return <li key={key} className="flex items-center gap-2 rounded border border-slate-800 p-2">
           <span className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-slate-800 text-lg ${tone}`}
             aria-label={status} role="img" title={status}>{icon}</span>
-          <div><div className="font-medium">{name}</div><div className="text-xs text-slate-400">{detail}</div></div>
+          <div className="min-w-0"><div className="font-medium">{name}</div><div className="text-xs text-slate-400">{detail}</div>
+            {state === 'failed' && report.failures?.[key] && <p className="mt-1 break-words text-xs text-bad">{report.failures[key]}</p>}
+          </div>
+          <span className="ml-auto whitespace-nowrap text-xs tabular-nums text-slate-400">
+            {elapsed != null ? duration(elapsed) : state === 'skipped' ? 'Not run' : ''}
+          </span>
         </li>
       })}
     </ul>}
