@@ -1,4 +1,7 @@
 """Node-side operations for the two-node development preset (Python standard library)."""
+from collections import Counter
+import contextlib
+import concurrent.futures
 import hashlib
 import http.cookiejar
 import http.server
@@ -7,13 +10,15 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
-# The first five services run on the manager, the remainder on the worker.
+# The first five services use the manager as their default node.
 MESH = {
     "web": ["catalog", "orders", "search"],
     "catalog": ["inventory", "cache"],
@@ -28,6 +33,8 @@ MESH = {
 }
 PORT = {name: 18100 + i for i, name in enumerate(MESH)}
 MANAGER = set(list(MESH)[:5])
+REPLICATED = {"catalog": 2, "cache": 2, "billing": 3}
+SPREAD_LIMIT = {"cache": 1, "billing": 2}
 ENTRIES = list(MESH)
 # A local ring and a cross-node partner give even the leaves bidirectional coverage.
 PEERS = {}
@@ -67,6 +74,40 @@ def resource(label, filename):
     return {"file": str(path), "name": f"{stack}_{label}_{digest}"}
 
 
+def placed_on(name, role):
+    return name in SPREAD_LIMIT or (name in MANAGER) == (role == "manager")
+
+
+def validate_local_counts(counts, role):
+    for name in set(MESH) | set(counts):
+        total = REPLICATED.get(name, 1)
+        if name in SPREAD_LIMIT:
+            maximum = SPREAD_LIMIT[name]
+            minimum = total - maximum
+        else:
+            minimum = maximum = total if name in MESH and placed_on(name, role) else 0
+        if not minimum <= counts[name] <= maximum:
+            raise RuntimeError(f"{role} {name}: expected {minimum}..{maximum} tasks, found {counts[name]}")
+
+
+def local_tasks(role=None):
+    if role is None:
+        role = "manager" if cmd("docker", "info", "-f", "{{.Swarm.ControlAvailable}}") == "true" else "worker"
+    rows = cmd("docker", "ps", "--filter", f"label=com.docker.stack.namespace={stack}", "--format",
+               '{{.Label "com.docker.swarm.service.name"}} {{.ID}} {{.Label "com.docker.swarm.task.id"}}').splitlines()
+    tasks = [(service.removeprefix(stack + "_"), container, task)
+             for service, container, task in (row.split() for row in rows)]
+    validate_local_counts(Counter(service for service, _, _ in tasks), role)
+    return tasks
+
+
+def placement(name, manager, worker):
+    if name in SPREAD_LIMIT:
+        return {"max_replicas_per_node": SPREAD_LIMIT[name], "constraints": [
+            "node.id!=" + node_id(ip) for ip in sorted(nodes) if ip not in (manager, worker)]}
+    return {"constraints": ["node.id==" + node_id(manager if name in MANAGER else worker)]}
+
+
 def compose(manager, worker):
     services, secrets = {}, {}
     for name, deps in MESH.items():
@@ -75,7 +116,7 @@ def compose(manager, worker):
         secrets[key] = resource(key, key + ".pem")
         services[name] = {
             "image": IMAGE, "command": ["python3", "/srv/service.py"],
-            "environment": {"SERVICE": domain(name), "PORT": str(PORT[name]),
+            "environment": {"SERVICE": domain(name), "TASK_ID": "{{.Task.ID}}", "PORT": str(PORT[name]),
                             "DEPENDENCIES": json.dumps({domain(d): PORT[d] for d in deps}),
                             "PEERS": json.dumps({domain(d): PORT[d] for d in PEERS[name]})},
             "configs": [{"source": "app", "target": "/srv/service.py"},
@@ -83,8 +124,8 @@ def compose(manager, worker):
             "secrets": [{"source": cert, "target": "tls.crt"}, {"source": key, "target": "tls.key"}],
             "networks": [name],
             "extra_hosts": [f"{domain(d)}:{manager if d in MANAGER else worker}" for d in PEERS[name]],
-            "deploy": {"replicas": 1, "endpoint_mode": "dnsrr", "placement": {
-                "constraints": ["node.id==" + node_id(manager if name in MANAGER else worker)]}},
+            "deploy": {"replicas": REPLICATED.get(name, 1), "endpoint_mode": "dnsrr",
+                       "placement": placement(name, manager, worker)},
         }
     return {"version": "3.8", "services": services, "networks": {n: {} for n in MESH},
             "secrets": secrets, "configs": {"app": resource("app", "service.py"),
@@ -153,26 +194,83 @@ def api(require_probe_ports=False):
     return request
 
 
-def wait_for(check, seconds, description):
+class WaitTimeout(RuntimeError):
+    pass
+
+
+def wait_for(check, seconds, description, interval=2):
     end = time.monotonic() + seconds
     while not check():
         if time.monotonic() >= end:
-            raise RuntimeError("Timed out waiting for " + description)
-        time.sleep(2)
+            raise WaitTimeout("Timed out waiting for " + description)
+        time.sleep(interval)
 
 
-def sink(run):
+def wait_for_listeners():
+    deadline = time.monotonic() + 45
+    while True:
+        pid = cmd("systemctl", "show", "nullnet-proxy", "-p", "MainPID", "--value")
+        sockets = cmd("ss", "-H", "-lntp")
+        ports = {int(row.split()[3].rsplit(":", 1)[1]) for row in sockets.splitlines()
+                 if f"pid={pid}," in row}
+        missing = [f"{name}:{port}" for name, port in INGRESS.items() if port not in ports]
+        if not missing:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"nullnet-proxy PID {pid} missing ingress listeners: {', '.join(missing)}")
+        time.sleep(0.25)
+
+
+def session_rows(request, since, after_row=0):
+    path = f"sessions/{stack}/history?since={since}&limit=500"
+    cursor = None
+    while True:
+        page = json.loads(request(path if cursor is None else f"{path}&before_id={cursor}"))
+        for row in page["sessions"]:
+            if row["id"] <= after_row:
+                return
+            yield row
+        following = page.get("next_before_id")
+        if following is None:
+            return
+        if cursor is not None and following >= cursor:
+            raise RuntimeError(f"Session history cursor did not advance past {cursor}")
+        cursor = following
+
+
+def sink(run, *ingress_target):
     cmd("ip", "addr", "add", SINK + "/32", "dev", "lo", "valid_lft", "900", "preferred_lft", "900")
     try:
+        release = threading.Event()
+        class Responder(http.server.ThreadingHTTPServer):
+            # Finish closing held sockets while the sink address is still assigned.
+            daemon_threads = False
+
         class Handler(http.server.BaseHTTPRequestHandler):
+            timeout = 3
             def do_GET(self):
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(run.encode())
+                if self.path == "/hold" and ingress_target:
+                    release.wait(120)
+                    # Let the container close first, then send our FIN before removing SINK.
+                    self.wfile.write(b".")
+                    self.connection.recv(1)
             def log_message(self, *args):
                 pass
-        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-        with http.server.HTTPServer((SINK, 18080), Handler) as server:
+        def stop(*_):
+            release.set()
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, stop)
+        with contextlib.ExitStack() as resources:
+            if ingress_target:
+                proxy, service = ingress_target
+                tcp = resources.enter_context(socket.create_connection((proxy, INGRESS[service]), timeout=8))
+                tls = ssl.create_default_context(cafile=root / "public-ca.pem")
+                resources.enter_context(tls.wrap_socket(tcp, server_hostname=domain(service)))
+            server = resources.enter_context(Responder((SINK, 18080), Handler))
             server.serve_forever()
     finally:
         cmd("ip", "addr", "del", SINK + "/32", "dev", "lo")
@@ -240,12 +338,19 @@ def macsec_pairs(result):
             if key.endswith("/c") and key[:-1] + "s" in result}
 
 
-def encrypted_sessions(mode, since, manager, worker, proxy):
+def missing_paths(reason, missing, total):
+    paths = [f"{direction} {service} → {peer} on {host}"
+             for direction, service, peer, host in sorted(missing)]
+    print("\n".join(paths), file=sys.stderr, flush=True)
+    return RuntimeError(f"{reason} on {len(paths)} of {total} paths. First: {paths[0]}")
+
+
+def encrypted_sessions(mode, since, manager, worker, proxy, first_row):
     samples = json.loads((root / "counter-samples.json").read_text())
-    nodes = {domain(n): manager if n in MANAGER else worker for n in MESH}
     cross = mode == "vxlan"
     kind = "vxlan" if cross else "macsec"
-    advanced = {host: advancing_links(pair[0][kind], pair[1][kind]) for host, pair in samples.items()}
+    advanced = {host: set().union(*(advancing_links(a[kind], b[kind]) for a, b in zip(series, series[1:])))
+                for host, series in samples.items()}
     if cross:
         # The same VNI must carry traffic in both directions at each end.
         ids = advanced[manager] & advanced[worker]
@@ -253,39 +358,53 @@ def encrypted_sessions(mode, since, manager, worker, proxy):
     else:
         advanced = {host: macsec_pairs(links) for host, links in advanced.items()}
     expected = set()
-    for name, peers in PEERS.items():
-        service = domain(name)
-        host = nodes[service]
-        if cross or mode == "macsec":
-            expected.update(("backend", service, domain(d), host) for d in peers
-                            if (nodes[domain(d)] != host) == cross)
-        if (cross or mode == "egress-macsec") and (host != proxy) == cross:
-            expected.add(("egress", service, SINK, host))
-        if (cross or mode == "ingress-macsec") and (host != proxy) == cross:
-            expected.update(("ingress", service, client, proxy) for client in (manager, worker))
+    for direction, service, peer, source, target in json.loads((root / "replica-transport.json").read_text()):
+        if (source != target) != cross:
+            continue
+        if cross or (direction, mode) in (("backend", "macsec"), ("ingress", "ingress-macsec"), ("egress", "egress-macsec")):
+            expected.add((direction, service, peer, source))
+    if not expected:
+        raise RuntimeError(f"No observed paths for {mode}")
     total = len(expected)
+    matched = {path: set() for path in expected}
     request = api()
     def complete():
-        rows = json.loads(request(f"sessions/{stack}/history?since={since}&limit=500"))["sessions"]
-        for row in rows:
+        for row in session_rows(request, since, int(first_row)):
             detail = row["detail"]
             host = detail.get("proxy_ip" if row["direction"] == "ingress" else "node_ip")
-            if not row["blocked"] and str(row["net_id"]) in advanced.get(host, set()):
-                expected.discard((row["direction"], row["service"], row["peer_ip"], host))
+            path = row["direction"], row["service"], row["peer_ip"], host
+            if not row["blocked"] and path in expected:
+                net = str(row["net_id"])
+                matched[path].add(net)
+                if net in advanced.get(host, set()):
+                    expected.discard(path)
         return not expected
     try:
-        wait_for(complete, 20, f"{mode} session records")
-    except RuntimeError:
-        raise RuntimeError(f"Missing bidirectional {mode} counter growth: " + str(sorted(expected))) from None
+        wait_for(complete, 3, f"{mode} session records")
+    except WaitTimeout:
+        # The next run replaces the sample files. Keep the failed paths, session
+        # IDs and per-interface readings in this run's log for diagnosis.
+        for path in sorted(expected):
+            direction, service, peer, host = path
+            observed = {}
+            for net in sorted(matched[path]):
+                keys = [net] if cross else [net + "/c", net + "/s"]
+                observed[net] = {node: [[sample[kind].get(k) for k in keys] for sample in series]
+                                 for node, series in samples.items() if cross or node == host}
+            print(f"{direction} {service} -> {peer} on {host}, matching session counters: {observed}",
+                  file=sys.stderr, flush=True)
+        raise missing_paths(f"Missing bidirectional {mode} counter growth", expected, total) from None
     print(f"{mode}: bidirectional counters advanced at both endpoints for {total} traffic paths")
 
 
-def encrypted_transport(manager, worker):
-    samples = json.loads((root / "counter-samples.json").read_text())
+def encrypted_transport(manager, worker, samples=None):
+    if samples is None:
+        samples = json.loads((root / "counter-samples.json").read_text())
     common = None
     for host in (manager, worker):
-        before, after = samples[host]
-        advanced = {sa for sa, count in after["esp"].items() if count > before["esp"].get(sa, 0)}
+        series = samples[host]
+        advanced = {sa for before, after in zip(series, series[1:]) for sa, count in after["esp"].items()
+                    if count > before["esp"].get(sa, 0)}
         common = advanced if common is None else common & advanced
     for src, dst in ((manager, worker), (worker, manager)):
         if not any(sa.startswith(f"src {src} dst {dst} ") for sa in common):
@@ -312,7 +431,7 @@ def check_tree(body, name, trace, fault):
     return status
 
 
-def ingress(entry, proxy, client, trace, path, fault=False):
+def ingress(entry, proxy, client, trace, path, fault=False, observed=None):
     port, name = INGRESS[entry], domain(entry)
     result = cmd("curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", "90",
                  "--connect-timeout", "5", "--interface", client, "--cacert", root / "public-ca.pem", "--resolve", f"{name}:{port}:{proxy}",
@@ -327,7 +446,17 @@ def ingress(entry, proxy, client, trace, path, fault=False):
         expected = 200
     if int(code) != expected:
         raise ValueError(f"{entry}: expected ingress HTTP {expected}, got {code}")
+    if observed is not None:
+        observed.add(("ingress", client, body["task"]))
+        record_backends(body, observed)
     return code
+
+
+def record_backends(body, observed):
+    for child in body["dependencies"].values():
+        result = child["result"]
+        observed.add(("backend", body["task"], result["task"]))
+        record_backends(result, observed)
 
 
 def validate_leaf_or_peers(body, name, trace, path):
@@ -344,55 +473,144 @@ def validate_leaf_or_peers(body, name, trace, path):
         validate_leaf_or_peers(child["result"], dest, trace, "health")
 
 
+def egress(container, run):
+    probe = f"import urllib.request; r=urllib.request.urlopen('http://{SINK}:18080/', timeout=15); print(r.status,r.read().decode())"
+    reply = cmd("docker", "exec", container, "python3", "-c", probe, timeout=20)
+    if reply != "200 " + run:
+        raise RuntimeError(f"{container}: egress returned {reply}")
+
+
+def hold_egress(container, run):
+    # Return after verifying the response, keeping this exact TCP connection open
+    # in the task until the sink stops. Its session can then be observed live.
+    probe = """import subprocess, sys, urllib.request
+with urllib.request.urlopen(sys.argv[1], timeout=15) as response:
+    token = sys.argv[2].encode()
+    if response.status != 200 or response.read(len(token)) != token:
+        raise RuntimeError("Unexpected held egress response")
+    subprocess.Popen([sys.executable, "-c",
+        "import socket; sock = socket.socket(fileno=0); sock.settimeout(120); sock.recv(1)"],
+        stdin=response.fileno(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True)
+"""
+    cmd("docker", "exec", container, "python3", "-c", probe, f"http://{SINK}:18080/hold", run)
+
+
 def traffic(role, proxy, run, client, warmup=False):
-    mine = [n for n in MESH if (n in MANAGER) == (role == "manager")]
-    containers = {}
-    for name in mine:
-        ids = cmd("docker", "ps", "-q", "--filter", f"label=com.docker.swarm.service.name={stack}_{name}").splitlines()
-        if len(ids) != 1:
-            raise RuntimeError(f"Expected one running {name} task on the {role}")
-        containers[name] = ids[0]
+    mine = [n for n in MESH if placed_on(n, role)]
+    containers = local_tasks(role)
     placement = "same-host" if client == proxy else "cross-host"
     report = []
-    probe = f"import urllib.request; r=urllib.request.urlopen('http://{SINK}:18080/', timeout=15); print(r.status,r.read().decode())"
-    for round_id in ([0] if warmup else range(1, 4)):
-        for entry in ENTRIES:
-            for path in ("health", "peers", "chain"):
-                trace = f"{run}-{role}-{round_id}-{entry}-{path}"
-                try:
-                    ingress(entry, proxy, client, trace, path)
-                except Exception as error:
-                    raise RuntimeError(f"{placement} ingress {client} -> {proxy} -> {entry}/{path}: {error}") from None
-        for source, container in containers.items():
-            reply = cmd("docker", "exec", container, "python3", "-c", probe, timeout=20)
-            if reply != "200 " + run:
-                raise RuntimeError(f"{source}: egress returned {reply}")
-        report.append(f"Round {round_id}: {placement} client-to-proxy ingress from {client} to {proxy}: 10/10 services HTTP 200 on /health, /peers and /chain. Egress HTTP 200 from " + ", ".join(mine))
+    observed = set()
+    def check_egress():
+        paths = set()
+        for _, container, task in containers:
+            egress(container, run)
+            paths.add(("egress", task, SINK))
+        return paths
+    def check_entry(entry, round_id):
+        paths = set()
+        for path in ("health", "peers", "chain"):
+            trace = f"{run}-{role}-{round_id}-{entry}-{path}"
+            try:
+                ingress(entry, proxy, client, trace, path, observed=paths)
+            except Exception as error:
+                raise RuntimeError(f"{placement} ingress {client} -> {proxy} -> {entry}/{path}: {error}") from None
+        if client == proxy and entry in REPLICATED:
+            # Several cold clients exercise least-loaded selection even when the
+            # ordinary two client addresses already own sticky ingress sessions.
+            for i in range(6):
+                ingress(entry, proxy, f"127.80.128.{i+1}", f"{run}-{round_id}-{entry}-replica-{i}",
+                        "peers", observed=paths)
+        return paths
+
+    # Keep independent entries moving within a fixed concurrency bound.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        for round_id in ([0] if warmup else range(1, 4)):
+            outbound = pool.submit(check_egress)
+            checks = [pool.submit(check_entry, entry, round_id) for entry in ENTRIES]
+            for check in checks:
+                observed.update(check.result())
+            observed.update(outbound.result())
+            report.append(f"Round {round_id}: {placement} client-to-proxy ingress from {client} to {proxy}: 10/10 services HTTP 200 on /health, /peers and /chain. Egress HTTP 200 from " + ", ".join(mine))
     if warmup:
         return
     code = ingress("web", proxy, client, run + role + "-fault", "chain", fault=True)
     report.append(f"{placement} ingress: audit HTTP 503 propagated to web as HTTP {code}")
+    (root / "observed-tasks.json").write_text(json.dumps([run, sorted(observed)]))
     print("\n".join(report))
 
 
-def evidence(since, manager, worker, proxy, after_row=0):
+def replica_paths(manager, worker, proxy):
+    manager_nodes(manager, worker)
+    node_ips = {node_id(ip): ip for ip in (manager, worker)}
+    ids = cmd("docker", "stack", "ps", stack, "--no-trunc", "-q", "--filter", "desired-state=running").splitlines()
+    tasks = {}
+    for task in json.loads(cmd("docker", "inspect", "--type", "task", *ids)):
+        env = dict(item.split("=", 1) for item in task["Spec"]["ContainerSpec"]["Env"])
+        if task["Status"]["State"] != "running":
+            raise RuntimeError(f"Task {task['ID']} is {task['Status']['State']}")
+        tasks[task["ID"]] = (env["SERVICE"], node_ips[task["NodeID"]])
+    counts = Counter(service for service, _ in tasks.values())
+    if counts != {domain(n): REPLICATED.get(n, 1) for n in MESH}:
+        raise RuntimeError(f"Unexpected running task counts: {dict(counts)}")
+    for role, ip in (("manager", manager), ("worker", worker)):
+        validate_local_counts(Counter(service.split(".")[0] for service, host in tasks.values() if host == ip), role)
+    observations = {tuple(edge) for host in json.loads((root / "observed-both.json").read_text()) for edge in host}
+    return replica_coverage(tasks, observations, proxy)
+
+
+def replica_coverage(tasks, observations, proxy):
+    transport = set()
+    missing = []
+    for task, (service, host) in tasks.items():
+        name = service.split(".")[0]
+        if ("egress", task, SINK) not in observations:
+            missing.append(f"{service} {task} did not originate egress")
+        if not any(kind == "ingress" and dst == task for kind, _, dst in observations):
+            missing.append(f"{service} {task} never served ingress")
+        if not any(kind == "backend" and dst == task for kind, _, dst in observations):
+            missing.append(f"{service} {task} never served a backend request")
+        peers = {tasks[dst][0] for kind, src, dst in observations if kind == "backend" and src == task}
+        missing.extend(f"{service} {task} did not reach {domain(peer)}" for peer in PEERS[name] if domain(peer) not in peers)
+    for kind, src, dst in observations:
+        if kind == "ingress":
+            service, target = tasks[dst]
+            transport.add((kind, service, src, proxy, target))
+        elif kind == "backend":
+            service, source = tasks[src]
+            peer, target = tasks[dst]
+            transport.add((kind, service, peer, source, target))
+        elif kind == "egress":
+            service, source = tasks[src]
+            transport.add((kind, service, SINK, source, proxy))
+    return {"paths": sorted(transport), "missing": missing, "tasks": len(tasks)}
+
+
+def evidence(since, manager, worker, proxy, after_row=0, ids_only=False):
     request = api()
-    expected = {("backend", domain(n), domain(d), manager if n in MANAGER else worker) for n, deps in PEERS.items() for d in deps}
+    placements = [(n, ip) for n in ENTRIES for role, ip in (("manager", manager), ("worker", worker)) if placed_on(n, role)]
+    expected = {("backend", domain(n), domain(d), ip) for n, ip in placements for d in PEERS[n]}
     expected.update(("ingress", domain(n), client, proxy) for n in ENTRIES for client in (manager, worker))
-    expected.update(("egress", domain(n), SINK, manager if n in MANAGER else worker) for n in ENTRIES)
+    expected.update(("egress", domain(n), SINK, ip) for n, ip in placements)
+    total = len(expected)
+    ids = set()
     def complete():
-        rows = json.loads(request(f"sessions/{stack}/history?since={since}&limit=500"))["sessions"]
-        for r in rows:
-            if r["blocked"] or r["id"] <= int(after_row):
+        for r in session_rows(request, since, int(after_row)):
+            if r["blocked"]:
                 continue
+            ids.add(r["net_id"])
             target = r["peer_ip"]
             node = r["detail"].get("proxy_ip" if r["direction"] == "ingress" else "node_ip")
             expected.discard((r["direction"], r["service"], target, node))
         return not expected
     try:
         wait_for(complete, 20, "Nullnet session records")
-    except RuntimeError:
-        raise RuntimeError("Missing Nullnet sessions: " + str(sorted(expected))) from None
+    except WaitTimeout:
+        raise missing_paths("Missing Nullnet session history", expected, total) from None
+    if ids_only:
+        print(json.dumps(sorted(ids)))
+        return
     for name, peers in PEERS.items():
         for peer in peers:
             placement = "same-host" if (name in MANAGER) == (peer in MANAGER) else "cross-host"
@@ -433,31 +651,76 @@ def main(action, args):
             print(f"curl --cacert {root}/public-ca.pem --resolve {domain(name)}:{port}:{args[0]} https://{domain(name)}:{port}/chain")
     elif action == "ca":
         print((root / "ca.pem").read_text())
+    elif action == "baseline-ingress":
+        proxy, client, token = args
+        for name in ENTRIES:
+            ingress(name, proxy, client, f"{token}-baseline-{client}-{name}", "health")
+            if client == proxy and name in REPLICATED:
+                for i in range(6):
+                    ingress(name, proxy, f"127.80.128.{i+1}", f"{token}-baseline-{name}-{i}", "health")
+    elif action == "observed":
+        run, paths = json.loads((root / "observed-tasks.json").read_text())
+        if run != args[0]:
+            raise RuntimeError("Missing task observations from this workload")
+        print(json.dumps(paths))
+    elif action == "replica-paths":
+        print(json.dumps(replica_paths(*args)))
+    elif action == "listeners":
+        wait_for_listeners()
     elif action == "ready":
         request = api()
         def ready():
             graph = json.loads(request("graph/" + stack))
-            return {n["id"] for n in graph["nodes"] if n["registered"] and n["replica_count"] == 1} == {domain(n) for n in MESH}
-        wait_for(ready, 120, "registration of all ten Swarm tasks")
+            return {n["id"]: n["replica_count"] for n in graph["nodes"] if n["registered"]} == {
+                domain(n): REPLICATED.get(n, 1) for n in MESH}
+        wait_for(ready, 120, "registration of all fourteen Swarm tasks")
     elif action == "sink":
-        sink(args[0])
+        sink(*args)
+    elif action == "stop-fixtures":
+        token, = args
+        if not re.fullmatch(r"[0-9a-f]{32}", token):
+            raise ValueError("Invalid run token")
+        for pattern in (f"nnlab-sink-{token}*.service", f"nnlab-check-return-{token}.service"):
+            for line in cmd("systemctl", "list-units", "--plain", "--no-legend", pattern).splitlines():
+                cmd("systemctl", "stop", line.split()[0])
     elif action == "start-sink":
         unit = "nnlab-sink-" + args[0]
         cmd("systemd-run", "--quiet", "--collect", "--unit=" + unit, "--property=RuntimeMaxSec=900", "--property=KillMode=mixed",
-            "python3", str(Path(__file__).resolve()), stack, "sink", args[0])
-        wait_for(lambda: sink_ready(args[0]), 8, "the local egress responder")
+            "python3", str(Path(__file__).resolve()), stack, "sink", *args)
+        try:
+            wait_for(lambda: sink_ready(args[0]), 15, "the local egress responder", interval=0.2)
+        except Exception:
+            subprocess.run(["systemctl", "stop", unit], capture_output=True)
+            raise
     elif action == "stop-sink":
         cmd("systemctl", "stop", "nnlab-sink-" + args[0])
+    elif action == "restart-traffic":
+        service, proxy, client, run = args
+        ingress(service, proxy, client, run, "peers")
+        candidates = sorted(container for name, container, _ in local_tasks() if name == service)
+        if not candidates:
+            raise RuntimeError(f"No local {service} task for the held egress probe")
+        for container in candidates:
+            hold_egress(container, run)
     elif action == "snapshot":
         print(json.dumps(snapshot(*args)))
+    elif action == "verify-multiplexed":
+        samples = json.loads((root / "multiplexed-samples.json").read_text())
+        ids = set(map(str, json.loads((root / "multiplexed-cross-ids.json").read_text())))
+        encrypted_transport(*args, samples=samples)
+        for host in args:
+            before, after = samples[host]
+            missing = ids - advancing_links(before["vxlan"], after["vxlan"])
+            if missing:
+                raise RuntimeError(f"Missing bidirectional multiplexed VNI counters on {host}: {sorted(missing)}")
     elif action == "verify-esp":
         encrypted_transport(*args)
     elif action in ("verify-macsec", "verify-ingress-macsec", "verify-egress-macsec", "verify-vxlan"):
         encrypted_sessions(action.removeprefix("verify-"), int(args[0]), *args[1:])
     elif action in ("traffic", "warmup"):
         traffic(*args, warmup=action == "warmup")
-    elif action == "evidence":
-        evidence(int(args[0]), *args[1:])
+    elif action in ("evidence", "evidence-ids"):
+        evidence(int(args[0]), *args[1:], ids_only=action == "evidence-ids")
 
 
 def membership_ready(manager, worker):

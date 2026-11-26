@@ -2,6 +2,11 @@
 import asyncio
 import ipaddress
 import json
+import os
+import socket
+import ssl
+import threading
+import urllib.request
 import sys
 import tempfile
 import tomllib
@@ -12,11 +17,99 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "deploy"))
 import devmesh as mesh
 import mesh_benchmark as bench
+import mesh_restart as restart
 
 
 class DevelopmentMeshTests(unittest.TestCase):
     def setUp(self):
         mesh.stack = "nnlab-example"
+
+    def test_slow_client_does_not_block_other_fixture_tls_handshakes(self):
+        with patch.dict(os.environ, SERVICE="audit", TASK_ID="test-task", DEPENDENCIES="{}", PEERS="{}"), \
+             patch.object(ssl, "create_default_context"):
+            import mesh_service
+        with tempfile.TemporaryDirectory() as directory:
+            key, cert = [Path(directory) / name for name in ("key.pem", "cert.pem")]
+            mesh.cmd("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                     "-nodes", "-keyout", key, "-out", cert, "-subj", "/CN=localhost",
+                     "-addext", "subjectAltName=IP:127.0.0.1", "-days", "1")
+            with mesh_service.https_server(("127.0.0.1", 0), cert, key) as server:
+                thread = threading.Thread(target=server.serve_forever)
+                thread.start()
+                try:
+                    with socket.create_connection(server.server_address):
+                        url = f"https://127.0.0.1:{server.server_port}/health"
+                        with urllib.request.urlopen(url, context=ssl.create_default_context(cafile=cert), timeout=3) as r:
+                            self.assertEqual((r.status, json.load(r)["service"]), (200, "audit"))
+                finally:
+                    server.shutdown()
+                    thread.join()
+
+    def test_evidence_reads_older_pages_and_stops_at_watermark(self):
+        pages = [{"sessions": [{"id": 5}], "next_before_id": 5},
+                 {"sessions": [{"id": 4}, {"id": 3}], "next_before_id": 3}]
+        def request(path):
+            if len(pages) == 1:
+                self.assertTrue(path.endswith("before_id=5"))
+            return json.dumps(pages.pop(0))
+        self.assertEqual(list(mesh.session_rows(request, 100, 3)), [{"id": 5}, {"id": 4}])
+
+    def test_listener_readiness_requires_all_ports_owned_by_the_proxy(self):
+        def sockets(last_pid):
+            return "\n".join(f"LISTEN 0 128 0.0.0.0:{port} *:* users:((proxy,pid={pid},fd=4))"
+                             for port, pid in zip(mesh.INGRESS.values(), ["12"] * 9 + [last_pid]))
+        with patch.object(mesh, "cmd", side_effect=["12", sockets("112"), "12", sockets("12")]), \
+             patch.object(mesh.time, "sleep") as wait:
+            mesh.wait_for_listeners()
+            wait.assert_called_once()
+
+    def test_gateway_cleanup_catches_each_rule_independently(self):
+        rules = restart.gateway_rules(561)
+        self.assertIn("-A POSTROUTING -s 10.0.17.136/29 -j MASQUERADE", rules)
+        for rule in rules:
+            with self.subTest(rule=rule), patch.object(mesh, "cmd", return_value=rule), patch.object(Path, "exists", return_value=False):
+                with self.assertRaisesRegex(RuntimeError, "survived retirement"):
+                    restart.check_gateway(561, False)
+
+    def test_restart_tracks_both_colocated_gateways(self):
+        common = {"blocked": False, "service": mesh.domain("catalog")}
+        rows = [dict(common, direction="egress", net_id=net, peer_ip=mesh.SINK,
+                     detail={"node_ip": "manager"}) for net in (21, 22)]
+        rows.extend([dict(common, direction="ingress", net_id=23, peer_ip="proxy", id=42),
+                     dict(common, direction="backend", net_id=24)])
+        with patch.object(mesh, "api", return_value=lambda _: json.dumps({"sessions": rows})):
+            self.assertEqual(restart.active_edges("catalog", "manager", "proxy"),
+                             ([21, 22, 23, 24], [21, 22], 42))
+
+    def test_proxy_restart_requires_the_original_session_to_close(self):
+        pages = [{"id": 42}, {"id": 41, "ended_at": 100}, {"id": 42, "ended_at": 101}]
+        def request(path):
+            self.assertTrue(path.endswith("before_id=43&limit=1"))
+            return json.dumps({"sessions": [pages.pop(0)]})
+        def check_until_closed(check, *_, **kwargs):
+            self.assertFalse(check())
+            self.assertFalse(check())
+            self.assertTrue(check())
+        with patch.object(sys, "argv", ["mesh_restart.py", mesh.stack, "ingress-retired", "42"]), \
+             patch.object(mesh, "api", return_value=request), patch.object(mesh, "wait_for", check_until_closed):
+            self.assertTrue(restart.main())
+
+    def test_recovery_excludes_old_and_other_proxy_transitions(self):
+        transitions = [{"age_ms": 600, "state": "normal", "source_proxy": "a"},
+                       {"age_ms": 310, "state": "normal", "source_proxy": "b"},
+                       {"age_ms": 450, "state": "multiplexing", "source_proxy": "a"},
+                       {"age_ms": 320, "state": "recovery", "source_proxy": "a"}]
+        self.assertEqual(bench.recovery_states({"recent_states": transitions}, 500, "a"), ["multiplexing", "recovery"])
+
+    def test_recovery_rejects_a_relapse_or_a_brief_final_normal_sample(self):
+        def result(states):
+            rows = [{"ip": "a", "ingress_control": {"state": states[-1][0], "state_age_ms": states[-1][1],
+                     "recent_states": [{"source_proxy": "a", "state": state, "age_ms": age} for state, age in states]}}]
+            return bench.recovery_result(rows, 100, 50, 65, 35, "a")
+        cycle = [("multiplexing", 45000), ("recovery", 30000), ("normal", 20000)]
+        self.assertTrue(result(cycle)["recovered"])
+        self.assertFalse(result(cycle[:2] + [("normal", 100)])["recovered"])
+        self.assertFalse(result(cycle + [("multiplexing", 19000), ("recovery", 17000), ("normal", 10000)])["recovered"])
 
     def test_policy_matches_tasks_and_all_edges_are_reachable(self):
         policy = tomllib.loads(mesh.policy())["services"]
@@ -41,7 +134,12 @@ class DevelopmentMeshTests(unittest.TestCase):
                 self.assertEqual({peer in mesh.MANAGER for peer in outgoing}, {True, False})
             self.assertEqual(spec["networks"], [name])
             role = "mgr" if name in mesh.MANAGER else "wrk"
-            self.assertEqual(spec["deploy"]["placement"]["constraints"], ["node.id==" + role])
+            if name in ("billing", "cache"):
+                self.assertEqual(spec["deploy"]["replicas"], 3 if name == "billing" else 2)
+                self.assertEqual(spec["deploy"]["placement"]["max_replicas_per_node"], 2 if name == "billing" else 1)
+            else:
+                self.assertEqual(spec["deploy"]["replicas"], 2 if name == "catalog" else 1)
+                self.assertEqual(spec["deploy"]["placement"]["constraints"], ["node.id==" + role])
         seen = set()
         def walk(name, path):
             self.assertNotIn(name, path)
@@ -51,6 +149,36 @@ class DevelopmentMeshTests(unittest.TestCase):
         for entry in mesh.ENTRIES:
             walk(entry, set())
         self.assertEqual(seen, set(services))
+
+    def test_replica_layout_allows_either_node_to_host_the_billing_pair(self):
+        for role in ("manager", "worker"):
+            base = mesh.Counter({name: 1 for name in mesh.MESH if mesh.placed_on(name, role)})
+            if role == "manager":
+                base["catalog"] = 2
+            for billing in (1, 2):
+                counts = base.copy()
+                counts["billing"] = billing
+                mesh.validate_local_counts(counts, role)
+            for service, invalid in [("billing", 3), ("billing", 0), ("cache", 2),
+                                     ("catalog", 1)]:
+                with self.subTest(role=role, service=service, count=invalid), self.assertRaises(RuntimeError):
+                    counts = base.copy()
+                    counts[service] = invalid
+                    mesh.validate_local_counts(counts, role)
+
+    def test_each_replica_requires_its_own_ingress_backend_and_egress_evidence(self):
+        tasks = {f"{name}-{ip}": (mesh.domain(name), ip)
+                 for name in mesh.MESH for role, ip in (("manager", "m"), ("worker", "w")) if mesh.placed_on(name, role)}
+        tasks["catalog-m2"] = (mesh.domain("catalog"), "m")
+        tasks["billing-w2"] = (mesh.domain("billing"), "w")
+        observed = {("ingress", "client", task) for task in tasks} | {("egress", task, mesh.SINK) for task in tasks}
+        observed.update(("backend", src, dst) for src, (name, _) in tasks.items() for dst, (peer, _) in tasks.items()
+                        if peer.split(".")[0] in mesh.PEERS[name.split(".")[0]])
+        self.assertEqual(mesh.replica_coverage(tasks, observed, "m")["missing"], [])
+        for direction, index in [("ingress", 2), ("backend", 2), ("backend", 1), ("egress", 1)]:
+            with self.subTest(direction=direction, index=index):
+                subset = {edge for edge in observed if not (edge[0] == direction and edge[index] == "billing-w2")}
+                self.assertTrue(any("billing-w2" in failure for failure in mesh.replica_coverage(tasks, subset, "m")["missing"]))
 
     def test_macsec_requires_encryption_and_decryption_on_both_endpoints(self):
         before = {"42/c": [1, 17, 88], "42/s": [2, 29, 99]}

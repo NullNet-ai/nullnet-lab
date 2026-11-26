@@ -15,21 +15,44 @@ import devmesh as mesh
 
 
 def tasks():
-    ids = mesh.cmd("docker", "ps", "-q", "--filter", f"label=com.docker.stack.namespace={mesh.stack}").splitlines()
-    if len(ids) != 5:
-        raise RuntimeError(f"Expected five local running mesh tasks, found {len(ids)}")
+    ids = [container for _, container, _ in mesh.local_tasks()]
     result = {}
     for row in json.loads(mesh.cmd("docker", "inspect", *ids)):
         labels = row["Config"]["Labels"]
-        service = labels["com.docker.swarm.service.name"]
-        result[service] = {"task": labels["com.docker.swarm.task.id"], "container": row["Id"],
+        task = labels["com.docker.swarm.task.id"]
+        result[task] = {"service": labels["com.docker.swarm.service.name"], "container": row["Id"],
                            "started": row["State"]["StartedAt"], "restarts": row["RestartCount"],
                            "pid": row["State"]["Pid"], "hosts": row["HostsPath"]}
     return result
 
 
-def bpf_objects():
-    # Enumerate kernel objects using the libbpf shipped with iproute2. No map values are read.
+def direct_pairs(lib, fd, key_size, value_size, capacity):
+    # OutKey and Rule in Nullnet shared/policy.rs (native C layout).
+    if key_size != 8 or value_size != 56:
+        raise RuntimeError("Unsupported POLICY_OUT map layout")
+    rows = collections.defaultdict(set)
+    prev = None
+    for _ in range(capacity + 1):
+        key = ctypes.create_string_buffer(key_size)
+        if lib.bpf_map_get_next_key(fd, prev, key):
+            if ctypes.get_errno() != 2:
+                raise OSError(ctypes.get_errno(), "enumerating ingress redirects")
+            break
+        value = ctypes.create_string_buffer(value_size)
+        if lib.bpf_map_lookup_elem(fd, key, value) == 0:
+            _, net, _, _, local, remote, transport, _, output, enabled = struct.unpack_from("=Q9I", value)
+            interface, _ = struct.unpack_from("=II", key)
+            if enabled and local == remote and transport == 0 and output and output != interface:
+                rows[net].add((interface, output))
+        elif ctypes.get_errno() != 2:
+            raise OSError(ctypes.get_errno(), "reading ingress redirect")
+        prev = key
+    else:
+        raise RuntimeError("POLICY_OUT changed during the ingress snapshot")
+    return {net for net, pairs in rows.items() if any((b, a) in pairs for a, b in pairs)}
+
+
+def bpf_objects(direct=None):
     lib = ctypes.CDLL(ctypes.util.find_library("bpf") or "libbpf.so.1", use_errno=True)
     inventory = collections.Counter()
     map_names = {"PEERS", "CT", "ALLOW_PORTS", "ENDPOINT_CONFIG", "POLICY_IN", "POLICY_OUT",
@@ -59,6 +82,10 @@ def bpf_objects():
                 name = buf.raw[offset:offset+16].split(b"\0")[0].decode()
                 if name in map_names or name.startswith("nullnet_"):
                     inventory[f"{kind} {name}"] += 1
+                if direct is not None:
+                    if kind == "map" and name == "POLICY_OUT":
+                        direct.update(direct_pairs(lib, fd, *struct.unpack_from("=III", buf.raw, 8)))
+                    continue
                 if kind == "map" and name in {"ENDPOINT_CONFIG", "POLICY_IN", "POLICY_OUT"}:
                     key = ctypes.create_string_buffer(struct.unpack_from("=I", buf.raw, 8)[0])
                     if lib.bpf_map_get_next_key(fd, None, key) == 0:
@@ -158,15 +185,65 @@ def translations(ids):
     return False
 
 
-def active_ids():
-    page = json.loads(mesh.api()(f"sessions/{mesh.stack}/history?active=true&limit=500"))
-    edges = {k: set() for k in ("backend", "ingress", "egress")}
-    for r in page["sessions"]:
-        if not r["blocked"]:
-            edges[r["direction"]].add(r["net_id"])
-    if not all(edges.values()):
-        raise RuntimeError("Restart requires active ingress, backend and egress networks")
-    return sorted(set.union(*edges.values()))
+def active_edges(service, remote, proxy):
+    request = mesh.api()
+    def sample():
+        rows = json.loads(request(f"sessions/{mesh.stack}/history?active=true&limit=500"))["sessions"]
+        rows = [r for r in rows if not r["blocked"] and r["service"] == mesh.domain(service)]
+        gateway = [r["net_id"] for r in rows if r["direction"] == "egress" and r["peer_ip"] == mesh.SINK
+                   and r["detail"]["node_ip"] == remote]
+        held = [r["id"] for r in rows if r["direction"] == "ingress" and r["peer_ip"] == proxy and r["id"] > 0]
+        if gateway and len(held) == 1 and any(r["direction"] == "backend" for r in rows):
+            return sorted({r["net_id"] for r in rows}), sorted(set(gateway)), held[0]
+    end = time.monotonic() + 15
+    while time.monotonic() < end:
+        result = sample()
+        if result:
+            return result
+        time.sleep(0.25)
+    raise RuntimeError(f"Missing simultaneous ingress, backend or cross-host egress for {service}")
+
+
+def gateway_rules(net):
+    bridge = f"br_{net}_s"
+    subnet = str(ipaddress.IPv4Network((0x0a000000 + 8 * net, 29)))
+    return [f"-A FORWARD -i {bridge} -j ACCEPT",
+            f"-A FORWARD -o {bridge} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+            f"-A POSTROUTING -s {subnet} -j MASQUERADE"]
+
+
+def check_gateway(net, live):
+    bridge = f"br_{net}_s"
+    installed = set(mesh.cmd("iptables-save").splitlines())
+    wrong = [rule for rule in gateway_rules(net) if (rule in installed) != live]
+    if Path("/sys/class/net", bridge).exists() != live:
+        wrong.append(bridge)
+    if wrong:
+        reason = "missing before restart" if live else "survived retirement"
+        raise RuntimeError(f"Egress network {net}: {reason}: " + ", ".join(wrong))
+
+
+def inventory_differences(before, after, path):
+    if before == after:
+        return
+    if isinstance(before, dict) and isinstance(after, dict):
+        for key in sorted(before.keys() | after.keys()):
+            yield from inventory_differences(before.get(key), after.get(key), f"{path}/{key}")
+    elif isinstance(before, list) and isinstance(after, list):
+        old, new = list(before), list(after)
+        for value in before:
+            if value in new:
+                old.remove(value)
+                new.remove(value)
+        if not old and not new:
+            index = next(i for i, values in enumerate(zip(before, after)) if values[0] != values[1])
+            yield f"{path} changed order at {index}: {before[index]} -> {after[index]}"
+        for value in old:
+            yield f"{path} removed {value}"
+        for value in new:
+            yield f"{path} added {value}"
+    else:
+        yield f"{path}: {before!r} -> {after!r}"
 
 
 def main():
@@ -174,32 +251,74 @@ def main():
     mesh.stack, action, *args = sys.argv[1:]
     baseline = mesh.root / "restart-baseline.json"
     if action == "baseline":
-        baseline.write_text(json.dumps(inventory()))
+        state = inventory()
+        baseline.write_text(json.dumps(state))
+        members = state["task networking"]
+        return (all("nnp_app" in task["interfaces"] for task in members.values())
+                and (args != ["proxy"] or "nnp_app" in state["interfaces"]))
+    elif action == "direct":
+        direct = set()
+        bpf_objects(direct)
+        return sorted(direct)
     elif action == "watermark":
         rows = json.loads(mesh.api()(f"sessions/{mesh.stack}/history?limit=1"))["sessions"]
         return [int(time.time()), max((r["id"] for r in rows), default=0)]
+    elif action == "pending":
+        rows = json.loads(mesh.api()(f"sessions/{mesh.stack}/history?active=true&limit=20"))["sessions"]
+        return [(r["net_id"], r["direction"], r["service"]) for r in rows]
     elif action == "active":
-        return active_ids()
-    elif action == "restart":
-        unit, = args
-        if unit not in {"nullnet-client", "nullnet-proxy", "nullnet-server"}:
+        return active_edges(*args)
+    elif action in ("gateway-live", "gateway-retired"):
+        networks = [int(n) for n in args]
+        if not networks:
+            raise ValueError("Missing egress gateway IDs")
+        if action == "gateway-retired":
+            mesh.wait_for(lambda: all(not Path(f"/sys/class/net/br_{net}_s").exists() for net in networks),
+                          50, f"retirement of gateway bridges {networks}", interval=0.5)
+        for net in networks:
+            check_gateway(net, action == "gateway-live")
+    elif action == "ingress-retired":
+        row = int(args[0])
+        request = mesh.api()
+        def closed():
+            rows = json.loads(request(f"sessions/{mesh.stack}/history?before_id={row+1}&limit=1"))["sessions"]
+            return rows and rows[0]["id"] == row and rows[0].get("ended_at") is not None
+        mesh.wait_for(closed, 50, f"held ingress session {row} to close", interval=0.5)
+    elif action in ("restart", "deploy-restart"):
+        units = list(args)
+        allowed = {"nullnet-client", "nullnet-proxy", "nullnet-server"}
+        if not units or set(units) - allowed:
             raise ValueError("Unknown Nullnet component")
-        before = invocation(unit)
-        mesh.cmd("systemctl", "restart", unit, timeout=60)
-        mesh.cmd("systemctl", "is-active", "--quiet", unit)
-        after = invocation(unit)
-        if not before or not after or before == after:
-            raise RuntimeError(f"{unit} did not start a new invocation")
+        if action == "restart":
+            groups = [units]
+        else:
+            groups = [[u for u in units if u != "nullnet-client"], ["nullnet-client"]]
+        for group in filter(None, groups):
+            before = {unit: invocation(unit) for unit in group}
+            mesh.cmd("systemctl", "restart", *group, timeout=60)
+            if action == "deploy-restart":
+                time.sleep(3)
+            for unit in group:
+                mesh.cmd("systemctl", "is-active", "--quiet", unit)
+                after = invocation(unit)
+                if not before[unit] or not after or before[unit] == after:
+                    raise RuntimeError(f"{unit} did not start a new invocation")
     elif action == "identity":
         if tasks() != json.loads(baseline.read_text())["tasks"]:
             raise RuntimeError("A Swarm task or container changed during restart")
-    elif action == "verify":
+    elif action in ("retired", "verify"):
         old_ids = set(json.loads((mesh.root / "restart-edges.json").read_text()))
         mesh.wait_for(lambda: not translations(old_ids), 150, "retired edge NAT conntrack entries")
         before, after = json.loads(baseline.read_text()), inventory()
-        changed = [key for key in before if before[key] != after[key]]
+        # Policy attachments are created on first use after startup. Compare the full
+        # warmed inventory after replay, and verify every per-edge invariant now.
+        keys = before if action == "verify" else ("tasks", "docker", "iptables", "policy rules",
+                "policy routes", "ipsets", "host mappings", "BPF pins", "NFQUEUE bindings", "network namespaces")
+        changed = [key for key in keys if before[key] != after[key]]
         if changed:
-            raise RuntimeError("Idle state differs after restart: " + ", ".join(changed))
+            differences = [item for key in changed for item in inventory_differences(before[key], after[key], key)]
+            print("\n".join(differences), file=sys.stderr, flush=True)
+            raise RuntimeError(f"Idle state changed ({', '.join(changed)}). First difference: {differences[0]}")
     else:
         raise ValueError(action)
     return True

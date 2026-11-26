@@ -6,6 +6,7 @@ import contextlib
 import fcntl
 import ipaddress
 import json
+import signal
 from pathlib import Path
 import ssl
 import sys
@@ -58,7 +59,7 @@ async def https(proxy, service, name, context, source, trace):
             writer.close()
 
 
-async def load(proxy, service, pool, rate, duration, start, warm=False):
+async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0):
     context = ssl.create_default_context(cafile=mesh.root / "public-ca.pem")
     name = mesh.domain(service)
     pending, ok, errors = set(), [], []
@@ -67,7 +68,7 @@ async def load(proxy, service, pool, rate, duration, start, warm=False):
     bins = [0] * duration
     async def request(i):
         try:
-            source = str(pool.network_address + (1 if warm else i + 1))
+            source = str(pool.network_address + (1 if warm else offset + i + 1))
             await https(proxy, service, name, context, source, f"{start}-{i}")
             slot = int(time.monotonic() - start)
             if 0 <= slot < duration:
@@ -350,7 +351,7 @@ def clean_control(*hosts):
                 if latest and latest["age_ms"] < 2500 and latest[counter]:
                     return False
         return True
-    mesh.wait_for(quiet, 200, "mesh sessions, ingress groups and pending work to drain")
+    mesh.wait_for(quiet, 200, "mesh sessions, ingress groups and pending work to drain", interval=1)
     return True
 
 
@@ -399,11 +400,11 @@ def clean_kernel():
             if route_ids(["nsenter", "-t", pid, "-n"]):
                 return False
         return True
-    mesh.wait_for(quiet, 200, "Nullnet kernel networks and endpoint routes to drain")
+    mesh.wait_for(quiet, 200, "Nullnet kernel networks and endpoint routes to drain", interval=1)
     return True
 
 
-def service_limits(text, limits):
+def service_limits(text, limits, field="max_networks"):
     """Edit only the two maximums in a server-exported TOML document."""
     parts = mesh.re.split(r"(?m)(?=^\[\[services\]\]\s*$)", text)
     for i, block in enumerate(parts):
@@ -411,12 +412,12 @@ def service_limits(text, limits):
         if not block.startswith("[[services]]") or not match or match[1] not in limits:
             continue
         value = limits[match[1]]
-        block = mesh.re.sub(r"(?m)^max_networks = \d+\n", "", block)
+        block = mesh.re.sub(rf"(?m)^{field} = \d+\n", "", block)
         if value is not None:
-            block = block.replace(match[0], f"{match[0]}\nmax_networks = {value}", 1)
+            block = block.replace(match[0], f"{match[0]}\n{field} = {value}", 1)
         parts[i] = block
     result = "".join(parts)
-    check = {s["name"]: s.get("max_networks") for s in tomllib.loads(result)["services"]}
+    check = {s["name"]: s.get(field) for s in tomllib.loads(result)["services"]}
     if any(name not in check or check[name] != v for name,v in limits.items()):
         raise RuntimeError("Unable to update the selected mesh service limits")
     return result
@@ -451,15 +452,137 @@ def policy_lease(action, token):
             restore = {n:v for n,v in original.items() if current.get(n) == 0}
             if restore:
                 request(url + "/import", service_limits(config, restore).encode(), "application/toml")
+            exported = {s["name"]: s.get("max_networks") for s in tomllib.loads(request(url + "/export").decode())["services"]}
+            if any(exported.get(n) != v for n, v in original.items()):
+                raise RuntimeError("Mesh ingress limits differ from the original policy")
             lease.unlink()
             # An elapsed watchdog timer might already have been collected.
             mesh.subprocess.run(["systemctl", "stop", unit + ".timer"], capture_output=True)
         return True
 
 
+CHECK_POOLS = [ipaddress.ip_network("127.80.0.0/16"), ipaddress.ip_network("198.19.0.0/16")]
+
+
+async def check_load(service, placement, proxy, offset, rate, duration):
+    pool = CHECK_POOLS[{"same": 0, "cross": 1}[placement]]
+    start = time.monotonic() + 0.25
+    row = await load(proxy, service, pool, rate, duration, start, offset=offset)
+    await asyncio.sleep(max(0, start + duration - time.monotonic()))
+    return {"complete": len(row["ok"]) == rate * duration, "succeeded": len(row["ok"]), "errors": row["errors"]}
+
+
+def return_route(action, token, *args):
+    unit = "nnlab-check-return-" + token
+    if action == "start-return":
+        mesh.cmd("systemd-run", "--quiet", "--collect", "--unit=" + unit, "--property=Type=notify",
+                 "--property=NotifyAccess=all", "--property=KillMode=mixed", "--property=TimeoutStartSec=10", "--property=RuntimeMaxSec=15min",
+                 sys.executable, str(Path(__file__).resolve()), mesh.stack, "serve-return", token, *args)
+    elif action == "stop-return":
+        mesh.cmd("systemctl", "stop", unit)
+    else:
+        mesh.signal.signal(mesh.signal.SIGTERM, lambda *_: sys.exit(0))
+        with source_route(CHECK_POOLS[1], args[0]):
+            mesh.cmd("systemd-notify", "--ready")
+            mesh.signal.pause()
+    return True
+
+
+def check_history(near, far, count, since, after):
+    request = mesh.api()
+    networks = []
+    for service, pool in zip((near, far), CHECK_POOLS, strict=True):
+        rows = json.loads(request(f"sessions/{mesh.stack}/history?" + urlencode(
+            {"service": mesh.domain(service), "direction": "ingress", "since": since, "limit": 500})))["sessions"]
+        clients = {str(pool.network_address + i + 1) for i in range(count)}
+        rows = [r for r in rows if r["id"] > after and r["peer_ip"] in clients]
+        if (len(rows) != count or {r["peer_ip"] for r in rows} != clients or
+                len({r["net_id"] for r in rows}) != count or any(r["ended_at"] is None or r["blocked"] for r in rows)):
+            raise RuntimeError(f"{service}: missing distinct completed ingress sessions")
+        networks.append(sorted(r["net_id"] for r in rows))
+    return networks
+
+
+def recovery_states(control, elapsed_ms, proxy):
+    recent = sorted(control["recent_states"], key=lambda s: -s["age_ms"])
+    states = [s["state"] for s in recent if s["source_proxy"] == proxy and s["age_ms"] <= elapsed_ms]
+    return states
+
+
+def recovery_result(rows, now, start, light_start, light_seconds, proxy):
+    activated = False
+    failures = []
+    states = {}
+    for row in rows:
+        control = row["ingress_control"]
+        path = recovery_states(control, (now - start) * 1000, proxy)
+        light = recovery_states(control, (now - light_start) * 1000, proxy)
+        host = row["ip"]
+        states[host] = path
+        if "multiplexing" in path:
+            activated = True
+            if path[-3:] != ["multiplexing", "recovery", "normal"]:
+                failures.append(f"{host} did not complete the recovery sequence")
+            elif now - (control["state_age_ms"] or 0) / 1000 > light_start + light_seconds - 8:
+                failures.append(f"{host} spent less than 8 seconds in normal mode")
+        if control["state"] != "normal":
+            failures.append(f"{host} ended in {control['state']}")
+        saw_activation = False
+        saw_recovery = False
+        for index, state in enumerate(path):
+            if state == "multiplexing":
+                if saw_recovery and index >= len(path) - len(light):
+                    failures.append(f"{host} re-entered multiplexing during light load")
+                    break
+                saw_activation = True
+            elif state == "normal" and saw_activation:
+                saw_recovery = True
+    if not activated:
+        failures.append("Neither node entered multiplexing")
+    return {"states": states, "failures": failures, "recovered": not failures}
+
+
+def check_modes(action, hosts, start=None, light_start=None, light_seconds=None):
+    request = mesh.api()
+    def nodes():
+        rows = {r["ip"]: r for r in json.loads(request("nodes/" + mesh.stack))}
+        return [rows[h] for h in hosts]
+    if action == "check-recovery":
+        rows = nodes()
+        return recovery_result(rows, time.monotonic(), start, light_start, light_seconds, hosts[0])
+    mode, other = ("multiplexed", "dedicated") if action == "check-groups" else ("dedicated", "multiplexed")
+    mesh.wait_for(lambda: all(r["ingress_groups"][mode] > 0 and r["ingress_groups"][other] == 0
+                              for r in nodes()), 12, f"live {mode}-only ingress on both task hosts")
+    return True
+
+
 def main():
     mesh.root = Path(__file__).resolve().parent
     mesh.stack, action, *args = sys.argv[1:]
+    if action in ("start-return", "stop-return", "serve-return"):
+        return return_route(action, *args)
+    if action == "delay-setup":
+        # A short setup stall gives even a fast host growing pressure windows. systemd
+        # owns the resume action if the controller disconnects during the test.
+        token, = args
+        unit = "nnlab-check-delay-" + token
+        mesh.cmd("systemd-run", "--quiet", "--wait", "--collect", "--unit=" + unit,
+                 "--property=RuntimeMaxSec=12", "--property=ExecStopPost=/bin/systemctl kill --kill-whom=main -s CONT nullnet-client.service",
+                 "/bin/sh", "-ec", "sleep 1; systemctl kill --kill-whom=main -s STOP nullnet-client.service; sleep 8")
+        return True
+    if action == "check-load":
+        return asyncio.run(check_load(*args[:3], *map(int, args[3:])))
+    if action == "check-ingress-idle":
+        request = mesh.api()
+        mesh.wait_for(lambda: all(not sum(n["ingress_groups"].values())
+                                  for n in json.loads(request("nodes/" + mesh.stack))), 30, "ingress groups to retire")
+        return True
+    if action == "check-history":
+        return check_history(*args[:2], *map(int, args[2:]))
+    if action == "check-recovery":
+        return check_modes(action, args[3:], float(args[0]), float(args[1]), int(args[2]))
+    if action in ("check-groups", "check-dedicated"):
+        return check_modes(action, args)
     if action in ("limit", "restore"):
         return policy_lease(action, args[0])
     if action == "closed-networks":
@@ -501,4 +624,6 @@ def main():
 
 
 if __name__ == "__main__":
+    # systemctl stop must unwind source_route() on a cancelled load.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
     print(json.dumps(main()))

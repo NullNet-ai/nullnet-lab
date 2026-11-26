@@ -3,11 +3,13 @@ import concurrent.futures
 import http.server
 import json
 import os
+import socket
 import ssl
 import urllib.error
 import urllib.request
 
 SERVICE = os.environ["SERVICE"]
+TASK_ID = os.environ["TASK_ID"]
 DEPS = json.loads(os.environ["DEPENDENCIES"])
 PEERS = json.loads(os.environ["PEERS"])
 CA = "/run/configs/mesh-ca.pem"
@@ -45,7 +47,7 @@ class Service(http.server.BaseHTTPRequestHandler):
         status = 200 if all(c["status"] == 200 for c in children.values()) else 502
         if fault == "audit" and SERVICE.startswith("audit.") and self.path == "/chain":
             status = 503
-        data = json.dumps({"service": SERVICE, "trace": trace, "dependencies": children}).encode()
+        data = json.dumps({"service": SERVICE, "task": TASK_ID, "trace": trace, "dependencies": children}).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -53,9 +55,20 @@ class Service(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-if __name__ == "__main__":
-    server = http.server.ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), Service)
+class MeshServer(http.server.ThreadingHTTPServer):
+    request_queue_size = socket.SOMAXCONN
+
+
+def https_server(address, cert, key):
+    server = MeshServer(address, Service)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.load_cert_chain("/run/secrets/tls.crt", "/run/secrets/tls.key")
-    server.socket = tls.wrap_socket(server.socket, server_side=True)
-    server.serve_forever()
+    tls.load_cert_chain(cert, key)
+    # The worker performs the handshake on first I/O. A slow client cannot
+    # occupy the accept loop while the other services fan out into this task.
+    server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    return server
+
+
+if __name__ == "__main__":
+    with https_server(("0.0.0.0", int(os.environ["PORT"])), "/run/secrets/tls.crt", "/run/secrets/tls.key") as server:
+        server.serve_forever()
