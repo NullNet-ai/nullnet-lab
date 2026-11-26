@@ -1,4 +1,4 @@
-use super::{Host, MeshJobs, ssh};
+use super::{Host, MeshJobs};
 use anyhow::{Context, ensure};
 use serde_json::Value;
 
@@ -15,7 +15,7 @@ impl Host {
             "{deadline}python3 {}/mesh_benchmark.py {} {args}",
             self.dir, self.stack
         );
-        let out = ssh::exec(&self.ip.to_string(), self.key.path(), &command).await?;
+        let out = self.script(command).await?;
         Ok(serde_json::from_str(&out)?)
     }
 

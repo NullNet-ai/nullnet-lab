@@ -63,6 +63,7 @@ const SSH_OPTS: &[&str] = &[
 /// stdout.
 pub(crate) async fn exec(ip: &str, key_path: &Path, command: &str) -> anyhow::Result<String> {
     let output = Command::new("ssh")
+        .kill_on_drop(true)
         .args(SSH_OPTS)
         .arg("-i")
         .arg(key_path)

@@ -1,8 +1,11 @@
 mod benchmark;
+mod ingress;
 mod restart;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
 
 use anyhow::{Context, bail, ensure};
 use axum::{
@@ -30,15 +33,126 @@ pub(crate) struct Report {
     checks: HashMap<String, String>,
     lines: Vec<String>,
     results: Vec<serde_json::Value>,
+    elapsed_ms: Option<Timer>,
+    check_order: Vec<String>,
+    check_elapsed_ms: HashMap<String, Timer>,
+    failures: HashMap<String, String>,
+    run_failure: Option<String>,
+}
+
+#[derive(Clone)]
+struct Timer {
+    started: Instant,
+    finished: Option<Instant>,
+}
+
+impl Report {
+    fn confirm_traffic_checks(&self) -> anyhow::Result<()> {
+        let checks: Vec<[&str; 3]> =
+            serde_json::from_str(include_str!("../../ui/src/trafficChecks.json"))?;
+        let incomplete: Vec<_> = checks
+            .iter()
+            .filter(|[key, _, _]| !self.checks.get(*key).is_some_and(|state| state == "passed"))
+            .map(|[_, name, _]| *name)
+            .collect();
+        ensure!(
+            incomplete.is_empty(),
+            "Unconfirmed traffic checks: {}",
+            incomplete.join(", ")
+        );
+        Ok(())
+    }
+
+    fn fail_running_checks(&mut self, except: Option<&str>, reason: &str) {
+        for (check, state) in &mut self.checks {
+            if state == "running" && Some(check.as_str()) != except {
+                *state = "failed".into();
+                let prefix = format!("{check}: ");
+                let stage = self
+                    .lines
+                    .iter()
+                    .rev()
+                    .find_map(|line| line.strip_prefix(&prefix));
+                let reason =
+                    stage.map_or_else(|| reason.to_owned(), |stage| format!("{stage}: {reason}"));
+                self.failures.insert(check.clone(), reason);
+                if let Some(timer) = self.check_elapsed_ms.get_mut(check) {
+                    timer.finish();
+                }
+            }
+        }
+    }
+}
+
+impl Timer {
+    fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            finished: None,
+        }
+    }
+
+    fn finish(&mut self) {
+        self.finished.get_or_insert_with(Instant::now);
+    }
+}
+
+impl Serialize for Timer {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let end = self.finished.unwrap_or_else(Instant::now);
+        serializer.serialize_u64((end - self.started).as_millis() as u64)
+    }
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct MeshJobs(Arc<Mutex<HashMap<String, Report>>>);
 
+// SSH wraps the remote diagnostic with the full command and may include a Python traceback.
+fn failure_summary(detail: &str) -> String {
+    let Some((context, ssh)) = detail.split_once("ssh to ") else {
+        return detail.trim().to_owned();
+    };
+    let cause = ssh
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty() && !line.contains("Warning: Permanently added"))
+        .unwrap_or(ssh);
+    let cause = cause.strip_prefix("RuntimeError: ").unwrap_or(cause);
+    let peer = ssh.split_whitespace().next().unwrap_or("node");
+    if cause == ssh {
+        return detail.trim().to_owned();
+    }
+    format!("{context}{peer}: {cause}")
+}
+
 impl MeshJobs {
     fn check(&self, id: &str, check: &str, status: &str) {
         if let Some(report) = self.0.lock().unwrap().get_mut(id) {
+            if status == "running" {
+                if !report.check_elapsed_ms.contains_key(check) {
+                    report.check_order.push(check.to_owned());
+                }
+                report
+                    .check_elapsed_ms
+                    .entry(check.to_owned())
+                    .or_insert_with(Timer::start);
+            } else if let Some(timer) = report.check_elapsed_ms.get_mut(check) {
+                timer.finish();
+            }
             report.checks.insert(check.to_owned(), status.to_owned());
+        }
+    }
+
+    fn fail(&self, id: &str, check: &str, detail: String) {
+        if let Some(report) = self.0.lock().unwrap().get_mut(id) {
+            report
+                .failures
+                .insert(check.to_owned(), failure_summary(&detail));
+            report.lines.push(format!("{check}: {detail}"));
+            report.checks.insert(check.to_owned(), "failed".into());
+            if let Some(timer) = report.check_elapsed_ms.get_mut(check) {
+                timer.finish();
+            }
         }
     }
 
@@ -146,19 +260,42 @@ pub(crate) async fn start(
             checks: HashMap::new(),
             results: Vec::new(),
             lines: vec![format!("Starting {action}")],
+            elapsed_ms: Some(Timer::start()),
+            check_order: Vec::new(),
+            check_elapsed_ms: HashMap::new(),
+            failures: HashMap::new(),
+            run_failure: None,
         },
     );
     tokio::spawn(async move {
-        let result = execute(db, &jobs, &id, &action).await;
+        let deadline = Instant::now() + Duration::from_secs(360);
+        let work = execute(db, &jobs, &id, &action, deadline);
+        let result = if action == "run" {
+            timeout_at(deadline, work)
+                .await
+                .context("Six-minute traffic-check deadline exceeded")
+                .and_then(|r| r)
+        } else {
+            work.await
+        };
         if let Some(report) = jobs.0.lock().unwrap().get_mut(&id) {
+            if let Some(timer) = &mut report.elapsed_ms {
+                timer.finish();
+            }
+            let result = result.and_then(|()| {
+                if action == "run" {
+                    report.confirm_traffic_checks()
+                } else {
+                    Ok(())
+                }
+            });
             report.status = if result.is_ok() { "passed" } else { "failed" }.into();
             if let Err(e) = result {
-                for state in report.checks.values_mut() {
-                    if state == "running" {
-                        *state = "failed".into();
-                    }
-                }
-                report.lines.push(format!("{e:#}"));
+                let detail = format!("{e:#}");
+                let reason = failure_summary(&detail);
+                report.fail_running_checks(None, &reason);
+                report.run_failure = Some(reason);
+                report.lines.push(detail);
             }
         }
         lock.remove(&id);
@@ -171,16 +308,36 @@ struct Host {
     key: TempKeyFile,
     server: bool,
     proxy: bool,
+    run_token: Option<String>,
     dir: String,
     stack: String,
 }
 impl Host {
+    async fn stop_work(&self, token: &str) -> anyhow::Result<String> {
+        let command = format!(
+            "systemctl stop 'nnlab-op-{token}-*.service' && python3 {}/devmesh.py {} stop-fixtures {token}",
+            self.dir, self.stack
+        );
+        ssh::exec(&self.ip.to_string(), self.key.path(), &command).await
+    }
+
+    async fn script(&self, command: String) -> anyhow::Result<String> {
+        let command = if let Some(token) = &self.run_token {
+            let unit = format!("nnlab-op-{token}-{}", Uuid::new_v4().simple());
+            format!(
+                "systemd-run --quiet --wait --pipe --collect --unit={unit} --property=RuntimeMaxSec=345s {command}"
+            )
+        } else {
+            command
+        };
+        ssh::exec(&self.ip.to_string(), self.key.path(), &command).await
+    }
+
     async fn call(&self, args: &str) -> anyhow::Result<String> {
-        ssh::exec(
-            &self.ip.to_string(),
-            self.key.path(),
-            &format!("python3 {}/devmesh.py {} {args}", self.dir, self.stack),
-        )
+        self.script(format!(
+            "python3 {}/devmesh.py {} {args}",
+            self.dir, self.stack
+        ))
         .await
     }
     async fn write(&self, name: &str, data: &str) -> anyhow::Result<()> {
@@ -194,7 +351,13 @@ impl Host {
     }
 }
 
-async fn execute(db: Db, jobs: &MeshJobs, id: &str, action: &str) -> anyhow::Result<()> {
+async fn execute(
+    db: Db,
+    jobs: &MeshJobs,
+    id: &str,
+    action: &str,
+    deadline: Instant,
+) -> anyhow::Result<()> {
     if action == "run" {
         jobs.check(id, "setup", "running");
     }
@@ -204,6 +367,7 @@ async fn execute(db: Db, jobs: &MeshJobs, id: &str, action: &str) -> anyhow::Res
         nodes.len() == 2 && nodes.iter().all(|n| n.status == "occupied"),
         "Assign exactly two running nodes to this topology"
     );
+    let token = Uuid::new_v4().simple().to_string();
     let mut hosts = Vec::new();
     for node in nodes {
         let ip = node.ip.as_deref().context("node has no address")?.parse()?;
@@ -211,6 +375,7 @@ async fn execute(db: Db, jobs: &MeshJobs, id: &str, action: &str) -> anyhow::Res
             ip,
             key: node_key(&db, &node).await?,
             server: node.runs_server,
+            run_token: (action == "run").then(|| token.clone()),
             proxy: node.runs_proxy,
             dir: format!("/root/nullnet-lab-presets/{stack}"),
             stack: stack.clone(),
@@ -231,6 +396,8 @@ async fn execute(db: Db, jobs: &MeshJobs, id: &str, action: &str) -> anyhow::Res
         )
         .await?;
         if action == "run" {
+            host.write("mesh_profile.py", include_str!("../deploy/mesh_profile.py"))
+                .await?;
             host.write("mesh_restart.py", include_str!("../deploy/mesh_restart.py"))
                 .await?;
         }
@@ -294,8 +461,11 @@ async fn execute(db: Db, jobs: &MeshJobs, id: &str, action: &str) -> anyhow::Res
         }
         server.call("import").await?;
     }
-    server.call("ready").await?;
-    jobs.line(id, "All ten services registered with one replica each");
+    tokio::try_join!(server.call("ready"), proxy.call("listeners"))?;
+    jobs.line(
+        id,
+        "All ten services registered with fourteen tasks across both nodes",
+    );
     if action == "install" {
         jobs.line(id, "Ingress checks from the proxy node:");
         jobs.line(id, proxy.call(&format!("endpoints {}", proxy.ip)).await?);
@@ -304,15 +474,101 @@ async fn execute(db: Db, jobs: &MeshJobs, id: &str, action: &str) -> anyhow::Res
     if action == "benchmark" {
         return benchmark::run(server, proxy, manager, worker, jobs, id).await;
     }
+    async fn profile(host: &Host, action: &str, token: &str) -> anyhow::Result<()> {
+        let role = if host.server { "server" } else { "client" };
+        ssh::exec(
+            &host.ip.to_string(),
+            host.key.path(),
+            &format!(
+                "python3 {}/mesh_profile.py {} {action} {token} {role}",
+                host.dir, host.stack
+            ),
+        )
+        .await?;
+        Ok(())
+    }
+    let work = async {
+        let (m, w) = tokio::join!(
+            profile(manager, "begin", &token),
+            profile(worker, "begin", &token)
+        );
+        m?;
+        w?;
+        traffic_checks(server, proxy, manager, worker, jobs, id, &token).await
+    };
+    let outcome = timeout_at(deadline - Duration::from_secs(15), work)
+        .await
+        .context("Traffic checks exceeded 345 seconds; restoring the mesh")
+        .and_then(|r| r);
+    let (a, b) = tokio::join!(manager.stop_work(&token), worker.stop_work(&token));
+    let restore = server.bench(&format!("restore {token}")).await;
+    let (m, w) = tokio::join!(
+        profile(manager, "finish", &token),
+        profile(worker, "finish", &token)
+    );
+    a?;
+    b?;
+    restore?;
+    m?;
+    w?;
+    outcome
+}
+
+async fn traffic_checks(
+    server: &Host,
+    proxy: &Host,
+    manager: &Host,
+    worker: &Host,
+    jobs: &MeshJobs,
+    id: &str,
+    token: &str,
+) -> anyhow::Result<()> {
     jobs.check(id, "baseline", "running");
     benchmark::clean(server, manager, worker).await?;
+    async fn capture_baseline(host: &Host) -> anyhow::Result<bool> {
+        let command = if host.proxy {
+            "baseline proxy"
+        } else {
+            "baseline"
+        };
+        Ok(serde_json::from_str(&host.restart_check(command).await?)?)
+    }
+    let (m, w) = tokio::try_join!(capture_baseline(manager), capture_baseline(worker))?;
+    if !(m && w) {
+        let m = format!("baseline-ingress {} {} {token}", proxy.ip, manager.ip);
+        let w = format!("baseline-ingress {} {} {token}", proxy.ip, worker.ip);
+        tokio::try_join!(manager.call(&m), worker.call(&w))?;
+        benchmark::clean(server, manager, worker).await?;
+        let (m, w) = tokio::try_join!(capture_baseline(manager), capture_baseline(worker))?;
+        ensure!(
+            m && w,
+            "Baseline warmup did not attach every mesh task and the proxy"
+        );
+    }
     jobs.check(id, "baseline", "passed");
-    let since = ssh::exec(&server.ip.to_string(), server.key.path(), "date +%s")
-        .await?
-        .trim()
-        .parse::<u64>()?;
+    jobs.check(id, "setup", "passed");
+    // Measure recovery before restart/replay traffic can leave backend and egress teardown in flight.
+    let ingress = ingress::run(
+        server,
+        proxy,
+        [manager, worker],
+        jobs,
+        id,
+        token,
+        ingress::Mode::Adaptive,
+    )
+    .await;
+    if let Err(error) = &ingress {
+        jobs.line(id, format!("Ingress recovery phase: {error:#}"));
+    }
+    let restarts = restart::run(server, proxy, manager, worker, jobs, id, token).await;
+    if let Err(error) = &restarts {
+        jobs.line(id, format!("Restart verification: {error:#}"));
+    }
+    let [since, first_row]: [u64; 2] =
+        serde_json::from_str(&server.restart_check("watermark").await?)?;
     let traffic = async {
-        let run = Uuid::new_v4().simple().to_string();
+        let run = format!("{token}-traffic");
         async fn snapshot(host: &Host, peer: &Host) -> anyhow::Result<serde_json::Value> {
             let json = host
                 .call(&format!("snapshot {} {}", host.ip, peer.ip))
@@ -320,11 +576,21 @@ async fn execute(db: Db, jobs: &MeshJobs, id: &str, action: &str) -> anyhow::Res
             Ok(serde_json::from_str(&json)?)
         }
         proxy.call(&format!("start-sink {run}")).await?;
+        let (mgr_check, worker_check) = if manager.ip == proxy.ip {
+            ("local", "remote")
+        } else {
+            ("remote", "local")
+        };
         // Establish the workload paths before sampling so setup packets cannot pass a data check.
         let baseline = async {
             let m = format!("warmup manager {} {run} {}", proxy.ip, manager.ip);
             let w = format!("warmup worker {} {run} {}", proxy.ip, worker.ip);
             let (left, right) = tokio::join!(manager.call(&m), worker.call(&w));
+            for (check, result) in [(mgr_check, &left), (worker_check, &right)] {
+                if let Err(error) = result {
+                    jobs.fail(id, check, format!("HTTPS warmup: {error:#}"));
+                }
+            }
             left?;
             right?;
             tokio::try_join!(snapshot(manager, worker), snapshot(worker, manager))
@@ -339,7 +605,6 @@ async fn execute(db: Db, jobs: &MeshJobs, id: &str, action: &str) -> anyhow::Res
         };
         let m = format!("traffic manager {} {run} {}", proxy.ip, manager.ip);
         let w = format!("traffic worker {} {run} {}", proxy.ip, worker.ip);
-        jobs.check(id, "setup", "passed");
         async fn probe(host: &Host, args: &str, check: &str, jobs: &MeshJobs, id: &str) -> bool {
             jobs.check(id, check, "running");
             match host.call(args).await {
@@ -349,35 +614,73 @@ async fn execute(db: Db, jobs: &MeshJobs, id: &str, action: &str) -> anyhow::Res
                     true
                 }
                 Err(e) => {
-                    jobs.line(id, e.to_string());
-                    jobs.check(id, check, "failed");
+                    jobs.fail(id, check, format!("{e:#}"));
                     false
                 }
             }
         }
-        let (mgr_check, worker_check) = if manager.ip == proxy.ip {
-            ("local", "remote")
-        } else {
-            ("remote", "local")
+        let workload = async {
+            tokio::join!(
+                probe(manager, &m, mgr_check, jobs, id),
+                probe(worker, &w, worker_check, jobs, id)
+            )
         };
-        let (left, right) = tokio::join!(
-            probe(manager, &m, mgr_check, jobs, id),
-            probe(worker, &w, worker_check, jobs, id)
-        );
+        tokio::pin!(workload);
+        let mut mgr = vec![mgr_before];
+        let mut wrk = vec![worker_before];
+        let results = loop {
+            tokio::select! {
+                pair = &mut workload => break Ok(pair),
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    match tokio::try_join!(snapshot(manager,worker),snapshot(worker,manager)) {
+                        Ok((a,b)) => { mgr.push(a); wrk.push(b); }
+                        Err(e) => break Err(e),
+                    }
+                }
+            }
+        };
         proxy.call(&format!("stop-sink {run}")).await?;
+        let (left, right) = results?;
         ensure!(left && right, "Traffic checks failed");
         jobs.check(id, "encryption", "running");
-        let (mgr_after, worker_after) =
-            tokio::try_join!(snapshot(manager, worker), snapshot(worker, manager))?;
-        let samples = HashMap::from([
-            (manager.ip, [mgr_before, mgr_after]),
-            (worker.ip, [worker_before, worker_after]),
-        ]);
+        let (a, b) = tokio::try_join!(snapshot(manager, worker), snapshot(worker, manager))?;
+        mgr.push(a);
+        wrk.push(b);
+        let samples = HashMap::from([(manager.ip, mgr), (worker.ip, wrk)]);
         server
             .write("counter-samples.json", &serde_json::to_string(&samples)?)
             .await?;
+        jobs.check(id, "replicas", "running");
+        let command = format!("observed {run}");
+        let (m, w) = tokio::try_join!(manager.call(&command), worker.call(&command))?;
+        let both = [
+            serde_json::from_str::<serde_json::Value>(&m)?,
+            serde_json::from_str(&w)?,
+        ];
+        manager
+            .write("observed-both.json", &serde_json::to_string(&both)?)
+            .await?;
+        let data = manager
+            .call(&format!(
+                "replica-paths {} {} {}",
+                manager.ip, worker.ip, proxy.ip
+            ))
+            .await?;
+        let proof: serde_json::Value = serde_json::from_str(&data)?;
+        server
+            .write("replica-transport.json", &proof["paths"].to_string())
+            .await?;
+        let missing: Vec<String> = serde_json::from_value(proof["missing"].clone())?;
+        if missing.is_empty() {
+            jobs.check(id, "replicas", "passed");
+        } else {
+            jobs.fail(id, "replicas", missing.join(", "));
+        }
         let esp = format!("verify-esp {} {}", manager.ip, worker.ip);
-        let endpoints = format!("{since} {} {} {}", manager.ip, worker.ip, proxy.ip);
+        let endpoints = format!(
+            "{since} {} {} {} {first_row}",
+            manager.ip, worker.ip, proxy.ip
+        );
         let macsec = format!("verify-macsec {endpoints}");
         let egress_macsec = format!("verify-egress-macsec {endpoints}");
         let ingress_macsec = format!("verify-ingress-macsec {endpoints}");
@@ -390,15 +693,17 @@ async fn execute(db: Db, jobs: &MeshJobs, id: &str, action: &str) -> anyhow::Res
             probe(server, &vxlan, "vxlan", jobs, id),
         );
         jobs.check(id, "sessions", "running");
-        jobs.line(
-            id,
-            server
-                .call(&format!(
-                    "evidence {since} {} {} {}",
-                    manager.ip, worker.ip, proxy.ip
-                ))
-                .await?,
-        );
+        let replay_ids = server
+            .call(&format!(
+                "evidence-ids {since} {} {} {} {first_row}",
+                manager.ip, worker.ip, proxy.ip
+            ))
+            .await?;
+        let _: Vec<u32> = serde_json::from_str(&replay_ids)?;
+        tokio::try_join!(
+            manager.write("restart-edges.json", &replay_ids),
+            worker.write("restart-edges.json", &replay_ids)
+        )?;
         jobs.check(id, "sessions", "passed");
         ensure!(
             esp_ok && macsec_ok && ingress_macsec_ok && egress_macsec_ok && vxlan_ok,
@@ -407,8 +712,20 @@ async fn execute(db: Db, jobs: &MeshJobs, id: &str, action: &str) -> anyhow::Res
         Ok(())
     }
     .await;
+    if let Err(error) = &traffic {
+        jobs.line(id, format!("Traffic phase: {error:#}"));
+        if let Some(report) = jobs.0.lock().unwrap().get_mut(id) {
+            report.fail_running_checks(
+                Some("restart_deploy"),
+                &failure_summary(&format!("{error:#}")),
+            );
+        }
+    }
     jobs.check(id, "teardown", "running");
     benchmark::clean(server, manager, worker).await?;
+    for direction in ["ingress", "backend", "egress"] {
+        jobs.check(id, &format!("closed_{direction}"), "running");
+    }
     let counts = server.bench(&format!("closed-networks {since}")).await?;
     for direction in ["ingress", "backend", "egress"] {
         jobs.line(
@@ -420,7 +737,67 @@ async fn execute(db: Db, jobs: &MeshJobs, id: &str, action: &str) -> anyhow::Res
         );
         jobs.check(id, &format!("closed_{direction}"), "passed");
     }
+    tokio::try_join!(
+        manager.restart_check("verify"),
+        worker.restart_check("verify")
+    )?;
     jobs.check(id, "teardown", "passed");
-    restart::run(server, proxy, manager, worker, jobs, id).await?;
-    traffic
+    // Deployment replay uses the regular workload. A card can pass only after
+    // both ingress placements, session evidence and final kernel inventory are confirmed.
+    {
+        let mut reports = jobs.0.lock().unwrap();
+        if let Some(report) = reports.get_mut(id)
+            && report
+                .checks
+                .get("restart_deploy")
+                .is_some_and(|s| s == "running")
+        {
+            let passed = ["local", "remote", "sessions", "replicas", "teardown"]
+                .iter()
+                .all(|key| report.checks.get(*key).is_some_and(|s| s == "passed"));
+            report.checks.insert(
+                "restart_deploy".into(),
+                if passed { "passed" } else { "failed" }.into(),
+            );
+            if !passed {
+                let missing: Vec<_> = ["local", "remote", "sessions", "replicas", "teardown"]
+                    .into_iter()
+                    .filter(|key| !report.checks.get(*key).is_some_and(|s| s == "passed"))
+                    .collect();
+                report.failures.insert(
+                    "restart_deploy".into(),
+                    format!(
+                        "Post-deployment verification incomplete: {}",
+                        missing.join(", ")
+                    ),
+                );
+            }
+            if let Some(timer) = report.check_elapsed_ms.get_mut("restart_deploy") {
+                timer.finish();
+            }
+        }
+    }
+    restarts.and(ingress).and(traffic)
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    #[test]
+    fn traffic_success_requires_a_pass_for_every_displayed_check() {
+        let mut report = Report::default();
+        let checks: Vec<[&str; 3]> =
+            serde_json::from_str(include_str!("../../ui/src/trafficChecks.json")).unwrap();
+        for [key, _, _] in checks {
+            report.checks.insert(key.to_owned(), "passed".to_owned());
+        }
+        assert!(report.confirm_traffic_checks().is_ok());
+        for state in ["running", "failed"] {
+            report.checks.insert("restart_deploy".into(), state.into());
+            assert!(report.confirm_traffic_checks().is_err());
+        }
+        report.checks.remove("restart_deploy");
+        assert!(report.confirm_traffic_checks().is_err());
+    }
 }
