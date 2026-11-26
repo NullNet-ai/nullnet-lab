@@ -84,7 +84,7 @@ runcmd:
   - export DEBIAN_FRONTEND=noninteractive
   - export NEEDRESTART_MODE=a
   - apt-get update
-  - apt-get install -y qemu-guest-agent docker.io docker-cli docker-compose curl iproute2 iptables conntrack ipset openvswitch-switch kmod procps udev iputils-ping python3
+  - apt-get install -y qemu-guest-agent docker.io docker-cli docker-compose curl iproute2 iptables libnftables1 conntrack ipset openvswitch-switch kmod procps udev iputils-ping python3
   - systemctl enable --now qemu-guest-agent
   - docker compose version
   - sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
