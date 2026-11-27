@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import struct
 import sys
 import time
@@ -32,6 +33,7 @@ def direct_pairs(lib, fd, key_size, value_size, capacity):
     if key_size != 8 or value_size != 56:
         raise RuntimeError("Unsupported POLICY_OUT map layout")
     rows = collections.defaultdict(set)
+    encrypted = collections.defaultdict(set)
     prev = None
     for _ in range(capacity + 1):
         key = ctypes.create_string_buffer(key_size)
@@ -41,16 +43,25 @@ def direct_pairs(lib, fd, key_size, value_size, capacity):
             break
         value = ctypes.create_string_buffer(value_size)
         if lib.bpf_map_lookup_elem(fd, key, value) == 0:
-            _, net, _, _, local, remote, transport, _, output, enabled = struct.unpack_from("=Q9I", value)
-            interface, _ = struct.unpack_from("=II", key)
+            _, net, own, peer, local, remote, transport, _, output, enabled = struct.unpack_from("=Q9I", value)
+            interface, destination = struct.unpack_from("=II", key)
             if enabled and local == remote and transport == 0 and output and output != interface:
                 rows[net].add((interface, output))
+            elif enabled and local == remote and transport and output and destination == peer:
+                side = "c" if own > peer else "s"
+                try:
+                    device = socket.if_indextoname(transport)
+                except OSError:
+                    device = None
+                if device == f"macsec-{net}{side}":
+                    encrypted[net].add((own, peer))
         elif ctypes.get_errno() != 2:
             raise OSError(ctypes.get_errno(), "reading ingress redirect")
         prev = key
     else:
         raise RuntimeError("POLICY_OUT changed during the ingress snapshot")
-    return {net for net, pairs in rows.items() if any((b, a) in pairs for a, b in pairs)}
+    return {net for group in (rows, encrypted) for net, pairs in group.items()
+            if any(a != b and (b, a) in pairs for a, b in pairs)}
 
 
 def bpf_objects(direct=None):
