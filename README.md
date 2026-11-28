@@ -51,6 +51,10 @@ The replica selection check matches task IDs in verified HTTPS responses to the 
 
 For same-host sessions, the lab checks encrypted outgoing packets and decrypted incoming bytes on both MACsec endpoints for the session network ID. The results show separate results for backend, egress and local proxy-to-task ingress. Nullnet versions using a direct local ingress policy redirect can pass all HTTPS probes and fail the ingress MACsec check. A failed encryption check fails the workload.
 
+Every **Run traffic checks** also sends a single UDP datagram from each gateway-local task before its egress route exists. The responder echoes the run token and the interface that received the request. The task checks which interface received the reply. Both must belong to the same MACsec network. The subsequent HTTP workload verifies that the session counters continue advancing in both directions.
+
+The lab establishes backend edges to replicated services before starting concurrent ingress. Backend selection is sticky per caller. Starting the backend callers together lets the workload exercise each replica while its ingress load is still zero. The final check uses task IDs in actual HTTPS responses to verify coverage.
+
 The preset stack, CA and Swarm services remain available for repeat runs. The most recent operation report is held by the running controller. On Debian lab nodes the per-topology CA and fixture files are under `/root/nullnet-lab-presets/<stack>/`. To retire a preset, remove its namespaced stack on the Swarm manager with `docker stack rm <stack>` and delete the matching stack in the Nullnet configuration UI.
 
 ### Multiplexed ingress and adaptive recovery

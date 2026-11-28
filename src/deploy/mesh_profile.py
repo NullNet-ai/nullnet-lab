@@ -33,14 +33,17 @@ def begin(token, server):
         for link in json.loads(mesh.cmd("nsenter", "-t", pid, "-n", "ip", "-j", "-4", "addr")):
             if link["ifname"] != "lo":
                 ips.update(a["local"] for a in link["addr_info"] if a["scope"] == "global")
-    # Change eviction of closed fixture TCP flows only. Keep established-flow lifetimes and
-    # Nullnet's liveness debounce intact. The kernel still emits genuine DESTROY events.
+    # The UDP fixture sends one datagram and waits for its echo. Keep normal
+    # TCP established lifetimes and Nullnet's liveness debounce intact.
     nft(f"""table ip {table} {{
         ct timeout closed {{ protocol tcp; l3proto ip; policy = {{ time_wait: 2, close: 2 }}; }}
+        ct timeout echo {{ protocol udp; l3proto ip; policy = {{ unreplied: 15, replied: 2 }}; }}
         chain pre {{
             type filter hook prerouting priority -150; policy accept;
             ip saddr {{ {', '.join(sorted(ips))} }} tcp dport 18100-18109 ct state new ct timeout set "closed"
             ip saddr {{ {', '.join(sorted(ips))} }} ip daddr {mesh.SINK} tcp dport 18080 ct state new ct timeout set "closed"
+            iifname "br_*" ip saddr 10.0.0.0/8 ip daddr {mesh.SINK} tcp dport 18080 ct state new ct timeout set "closed"
+            iifname "br_*" ip saddr 10.0.0.0/8 ip daddr {mesh.SINK} udp dport 18080 ct state new ct timeout set "echo"
         }}
     }}""")
     (mesh.root / (table + ".installed")).touch()

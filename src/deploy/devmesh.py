@@ -12,6 +12,7 @@ import re
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -271,6 +272,20 @@ def sink(run, *ingress_target):
                 tls = ssl.create_default_context(cafile=root / "public-ca.pem")
                 resources.enter_context(tls.wrap_socket(tcp, server_hostname=domain(service)))
             server = resources.enter_context(Responder((SINK, 18080), Handler))
+            if not ingress_target:
+                udp = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                udp.setsockopt(socket.IPPROTO_IP, 8, 1)  # Linux IP_PKTINFO
+                udp.bind((SINK, 18080))
+                def echo():
+                    while True:
+                        payload, control, _, peer = udp.recvmsg(512, 128)
+                        if not payload.startswith((run + ":").encode()):
+                            continue
+                        for level, kind, info in control:
+                            if level == socket.IPPROTO_IP and kind == 8:
+                                dev = socket.if_indextoname(struct.unpack_from("=I", info)[0])
+                                udp.sendto(payload + b":" + dev.encode(), peer)
+                threading.Thread(target=echo, daemon=True).start()
             server.serve_forever()
     finally:
         cmd("ip", "addr", "del", SINK + "/32", "dev", "lo")
@@ -478,6 +493,66 @@ def egress(container, run):
     reply = cmd("docker", "exec", container, "python3", "-c", probe, timeout=20)
     if reply != "200 " + run:
         raise RuntimeError(f"{container}: egress returned {reply}")
+
+
+def cold_egress(role, run):
+    # IP_PKTINFO identifies where the sink received the single datagram and
+    # where the task received its reply. TCP retransmission cannot mask a leak.
+    probe = """import socket, struct, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(15)
+s.setsockopt(socket.IPPROTO_IP, 8, 1)
+s.connect((sys.argv[1],18080))
+s.send(sys.argv[2].encode())
+payload, control, _, _ = s.recvmsg(512, 128)
+for level, kind, info in control:
+    if level == socket.IPPROTO_IP and kind == 8:
+        print(payload.decode(), socket.if_indextoname(struct.unpack_from("=I", info)[0]))
+"""
+    def check(row):
+        _, container, task = row
+        token = f"{run}:{task}"
+        pid = cmd("docker", "inspect", "-f", "{{.State.Pid}}", container)
+        routes = json.loads(cmd("nsenter", "-t", pid, "-n", "ip", "-j", "-4", "route", "show",
+                                "table", "all"))
+        if any(str(r.get("table")) == "51441" and r.get("dev") for r in routes):
+            raise RuntimeError(f"{task}: egress route already installed before the first UDP packet")
+        reply = cmd("docker", "exec", container, "python3", "-c", probe, SINK, token, timeout=20)
+        match = re.fullmatch(re.escape(token) + r":br_(\d+)_s ns_\1_c-in", reply)
+        if not match:
+            raise RuntimeError(f"{task}: cold UDP request/reply used unexpected interfaces: {reply}")
+        net = match[1]
+        links = json.loads(cmd("ip", "-j", "macsec", "show"))
+        protected = {d["ifname"] for d in links if d["protect"] and d["encrypt"] and d["validate"] == "strict"}
+        if not {f"br_{net}_s", f"macsec-{net}c"} <= protected:
+            raise RuntimeError(f"{task}: network {net} lacks the two active MACsec endpoints")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(check, local_tasks(role)))
+
+
+def establish_backend_paths(role, run):
+    # Backend edges stick to their source task. Establish them while the
+    # destination replicas have no ingress load competing for selection.
+    probe = """import json, sys, service
+print(json.dumps({name: service.dependency(name, service.PEERS[name], sys.argv[1], "", "health")
+                  for name in sys.argv[2:]}))
+"""
+    def establish(source):
+        name, container, task = source
+        targets = [domain(peer) for peer in PEERS[name] if peer in REPLICATED]
+        if not targets:
+            return
+        trace = f"{run}-backend-{task}"
+        replies = json.loads(cmd("docker", "exec", "-w", "/srv", container, "python3", "-c",
+                                 probe, trace, *targets))
+        for peer in targets:
+            reply = replies[peer]
+            if reply["status"] != 200:
+                raise RuntimeError(f"{task} -> {peer}: {reply}")
+            validate_leaf_or_peers(reply["result"], peer.split(".")[0], trace, "health")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(establish, local_tasks(role)))
 
 
 def hold_egress(container, run):
@@ -704,6 +779,10 @@ def main(action, args):
             hold_egress(container, run)
     elif action == "snapshot":
         print(json.dumps(snapshot(*args)))
+    elif action == "establish-backends":
+        establish_backend_paths(*args)
+    elif action == "cold-egress":
+        cold_egress(*args)
     elif action == "verify-multiplexed":
         samples = json.loads((root / "multiplexed-samples.json").read_text())
         ids = set(map(str, json.loads((root / "multiplexed-cross-ids.json").read_text())))

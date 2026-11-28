@@ -14,7 +14,7 @@
   ["replicas", "Replica selection", "Ingress, backend and egress per task"],
   ["macsec", "Backend MACsec", "Same-host dependencies"],
   ["ingress_macsec", "Ingress MACsec", "Local proxy to local task"],
-  ["egress_macsec", "Egress MACsec", "Local task to local proxy"],
+  ["egress_macsec", "Egress MACsec", "Cold UDP request and reply, then local MACsec counters"],
   ["vxlan", "Cross-host VXLAN", "TX & RX per tunnel"],
   ["sessions", "Nullnet sessions", "Ingress · backend · egress"],
   ["teardown", "Idle recovery", "Both nodes · all mesh networks"],

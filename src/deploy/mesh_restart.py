@@ -140,7 +140,11 @@ def task_networks(members):
                 raise RuntimeError(f"{name} retained {interface}")
             links[interface] = sorted(a["local"] for a in dev["addr_info"])
         routes = json.loads(mesh.cmd(*prefix, "ip", "-j", "-4", "route", "show", "table", "all"))
-        inventory[name] = {"interfaces": links, "routes": sorted(
+        firewall = mesh.cmd(*prefix, "iptables-save").splitlines()
+        inventory[name] = {"interfaces": links,
+            "egress rules": sorted(x for x in firewall if "NN_TASK_EGRESS" in x or "0x4e6e0001" in x),
+            "policy rules": json.loads(mesh.cmd(*prefix, "ip", "-j", "-4", "rule", "show")),
+            "routes": sorted(
             [str(r.get("table","main")), r.get("dst","default"), r.get("dev",""), r.get("gateway","")]
             for r in routes)}
     return inventory

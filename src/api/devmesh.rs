@@ -582,7 +582,27 @@ async fn traffic_checks(
             ("remote", "local")
         };
         // Establish the workload paths before sampling so setup packets cannot pass a data check.
+        let mut cold_egress_failure = None;
         let baseline = async {
+            let m = format!("establish-backends manager {run}");
+            let w = format!("establish-backends worker {run}");
+            let role = if proxy.ip == manager.ip {
+                "manager"
+            } else {
+                "worker"
+            };
+            let cold = format!("cold-egress {role} {run}");
+            let (backend, udp) = tokio::join!(
+                async { tokio::try_join!(manager.call(&m), worker.call(&w)) },
+                proxy.call(&cold)
+            );
+            if let Err(error) = udp {
+                cold_egress_failure = Some(format!("First UDP request/reply: {error:#}"));
+            }
+            if let Err(error) = backend {
+                jobs.fail(id, "replicas", format!("Backend setup: {error:#}"));
+                return Err(error);
+            }
             let m = format!("warmup manager {} {run} {}", proxy.ip, manager.ip);
             let w = format!("warmup worker {} {run} {}", proxy.ip, worker.ip);
             let (left, right) = tokio::join!(manager.call(&m), worker.call(&w));
@@ -685,13 +705,17 @@ async fn traffic_checks(
         let egress_macsec = format!("verify-egress-macsec {endpoints}");
         let ingress_macsec = format!("verify-ingress-macsec {endpoints}");
         let vxlan = format!("verify-vxlan {endpoints}");
-        let (esp_ok, macsec_ok, ingress_macsec_ok, egress_macsec_ok, vxlan_ok) = tokio::join!(
+        let (esp_ok, macsec_ok, ingress_macsec_ok, mut egress_macsec_ok, vxlan_ok) = tokio::join!(
             probe(server, &esp, "encryption", jobs, id),
             probe(server, &macsec, "macsec", jobs, id),
             probe(server, &ingress_macsec, "ingress_macsec", jobs, id),
             probe(server, &egress_macsec, "egress_macsec", jobs, id),
             probe(server, &vxlan, "vxlan", jobs, id),
         );
+        if let Some(reason) = cold_egress_failure {
+            jobs.fail(id, "egress_macsec", reason);
+            egress_macsec_ok = false;
+        }
         jobs.check(id, "sessions", "running");
         let replay_ids = server
             .call(&format!(
