@@ -7,3 +7,7 @@ artifacts/
 *.db-wal
 *.db-shm
 .git/
+.env
+.env.*
+ci-bundles/
+lab-result.json

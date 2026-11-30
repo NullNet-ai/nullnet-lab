@@ -82,6 +82,21 @@ impl Db {
         })
     }
 
+    pub(crate) async fn ci_preset_id(&self) -> anyhow::Result<Option<String>> {
+        use diesel::{OptionalExtension, QueryDsl};
+        Ok(schema::ci_preset::table
+            .select(schema::ci_preset::topology_id)
+            .first(&mut *self.conn.lock().await)
+            .await
+            .optional()?)
+    }
+
+    pub(crate) async fn select_ci_preset(&self, id: &str) -> anyhow::Result<()> {
+        diesel::sql_query("INSERT INTO ci_preset(singleton,topology_id) VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET topology_id=excluded.topology_id")
+            .bind::<diesel::sql_types::Text,_>(id).execute(&mut *self.conn.lock().await).await?;
+        Ok(())
+    }
+
     pub(crate) fn backends(&self) -> backends::BackendRepository {
         backends::BackendRepository::new(self.conn.clone())
     }

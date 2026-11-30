@@ -1,0 +1,62 @@
+name: Prepare two-node Nullnet lab
+description: Build the selected commit and start the isolated Linux lab on this hosted runner
+inputs:
+  ref:
+    description: Nullnet branch, tag or commit
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: NullNet-ai/nullnet
+        ref: ${{ inputs.ref }}
+        path: selected-nullnet
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: bpf-linker
+    - shell: bash
+      name: Install guest and build tools
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils libvirt-daemon-system libvirt-clients virtinst cloud-image-utils dnsmasq-base genisoimage protobuf-compiler libssl-dev
+        rustup toolchain install nightly --profile minimal --component rust-src
+        sha=$(git -C selected-nullnet rev-parse HEAD)
+        echo "NULLNET_SHA=$sha" >> "$GITHUB_ENV"
+        toolchain=$( { rustc -Vv; rustc +nightly -Vv; bpf-linker --version; } | sha256sum | cut -d' ' -f1)
+        echo "BUNDLE_KEY=nnlab-release-v3-$RUNNER_OS-$RUNNER_ARCH-$toolchain-$sha" >> "$GITHUB_ENV"
+    - shell: bash
+      name: Build lab controller
+      run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --locked --features rust-embed/debug-embed
+    - uses: actions/cache@v4
+      id: bundle
+      with:
+        path: ci-bundles
+        key: ${{ env.BUNDLE_KEY }}-${{ hashFiles('src/builder/local/artifact.rs') }}
+    - shell: bash
+      name: Compile and package selected Nullnet release
+      if: steps.bundle.outputs.cache-hit != 'true'
+      run: |
+        (cd selected-nullnet && cargo xtask build --release && cargo build --locked --release -p nullnet-server -p nullnet-proxy)
+        target/debug/nullnet-lab package selected-nullnet ci-bundles
+    - shell: bash
+      name: Boot two SSH workload nodes
+      run: bash scripts/hosted-nodes.sh
+    - shell: bash
+      name: Start job-local controller
+      run: |
+        export LAB_ENCRYPTION_KEY=$(openssl rand -hex 32)
+        export LAB_LISTEN_ADDR=127.0.0.1:8085
+        export LAB_SSH_KEY="$RUNNER_TEMP/nullnet-e2e/identity"
+        export LAB_SSH_NODES=192.168.194.11,192.168.194.12
+        export DATABASE_URL="$RUNNER_TEMP/nullnet-e2e/controller.db"
+        export LAB_CI_BUNDLE="$PWD/ci-bundles/$NULLNET_SHA"
+        target/debug/nullnet-lab > "$RUNNER_TEMP/nullnet-e2e/controller.log" 2>&1 &
+        for attempt in {1..30}; do
+          if curl -fsS http://127.0.0.1:8085/api/ci >/dev/null; then exit 0; fi
+          sleep 1
+        done
+        cat "$RUNNER_TEMP/nullnet-e2e/controller.log"
+        exit 1

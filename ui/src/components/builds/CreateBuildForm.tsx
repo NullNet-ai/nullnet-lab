@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { API, fetchJson } from '../../api/client'
 import type { CreateBuildRequest, Topology } from '../../api/types'
+import { BuilderConfigPanel } from '../builder/BuilderConfigPanel'
 import { GitRefSelect } from './GitRefSelect'
 
 const UNASSIGNED = ''
@@ -60,19 +61,21 @@ export function CreateBuildForm({
             </option>
           ))}
         </select>
-        <GitRefSelect
-          value={gitRef}
-          onChange={setGitRef}
-          disabled={busy}
-          className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-sm text-slate-100 focus:border-slate-500 focus:outline-none disabled:opacity-50"
-        />
-        <button
-          onClick={create}
-          disabled={busy || !gitRef.trim()}
-          className="rounded-lg bg-accent px-3.5 py-1.5 text-sm font-medium text-slate-950 hover:brightness-105 disabled:opacity-50"
-        >
-          {busy ? 'building…' : 'build'}
-        </button>
+        <BuilderConfigPanel>
+          <GitRefSelect
+            value={gitRef}
+            onChange={setGitRef}
+            disabled={busy}
+            className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-sm text-slate-100 focus:border-slate-500 focus:outline-none disabled:opacity-50"
+          />
+          <button
+            onClick={create}
+            disabled={busy || !gitRef.trim()}
+            className="rounded-lg bg-accent px-3.5 py-1.5 text-sm font-medium text-slate-950 hover:brightness-105 disabled:opacity-50"
+          >
+            {busy ? 'building…' : 'build'}
+          </button>
+        </BuilderConfigPanel>
         <button
           onClick={onCancel}
           disabled={busy}

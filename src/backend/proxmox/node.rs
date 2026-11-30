@@ -371,7 +371,7 @@ mod tests {
             r#"{"data":{"result":[
                 {"name":"lo","ip-addresses":[{"ip-address":"127.0.0.1","ip-address-type":"ipv4","prefix":8}]},
                 {"name":"ens18","hardware-address":"bc:24:11:d6:43:de","ip-addresses":[
-                    {"ip-address":"10.88.111.42","ip-address-type":"ipv4","prefix":24},
+                    {"ip-address":"192.0.2.42","ip-address-type":"ipv4","prefix":24},
                     {"ip-address":"fe80::1234","ip-address-type":"ipv6","prefix":64}
                 ]},
                 {"name":"docker0","hardware-address":"02:42:82:1a:dd:41","ip-addresses":[{"ip-address":"172.17.0.1","ip-address-type":"ipv4","prefix":16}]}
@@ -382,7 +382,7 @@ mod tests {
         // competing address.
         assert_eq!(
             extract_ipv4(&body, "BC:24:11:D6:43:DE").as_deref(),
-            Some("10.88.111.42")
+            Some("192.0.2.42")
         );
     }
 

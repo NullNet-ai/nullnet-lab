@@ -10,3 +10,9 @@ ui/dist-ssr
 !.vscode/extensions.json
 .idea
 .DS_Store
+/workspace/
+/artifacts/
+/ci-bundles/
+/lab-result.json
+*.db-wal
+*.db-shm

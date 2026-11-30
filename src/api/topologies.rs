@@ -27,11 +27,11 @@ impl DeployJobs {
         Self::default()
     }
 
-    fn reserve(&self, topology_id: &str) -> bool {
+    pub(super) fn reserve(&self, topology_id: &str) -> bool {
         self.running.lock().unwrap().insert(topology_id.to_owned())
     }
 
-    fn remove(&self, topology_id: &str) {
+    pub(super) fn remove(&self, topology_id: &str) {
         self.running.lock().unwrap().remove(topology_id);
     }
 

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { API } from './api/client'
-import type { Backend, Build, Capability, Node, Stack, Topology } from './api/types'
+import type { Backend, Build, Node, Stack, Topology } from './api/types'
 import { AppShell } from './components/layout/AppShell'
 import { BackendsPage } from './components/backends/BackendsPage'
 import { BuildDetailPage } from './components/builds/BuildDetailPage'
@@ -20,7 +20,6 @@ const ACTIVE_NODE_STATUSES = new Set(['preparing'])
 const ACTIVE_STACK_STATUSES = new Set(['applying'])
 
 export default function App() {
-  const capability = useFetch<Capability>(API.capability)
   const backends = useFetch<Backend[]>(API.backends)
   const topologies = useFetch<Topology[]>(API.topologies)
   const builds = useFetch<Build[]>(API.builds)
@@ -157,7 +156,7 @@ export default function App() {
           />
         ))}
 
-      {view === 'settings' && <SettingsPage capability={capability.data} onBuilderChange={capability.reload} />}
+      {view === 'settings' && <SettingsPage />}
     </AppShell>
   )
 }

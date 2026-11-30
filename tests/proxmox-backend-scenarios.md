@@ -3,8 +3,7 @@
 Manual/exploratory test scenarios for the `Backend` trait
 (`src/backend/`, `src/backend/proxmox/`), `POST`/`GET /api/backends`, and
 (as of §7) node create/destroy/power. Scenarios in §1–§2 and §7 were run for
-real against a live Proxmox VE 8 box (`10.88.111.10:8006`, single node
-`proxmox`) on 2026-08-28/29, not simulated; §6 lists what's still open.
+real against a single-node Proxmox VE 8 installation on 2026-08-28/29, not simulated; §6 lists what's still open.
 
 Related code: `src/backend/mod.rs`, `src/backend/proxmox/mod.rs`,
 `src/api/backends.rs`, `src/api/nodes.rs`, `src/api/topologies.rs`,
@@ -16,7 +15,7 @@ Related code: `src/backend/mod.rs`, `src/backend/proxmox/mod.rs`,
 ## 1. Registration (`POST /api/backends`)
 
 - **1.1 Valid token + correct node → 201, persists, reports `online`.**
-  Real token (`root@pam!nullnetlab=...`, generated via Proxmox's own
+  A valid token (generated via Proxmox's own
   `access/users/.../token/...` endpoint), correct `api_url`/`node`. Got
   `201` with `status.state == "online"` and real stats (`mem_total_bytes`,
   `uptime_secs`, ...). A following `GET /api/backends` shows the same row
@@ -50,9 +49,9 @@ Related code: `src/backend/mod.rs`, `src/backend/proxmox/mod.rs`,
 
 ## 3. Duplicate-target rejection (`POST /api/backends`, added 2026-08-28)
 
-Found by the user manually: registering the same real Proxmox box twice
-(once as `proxmox-lab` at `https://10.88.111.10:8006`, once as
-`ProxmoxHome` at `https://10.88.111.10:8006/` — trailing slash, different
+Example names and addresses below are illustrative. Registering the same real Proxmox box twice
+(once as `first-registration` at `https://192.0.2.10:8006`, once as
+`second-registration` at `https://192.0.2.10:8006/` — trailing slash, different
 name) both succeeded, producing two unrelated-looking rows for one physical
 target. `name` alone is `UNIQUE` in the DB, which doesn't catch this.
 
@@ -60,9 +59,9 @@ target. `name` alone is `UNIQUE` in the DB, which doesn't catch this.
   not persist.** Fixed via `backend::target_key` (per-kind canonical
   identity — for Proxmox: lowercased, trailing-slash-trimmed URL + node
   name) checked against every existing row before persisting. Verified for
-  real: registered the real box, then re-registered it as `ProxmoxHome`
+  real: registered the real box, then re-registered it as `second-registration`
   with a trailing slash on the same real token → `409 a 'proxmox' backend
-  already points at this target: 'proxmox-lab'`, and `GET /api/backends`
+  already points at this target: 'first-registration'`, and `GET /api/backends`
   confirmed only one row exists.
 - **3.2 Stored `api_url` is now normalized (trailing slash trimmed) before
   persisting**, so the DB itself doesn't accumulate cosmetically-different
@@ -125,8 +124,8 @@ assumed.
 - **7.1 Create a node → clones the golden template, boots, gets a real
   IP.** `POST /api/nodes` against a `ready` golden template → `pending` →
   `provisioning` → `running`, with the node's `ip` matching a real DHCP
-  lease on the lab's own subnet (`10.88.111.x`) — independently confirmed
-  via `qm guest exec 103 -- ip -4 -br a` on the box itself, not just the
+  lease on the lab subnet — independently confirmed
+  via `qm guest exec <vmid> -- ip -4 -br a` on the box itself, not just the
   app's own report. `qm config` also confirmed `ciuser: root`,
   `ipconfig0: ip=dhcp`, the correct (double-encoded on the wire, single
   round-trip decodes back to the real key) `sshkeys`, and `tags:
@@ -136,8 +135,8 @@ assumed.
   matched the app's own `NodeView.status` after each one (`stopped` →
   `running` → `running` again after restart).
 - **7.3 Delete a `running` node → VM destroyed, row gone, nothing else
-  touched.** Confirmed via `qm list` before/after: VMID 103 gone, the
-  box's other VMs (100, 101, 102, 122, 322) and the golden template
+  touched.** Confirmed via `qm list` before/after: the test VM gone, the
+  other VMs and the golden template
   untouched.
 - **7.4 Delete a node mid-provisioning → job cancelled, VM torn down.**
   Deleted a node ~12s into provisioning (VM already cloned and booting,

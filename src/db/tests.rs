@@ -753,3 +753,39 @@ async fn clear_node_assignment_for_node_bulk_unpins_every_stack_on_it() {
     assert!(db.stacks().list_by_node(&node.id).await.unwrap().is_empty());
     assert_eq!(db.stacks().get(&c.id).await.unwrap().unwrap().node_id, None); // untouched, was never pinned there
 }
+
+#[tokio::test]
+async fn registering_existing_ssh_nodes_is_idempotent() {
+    let key = std::env::temp_dir().join(format!("lab-preset-key-{}", Uuid::new_v4()));
+    assert!(
+        std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let db = temp_db().await;
+    for _ in 0..2 {
+        crate::preset::configure(&db, "192.0.2.1,192.0.2.2", &key)
+            .await
+            .unwrap();
+    }
+    let nodes = db.nodes().list().await.unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|n| n.runs_server && n.runs_proxy)
+            .count(),
+        1
+    );
+    assert!(nodes.iter().all(|n| n.status == "occupied"));
+    assert!(
+        crate::preset::configure(&db, "192.0.2.2,192.0.2.2", &key)
+            .await
+            .is_err()
+    );
+    std::fs::remove_file(key.with_extension("pub")).unwrap();
+    std::fs::remove_file(key).unwrap();
+}

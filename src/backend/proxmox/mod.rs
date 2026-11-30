@@ -64,7 +64,7 @@ fn default_bridge() -> String {
 /// nothing about that is assumed to be true elsewhere.
 #[derive(Deserialize, Clone)]
 pub(crate) struct GoldenTemplateNetwork {
-    /// e.g. `10.88.111.50/24` — must be free; nothing checks that.
+    /// e.g. `192.0.2.50/24` — must be free; nothing checks that.
     pub(crate) ip_cidr: String,
     pub(crate) gateway: String,
     #[serde(default = "default_dns")]
@@ -77,11 +77,11 @@ fn default_dns() -> Vec<String> {
 
 pub(crate) struct ProxmoxBackend {
     client: reqwest::Client,
-    /// Base URL, e.g. `https://10.88.111.10:8006` — no trailing slash.
+    /// Base URL, e.g. `https://192.0.2.10:8006` — no trailing slash.
     api_url: String,
     node: String,
     /// Full `Authorization` header value, e.g.
-    /// `PVEAPIToken=root@pam!nullnetlab=<secret>`.
+    /// `PVEAPIToken=lab-user@pve!example=<secret>`.
     auth_header: String,
     golden_template_network: Option<GoldenTemplateNetwork>,
     image_storage: String,

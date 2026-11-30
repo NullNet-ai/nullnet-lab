@@ -21,6 +21,7 @@ use tokio::sync::{Semaphore, mpsc};
 use super::Builder;
 use crate::db::Db;
 use crate::db::enums::BuildStatus;
+use anyhow::Context;
 
 /// Tracks each in-flight (queued-or-running) build by a job key — a
 /// presence set, not an `AbortHandle` registry like `api::nodes::
@@ -81,9 +82,74 @@ pub(crate) struct BuildTask {
 #[derive(Clone)]
 pub(crate) struct BuildQueueHandle {
     tx: mpsc::Sender<BuildTask>,
+    permits: Arc<Semaphore>,
 }
 
 impl BuildQueueHandle {
+    pub(crate) async fn build_for_ci(
+        &self,
+        db: &Db,
+        id: &str,
+        git_ref: &str,
+    ) -> anyhow::Result<crate::db::models::Build> {
+        if let Some(path) = std::env::var_os("LAB_CI_BUNDLE") {
+            let dir = std::path::PathBuf::from(path).canonicalize()?;
+            anyhow::ensure!(
+                git_ref.len() == 40
+                    && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
+                    && dir.file_name().and_then(|s| s.to_str()) == Some(git_ref)
+                    && super::artifact::is_complete(&dir),
+                "Prepared release does not match the requested commit"
+            );
+            let build = db.builds().create(git_ref).await?;
+            db.builds()
+                .set_status(
+                    &build.id,
+                    BuildStatus::Success,
+                    Some(git_ref),
+                    Some(dir.to_str().context("Invalid bundle path")?),
+                    None,
+                )
+                .await?;
+            db.topologies().set_current_build(id, &build.id).await?;
+            return db
+                .builds()
+                .get(&build.id)
+                .await?
+                .context("Missing prepared build");
+        }
+        let builder = super::from_kind("local")?;
+        let report = crate::capability::check(&builder.hardware_minimums());
+        anyhow::ensure!(report.ok, "CI host: {}", report.reasons.join(", "));
+        let _permit = self.permits.acquire().await?;
+        let build = db.builds().create(git_ref).await?;
+        if let Err(error) = builder.build(db, &build.id, git_ref).await {
+            db.builds()
+                .set_status(
+                    &build.id,
+                    BuildStatus::Failed,
+                    None,
+                    None,
+                    Some(&error.to_string()),
+                )
+                .await?;
+            return Err(error);
+        }
+        let build = db
+            .builds()
+            .get(&build.id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Build record missing"))?;
+        anyhow::ensure!(
+            build.status == BuildStatus::Success.as_str(),
+            "{}",
+            build.error_message.as_deref().unwrap_or("Build failed")
+        );
+        db.topologies().set_current_build(id, &build.id).await?;
+        super::retention::prune_old_builds(db).await?;
+        Ok(build)
+    }
+
     /// Non-blocking in practice — the channel is generously bounded (§
     /// `spawn`), so a caller (an HTTP handler) never waits on a full queue.
     pub(crate) async fn submit(&self, task: BuildTask) {
@@ -107,13 +173,18 @@ pub(crate) fn spawn(db: Db, builder: Option<Box<dyn Builder>>) -> (BuildJobs, Bu
     let concurrency = builder.as_ref().map_or(1, |b| b.max_concurrent_builds());
     let (tx, rx) = mpsc::channel(64);
 
-    tokio::spawn(run_queue(db, rx, jobs.clone(), concurrency));
+    let permits = Arc::new(Semaphore::new(concurrency));
+    tokio::spawn(run_queue(db, rx, jobs.clone(), permits.clone()));
 
-    (jobs, BuildQueueHandle { tx })
+    (jobs, BuildQueueHandle { tx, permits })
 }
 
-async fn run_queue(db: Db, mut rx: mpsc::Receiver<BuildTask>, jobs: BuildJobs, concurrency: usize) {
-    let semaphore = Arc::new(Semaphore::new(concurrency));
+async fn run_queue(
+    db: Db,
+    mut rx: mpsc::Receiver<BuildTask>,
+    jobs: BuildJobs,
+    semaphore: Arc<Semaphore>,
+) {
     while let Some(task) = rx.recv().await {
         // `unwrap` is safe: this semaphore is never closed while this loop
         // (which alone holds the only `Arc` clones handed out) is running.

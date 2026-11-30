@@ -84,7 +84,7 @@ runcmd:
   - export DEBIAN_FRONTEND=noninteractive
   - export NEEDRESTART_MODE=a
   - apt-get update
-  - apt-get install -y qemu-guest-agent docker.io docker-cli docker-compose curl iproute2 iptables conntrack ipset openvswitch-switch kmod procps udev iputils-ping python3
+  - apt-get install -y qemu-guest-agent docker.io docker-cli docker-compose curl iproute2 iptables libnftables1 conntrack ipset openvswitch-switch kmod procps udev iputils-ping python3
   - systemctl enable --now qemu-guest-agent
   - docker compose version
   - sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
@@ -569,8 +569,8 @@ mod tests {
 
     fn network() -> GoldenTemplateNetwork {
         GoldenTemplateNetwork {
-            ip_cidr: "10.88.111.50/24".to_string(),
-            gateway: "10.88.111.254".to_string(),
+            ip_cidr: "192.0.2.50/24".to_string(),
+            gateway: "192.0.2.254".to_string(),
             dns: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
         }
     }
@@ -579,8 +579,8 @@ mod tests {
     fn network_config_embeds_static_address_and_dns() {
         let rendered = render_network_config(&network());
         assert!(rendered.contains("dhcp4: false"));
-        assert!(rendered.contains("10.88.111.50/24"));
-        assert!(rendered.contains("via: 10.88.111.254"));
+        assert!(rendered.contains("192.0.2.50/24"));
+        assert!(rendered.contains("via: 192.0.2.254"));
         assert!(rendered.contains("'1.1.1.1'"));
         assert!(rendered.contains("'8.8.8.8'"));
     }

@@ -9,6 +9,7 @@ mod backends;
 mod builder_config;
 mod builds;
 mod capability;
+mod devmesh;
 mod error;
 mod health;
 mod nodes;
@@ -40,6 +41,7 @@ struct AppState {
     build_queue: BuildQueueHandle,
     deploy_jobs: topologies::DeployJobs,
     stack_jobs: stacks::StackJobs,
+    mesh_jobs: devmesh::MeshJobs,
 }
 
 impl FromRef<AppState> for db::Db {
@@ -78,6 +80,12 @@ impl FromRef<AppState> for topologies::DeployJobs {
     }
 }
 
+impl FromRef<AppState> for devmesh::MeshJobs {
+    fn from_ref(state: &AppState) -> Self {
+        state.mesh_jobs.clone()
+    }
+}
+
 impl FromRef<AppState> for stacks::StackJobs {
     fn from_ref(state: &AppState) -> Self {
         state.stack_jobs.clone()
@@ -97,8 +105,24 @@ pub(crate) fn router(
         build_queue,
         deploy_jobs: topologies::DeployJobs::new(),
         stack_jobs: stacks::StackJobs::new(),
+        mesh_jobs: Default::default(),
     };
     Router::new()
+        .route("/api/ci", get(devmesh::ci_status))
+        .route("/api/ci/settings", post(devmesh::settings))
+        .route("/api/ci/{action}", post(devmesh::ci_start))
+        .route(
+            "/api/topologies/{id}/development-mesh",
+            get(devmesh::status),
+        )
+        .route(
+            "/api/topologies/{id}/development-mesh/inventory",
+            get(devmesh::inventory),
+        )
+        .route(
+            "/api/topologies/{id}/development-mesh/{action}",
+            post(devmesh::start),
+        )
         .route("/api/health", get(health::health))
         .route(
             "/api/builder-config",

@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { API, fetchJson } from '../../api/client'
 import type { Topology, TriggerBuildRequest } from '../../api/types'
+import { BuilderConfigPanel } from '../builder/BuilderConfigPanel'
 import { GitRefSelect } from '../builds/GitRefSelect'
 
 /** Builds nullnet from a git ref and, once it succeeds, points this Topology's
@@ -33,19 +34,21 @@ export function TriggerBuildForm({ topology, onChanged }: { topology: Topology; 
   return (
     <div>
       <div className="flex gap-1.5">
-        <GitRefSelect
-          value={gitRef}
-          onChange={setGitRef}
-          disabled={busy}
-          className="w-32 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100 placeholder:text-slate-600 focus:border-slate-500 focus:outline-none disabled:opacity-50"
-        />
-        <button
-          onClick={trigger}
-          disabled={busy || !gitRef.trim()}
-          className="rounded-lg border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:border-slate-500 disabled:opacity-50"
-        >
-          {busy ? 'building…' : 'build'}
-        </button>
+        <BuilderConfigPanel>
+          <GitRefSelect
+            value={gitRef}
+            onChange={setGitRef}
+            disabled={busy}
+            className="w-32 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100 placeholder:text-slate-600 focus:border-slate-500 focus:outline-none disabled:opacity-50"
+          />
+          <button
+            onClick={trigger}
+            disabled={busy || !gitRef.trim()}
+            className="rounded-lg border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:border-slate-500 disabled:opacity-50"
+          >
+            {busy ? 'building…' : 'build'}
+          </button>
+        </BuilderConfigPanel>
       </div>
       {error && <p className="mt-0.5 text-xs text-bad">{error}</p>}
     </div>

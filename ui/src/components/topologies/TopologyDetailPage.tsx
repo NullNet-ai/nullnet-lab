@@ -2,6 +2,7 @@ import type { Backend, Build, Node, Stack, Topology } from '../../api/types'
 import { Block } from '../layout/Block'
 import { StatusBadge } from '../layout/StatusBadge'
 import { StacksPanel } from '../stacks/StacksPanel'
+import { DevelopmentMesh } from './DevelopmentMesh'
 import { DeleteTopologyButton } from './DeleteTopologyButton'
 import { DeployTopologyButton } from './DeployTopologyButton'
 import { RenameTopologyForm } from './RenameTopologyForm'
@@ -63,8 +64,12 @@ export function TopologyDetailPage({
         <TopologyLogsPanel topology={topology} nodes={nodes} />
       </Block>
 
-      <Block title="Stacks" aside={<span className="text-xs text-slate-500">docker-compose workloads, pinned to a node</span>}>
+      <Block title="Compose stacks" aside={<span className="text-xs text-slate-500">docker-compose workloads, pinned to a node</span>}>
         <StacksPanel topology={topology} stacks={stacks} nodes={nodes} onChanged={onChanged} />
+      </Block>
+
+      <Block title="Development mesh · Swarm stack">
+        <DevelopmentMesh key={topology.id} topology={topology} nodes={nodes} onChanged={onChanged} />
       </Block>
 
       <Block title="Build">

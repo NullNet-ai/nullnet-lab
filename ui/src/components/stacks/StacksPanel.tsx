@@ -77,7 +77,7 @@ export function StacksPanel({
   return (
     <div>
       {ownStacks.length === 0 ? (
-        <p className="text-sm text-slate-500">— no stacks defined yet —</p>
+        <p className="text-sm text-slate-500">No Compose stacks defined for this topology.</p>
       ) : (
         <div className="space-y-3">
           {ownStacks.map((stack) => (
