@@ -52,7 +52,20 @@ runcmd:
 CONFIG
   echo "instance-id: nnlab-$n" > "$state/meta-data"
   echo "local-hostname: nnlab-$n" >> "$state/meta-data"
-  sudo cloud-localds "$image_dir/seed-$n.iso" "$state/user-data" "$state/meta-data"
+  cat > "$state/network-config" <<CONFIG
+version: 2
+ethernets:
+  workload:
+    match:
+      macaddress: "52:54:00:ab:cd:0$n"
+    addresses: [192.168.194.1$n/24]
+    routes:
+      - to: 0.0.0.0/0
+        via: 192.168.194.1
+    nameservers:
+      addresses: [192.168.194.1]
+CONFIG
+  sudo cloud-localds --network-config="$state/network-config" "$image_dir/seed-$n.iso" "$state/user-data" "$state/meta-data"
   sudo qemu-img create -q -f qcow2 -F qcow2 -b "$image_dir/base.qcow2" "$image_dir/node-$n.qcow2" 12G
   sudo virt-install --connect qemu:///system --name "nnlab-$n" --virt-type kvm --os-variant generic --import --transient \
     --memory "$guest_mb" --vcpus 2 --cpu host-passthrough --graphics none --noautoconsole \
@@ -61,6 +74,17 @@ CONFIG
 done
 for n in 1 2; do
   remote=(ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$state/known_hosts" -i "$state/identity" "root@192.168.194.1$n")
-  for i in {1..90}; do if "${remote[@]}" true 2>/dev/null; then break; fi; sleep 2; done
+  for i in {1..90}; do
+    if "${remote[@]}" true 2>"$state/ssh-$n.err"; then break; fi
+    if (( i == 90 )); then
+      echo "SSH readiness failed for nnlab-$n" >&2
+      cat "$state/ssh-$n.err" >&2
+      sudo virsh list --all
+      ip route get "192.168.194.1$n"
+      ip neigh show dev virbr-nnlab
+      exit 1
+    fi
+    sleep 2
+  done
   timeout 15m "${remote[@]}" 'cloud-init status --wait && systemctl is-active docker && docker image inspect python:3.13-alpine >/dev/null'
 done
