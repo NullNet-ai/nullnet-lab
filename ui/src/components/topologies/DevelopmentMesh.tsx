@@ -75,7 +75,7 @@ function MeshResults({ report }: { report: Report }) {
   return <section className="space-y-2 rounded-lg border border-slate-800 p-3">
     <div className="flex items-center justify-between gap-2" role="status">
       <strong>{benchmark ? 'Benchmarks' : traffic ? 'Traffic checks' : 'Installation'}</strong>
-      <span className={color}><span aria-hidden="true">{symbol}</span> {label}
+      <span className={color}><span aria-hidden="true">{symbol}</span> {benchmark && report.status === 'passed' ? 'Completed' : label}
         {report.elapsed_ms != null && <span className="ml-2 tabular-nums">{duration(report.elapsed_ms)}</span>}
       </span>
     </div>
