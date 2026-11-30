@@ -30,7 +30,16 @@ const CA_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// `wipe_database` additionally removes nullnet-server's own database
 /// before starting the new server.
 pub(crate) async fn run(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::Result<()> {
-    let result = run_inner(db, topology_id, wipe_database).await;
+    run_selected(db, topology_id, wipe_database, None).await
+}
+
+pub(crate) async fn run_selected(
+    db: &Db,
+    topology_id: &str,
+    wipe_database: bool,
+    build_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let result = run_inner(db, topology_id, wipe_database, build_id).await;
     match &result {
         Ok(()) => {
             log(db, topology_id, "deploy finished successfully").await;
@@ -54,7 +63,12 @@ async fn log(db: &Db, topology_id: &str, line: &str) {
     let _ = db.topologies().append_deploy_log(topology_id, line).await;
 }
 
-async fn run_inner(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::Result<()> {
+async fn run_inner(
+    db: &Db,
+    topology_id: &str,
+    wipe_database: bool,
+    selected: Option<&str>,
+) -> anyhow::Result<()> {
     log(db, topology_id, "validating topology").await;
     let nodes = db.nodes().list_by_topology(topology_id).await?;
     let (server_node, proxy_node) = validate_topology(&nodes)?;
@@ -65,9 +79,8 @@ async fn run_inner(db: &Db, topology_id: &str, wipe_database: bool) -> anyhow::R
         .get(topology_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("topology not found"))?;
-    let build_id = topology
-        .current_build_id
-        .as_deref()
+    let build_id = selected
+        .or(topology.current_build_id.as_deref())
         .ok_or_else(|| anyhow::anyhow!("this topology has no build yet — trigger one first"))?;
     let build = db
         .builds()

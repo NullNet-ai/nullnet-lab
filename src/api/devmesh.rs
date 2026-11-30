@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
+use crate::builder::queue::BuildQueueHandle;
 use anyhow::{Context, bail, ensure};
 use axum::{
     Json,
@@ -14,7 +15,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::topologies::DeployJobs;
@@ -28,6 +29,9 @@ use crate::{
 
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct Report {
+    run_id: Option<String>,
+    git_ref: Option<String>,
+    commit_sha: Option<String>,
     status: String,
     action: String,
     checks: HashMap<String, String>,
@@ -237,6 +241,132 @@ pub(crate) async fn start(
     State(lock): State<DeployJobs>,
     Path((id, action)): Path<(String, String)>,
 ) -> Response {
+    launch(db, jobs, lock, id, action, None).await
+}
+
+async fn preset_id(db: &Db) -> anyhow::Result<String> {
+    if let Some(id) = db.ci_preset_id().await? {
+        return Ok(id);
+    }
+    if let Ok(id) = std::env::var("LAB_PRESET_ID") {
+        ensure!(
+            db.topologies().get(&id).await?.is_some(),
+            "Configured CI preset is missing"
+        );
+        return Ok(id);
+    }
+    let presets = db.topologies().list().await?;
+    let [preset] = presets.as_slice() else {
+        bail!("Configure the two-node CI preset on the controller (LAB_PRESET_ID)")
+    };
+    Ok(preset.id.clone())
+}
+
+pub(crate) async fn ci_status(State(db): State<Db>, State(jobs): State<MeshJobs>) -> Response {
+    let state = async {
+        if db.topologies().list().await?.is_empty() {
+            return Ok(serde_json::json!({"nodes":[], "report":Report::default()}));
+        }
+        let id = preset_id(&db).await?;
+        let nodes = db.nodes().list_by_topology(&id).await?;
+        let nodes: Vec<_> = nodes.iter().map(|n| serde_json::json!({"name": n.name, "ip": n.ip, "status": n.status, "server": n.runs_server, "proxy": n.runs_proxy})).collect();
+        let report = jobs.0.lock().unwrap().get(&id).cloned().unwrap_or_default();
+        Ok::<_,anyhow::Error>(serde_json::json!({"nodes": nodes, "report": report}))
+    }.await;
+    match state {
+        Ok(s) => Json(s).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct NodeSettings {
+    server: Ipv4Addr,
+    worker: Ipv4Addr,
+    private_key: String,
+}
+
+pub(crate) async fn settings(
+    State(db): State<Db>,
+    State(lock): State<DeployJobs>,
+    Json(req): Json<NodeSettings>,
+) -> Response {
+    if req.server == req.worker || req.private_key.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Choose two distinct addresses and an SSH identity",
+        )
+            .into_response();
+    }
+    if !lock.reserve("ci-preset") {
+        return (StatusCode::CONFLICT, "A CI operation is running").into_response();
+    }
+    let result = async {
+        let key = TempKeyFile::write(&req.private_key).await?;
+        let a = req.server.to_string();
+        let b = req.worker.to_string();
+        tokio::try_join!(
+            ssh::exec(&a, key.path(), "systemctl is-active docker"),
+            ssh::exec(&b, key.path(), "systemctl is-active docker")
+        )?;
+        crate::preset::save(&db, req.server, req.worker, &req.private_key).await
+    }
+    .await;
+    lock.remove("ci-preset");
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RefRequest {
+    git_ref: String,
+}
+
+pub(crate) async fn ci_start(
+    State(db): State<Db>,
+    State(jobs): State<MeshJobs>,
+    State(lock): State<DeployJobs>,
+    State(queue): State<BuildQueueHandle>,
+    Path(action): Path<String>,
+    Json(request): Json<RefRequest>,
+) -> Response {
+    let git_ref = request.git_ref.trim();
+    if !matches!(action.as_str(), "run" | "benchmark") || git_ref.is_empty() {
+        return (StatusCode::BAD_REQUEST, "Choose a Git ref and a CI action").into_response();
+    }
+    if !lock.reserve("ci-preset") {
+        return (StatusCode::CONFLICT, "A CI operation is running").into_response();
+    }
+    let response = match preset_id(&db).await {
+        Ok(id) => {
+            launch(
+                db,
+                jobs,
+                lock.clone(),
+                id,
+                action,
+                Some((queue, git_ref.to_owned())),
+            )
+            .await
+        }
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    };
+    if response.status() != StatusCode::ACCEPTED {
+        lock.remove("ci-preset");
+    }
+    response
+}
+
+async fn launch(
+    db: Db,
+    jobs: MeshJobs,
+    lock: DeployJobs,
+    id: String,
+    action: String,
+    ci: Option<(BuildQueueHandle, String)>,
+) -> Response {
     if !matches!(action.as_str(), "install" | "run" | "benchmark") {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -252,9 +382,13 @@ pub(crate) async fn start(
         )
             .into_response();
     }
+    let run_id = ci.as_ref().map(|_| Uuid::new_v4().to_string());
     jobs.0.lock().unwrap().insert(
         id.clone(),
         Report {
+            run_id: run_id.clone(),
+            git_ref: ci.as_ref().map(|(_, r)| r.clone()),
+            commit_sha: None,
             status: "running".into(),
             action: action.clone(),
             checks: HashMap::new(),
@@ -267,17 +401,42 @@ pub(crate) async fn start(
             run_failure: None,
         },
     );
+    let preset_run = ci.is_some();
     tokio::spawn(async move {
-        let deadline = Instant::now() + Duration::from_secs(360);
-        let work = execute(db, &jobs, &id, &action, deadline);
-        let result = if action == "run" {
-            timeout_at(deadline, work)
-                .await
-                .context("Six-minute traffic-check deadline exceeded")
-                .and_then(|r| r)
-        } else {
-            work.await
-        };
+        let result = async {
+            if let Some((queue, git_ref)) = ci {
+                let nodes = db.nodes().list_by_topology(&id).await?;
+                ensure!(
+                    nodes.len() == 2
+                        && nodes
+                            .iter()
+                            .all(|n| n.status == "occupied" && n.ip.is_some()),
+                    "CI requires two assigned workload nodes"
+                );
+                jobs.line(&id, format!("Building {git_ref}"));
+                let build = queue.build_for_ci(&db, &id, &git_ref).await?;
+                let sha = build.commit_sha.context("Build has no commit SHA")?;
+                jobs.0.lock().unwrap().get_mut(&id).unwrap().commit_sha = Some(sha.clone());
+                jobs.line(&id, format!("Deploying {sha}"));
+                db.topologies().start_deploy(&id).await?;
+                crate::deploy::run_selected(&db, &id, false, Some(&build.id)).await?;
+                if read_inventory(&db, &id).await?.services.is_empty() {
+                    jobs.line(&id, "Installing the CI workload");
+                    execute(db.clone(), &jobs, &id, "install", Instant::now()).await?;
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(360);
+            let work = execute(db, &jobs, &id, &action, deadline);
+            if action == "run" {
+                timeout_at(deadline, work)
+                    .await
+                    .context("Six-minute traffic-check deadline exceeded")
+                    .and_then(|r| r)
+            } else {
+                work.await
+            }
+        }
+        .await;
         if let Some(report) = jobs.0.lock().unwrap().get_mut(&id) {
             if let Some(timer) = &mut report.elapsed_ms {
                 timer.finish();
@@ -299,8 +458,14 @@ pub(crate) async fn start(
             }
         }
         lock.remove(&id);
+        if preset_run {
+            lock.remove("ci-preset");
+        }
     });
-    StatusCode::ACCEPTED.into_response()
+    match run_id {
+        Some(id) => (StatusCode::ACCEPTED, Json(serde_json::json!({"run_id":id}))).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
 }
 
 struct Host {

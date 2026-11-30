@@ -108,6 +108,9 @@ pub(crate) fn router(
         mesh_jobs: Default::default(),
     };
     Router::new()
+        .route("/api/ci", get(devmesh::ci_status))
+        .route("/api/ci/settings", post(devmesh::settings))
+        .route("/api/ci/{action}", post(devmesh::ci_start))
         .route(
             "/api/topologies/{id}/development-mesh",
             get(devmesh::status),

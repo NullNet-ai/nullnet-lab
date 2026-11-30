@@ -152,3 +152,10 @@ diesel::allow_tables_to_appear_in_same_query!(
     golden_templates,
     stacks,
 );
+
+diesel::table! {
+    ci_preset (singleton) {
+        singleton -> Integer,
+        topology_id -> Text,
+    }
+}

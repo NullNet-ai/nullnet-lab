@@ -53,7 +53,7 @@ export function GitRefSelect({
 
   return (
     <select
-      value={known.has(value) ? value : ''}
+      value={value}
       disabled={disabled || loading}
       onChange={(e) => {
         if (e.target.value === CUSTOM) {
@@ -68,6 +68,7 @@ export function GitRefSelect({
       <option value="" disabled>
         {loading ? 'loading refs…' : 'choose a ref…'}
       </option>
+      {value && !known.has(value) && <option value={value}>{value}</option>}
       {refs && refs.branches.length > 0 && (
         <optgroup label="branches">
           {refs.branches.map((b) => (

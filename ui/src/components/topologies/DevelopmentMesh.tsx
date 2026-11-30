@@ -13,7 +13,7 @@ type BenchmarkRow = {
   skipped?: Record<string, number>; failures?: Record<string, number>
   by_mode?: Record<string, { cycles: number; seconds: number }>
 }
-type Report = { action: string; status: CheckState | ''; checks: Partial<Record<string, CheckState>>; lines: string[]; results: BenchmarkRow[]; failures?: Record<string, string>; run_failure?: string; elapsed_ms?: number; check_order?: string[]; check_elapsed_ms?: Record<string, number> }
+export type Report = { git_ref?: string; commit_sha?: string; action: string; status: CheckState | ''; checks: Partial<Record<string, CheckState>>; lines: string[]; results: BenchmarkRow[]; failures?: Record<string, string>; run_failure?: string; elapsed_ms?: number; check_order?: string[]; check_elapsed_ms?: Record<string, number> }
 
 function duration(ms: number) {
   if (ms < 1000) return '<1s'
@@ -64,7 +64,7 @@ function BenchmarkResults({ report }: { report: Report }) {
   </div>
 }
 
-function MeshResults({ report }: { report: Report }) {
+export function MeshResults({ report }: { report: Report }) {
   if (!report.status) return null
   const startOrder = new Map(report.check_order?.map((key, index) => [key, index]))
   const orderedChecks = [...trafficChecks].sort(([a], [b]) =>
