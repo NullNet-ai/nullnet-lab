@@ -69,22 +69,38 @@ CONFIG
   sudo qemu-img create -q -f qcow2 -F qcow2 -b "$image_dir/base.qcow2" "$image_dir/node-$n.qcow2" 12G
   sudo virt-install --connect qemu:///system --name "nnlab-$n" --virt-type kvm --os-variant generic --import --transient \
     --memory "$guest_mb" --vcpus 2 --cpu host-passthrough --graphics none --noautoconsole \
-    --disk "path=$image_dir/node-$n.qcow2,bus=virtio" --disk "path=$image_dir/seed-$n.iso,device=cdrom" \
+    --serial "file,path=/var/log/libvirt/qemu/nnlab-$n-serial.log" \
+    --boot hd --disk "path=$image_dir/node-$n.qcow2,format=qcow2,bus=virtio" \
+    --disk "path=$image_dir/seed-$n.iso,format=raw,device=cdrom" \
     --network "network=nnlab,model=virtio,mac=52:54:00:ab:cd:0$n"
 done
 for n in 1 2; do
+  echo "Waiting for SSH on nnlab-$n (192.168.194.1$n)"
   remote=(ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$state/known_hosts" -i "$state/identity" "root@192.168.194.1$n")
   for i in {1..90}; do
     if "${remote[@]}" true 2>"$state/ssh-$n.err"; then break; fi
     if (( i == 90 )); then
       echo "SSH readiness failed for nnlab-$n" >&2
       cat "$state/ssh-$n.err" >&2
+      if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+        {
+          echo "SSH readiness failed for nnlab-$n (192.168.194.1$n)."
+          echo
+          sed 's/^/    /' "$state/ssh-$n.err"
+        } >> "$GITHUB_STEP_SUMMARY"
+      fi
+      # Collect the remaining evidence even if one diagnostic is unavailable.
+      set +e
       sudo virsh list --all
       ip route get "192.168.194.1$n"
       ip neigh show dev virbr-nnlab
+      sudo virsh domiflist "nnlab-$n"
+      ip -brief link show master virbr-nnlab
+      sudo tail -n 100 "/var/log/libvirt/qemu/nnlab-$n-serial.log"
       exit 1
     fi
     sleep 2
   done
+  echo "SSH ready on nnlab-$n. Waiting for cloud-init and Docker."
   timeout 15m "${remote[@]}" 'cloud-init status --wait && systemctl is-active docker && docker image inspect python:3.13-alpine >/dev/null'
 done
