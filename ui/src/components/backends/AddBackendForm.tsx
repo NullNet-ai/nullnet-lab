@@ -81,7 +81,7 @@ export function AddBackendForm({ saving, error, onCancel, onSave }: Props) {
         <input
           value={token}
           onChange={(e) => setToken(e.target.value)}
-          placeholder="root@pam!nullnetlab=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+          placeholder="lab-user@pve!example=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
           className={`${inputClass} font-mono`}
         />
       </Field>
