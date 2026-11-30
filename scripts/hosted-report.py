@@ -1,5 +1,6 @@
 """Follow one hosted run across Actions steps and write an aggregate job summary."""
 import argparse
+import html
 import json
 import os
 from pathlib import Path
@@ -29,9 +30,16 @@ def summary(report):
     if report['action'] == 'run':
         checks = json.loads((Path(__file__).resolve().parents[1] / "ui/src/trafficChecks.json").read_text())
         lines += ["| Traffic check | Result |", "|---|---|"]
+        labels = {"passed": "✅ passed", "failed": "❌ failed", "not run": "⏭️ not run"}
         for key, name, _ in checks:
             state = report["checks"].get(key, "not run")
-            lines.append(f"| {name} | {state} |")
+            result = labels.get(state, state)
+            if state == "failed":
+                reason = report.get("failures", {}).get(key)
+                if reason:
+                    detail = html.escape(" ".join(reason.splitlines())).replace("|", "&#124;")
+                    result += f" — {detail}"
+            lines.append(f"| {name} | {result} |")
             ok &= state == "passed"
     else:
         lines += ["Aggregate across both paths, with an equal offered rate per path.", "",
