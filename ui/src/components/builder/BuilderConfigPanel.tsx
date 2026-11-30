@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { type ReactNode, useState } from 'react'
 import { API, fetchJson } from '../../api/client'
 import type { BuilderConfig } from '../../api/types'
 import { useFetch } from '../../hooks/useFetch'
@@ -9,13 +9,14 @@ import { BuilderStatus } from './BuilderStatus'
 type Props = {
   /** Called after a successful save — lets the parent refresh anything
    * that depends on which builder is configured (the capability panel). */
-  onChange: () => void
+  onChange?: () => void
+  children?: ReactNode
 }
 
 /** Orchestrates the builder-kind picker: loads the persisted choice, saves
  * a new one, and decides whether to show the picker form or the status
  * line. */
-export function BuilderConfigPanel({ onChange }: Props) {
+export function BuilderConfigPanel({ onChange, children }: Props) {
   const { data: config, error: loadError, reload } = useFetch<BuilderConfig>(API.builderConfig)
   const [editing, setEditing] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -32,7 +33,7 @@ export function BuilderConfigPanel({ onChange }: Props) {
       })
       setEditing(false)
       reload()
-      onChange()
+      onChange?.()
     } catch (e) {
       setSaveError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -47,6 +48,8 @@ export function BuilderConfigPanel({ onChange }: Props) {
       </Card>
     )
   }
+
+  if (config.kind && children) return <>{children}</>
 
   return (
     <Card>
