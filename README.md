@@ -1,10 +1,18 @@
 # Nullnet-Lab
 
-Nullnet-Lab provisions Linux VMs on Proxmox, builds a selected Nullnet revision and deploys it across a topology. It also places application workloads. Each workload stack is a Docker Compose project pinned to a single VM. Use several stacks to distribute services across hosts.
+Choose a Nullnet branch, tag or commit and run traffic checks or ingress benchmarks against the same two-node Swarm preset. The controller builds the ref on Linux, deploys its release bundle over SSH and runs the selected suite. The result records the resolved commit SHA.
 
-## Run the controller
+## Run on your VM
 
-Set `LAB_ENCRYPTION_KEY` to 32 raw bytes or 64 hex characters and keep it across restarts. The controller uses it to encrypt topology secrets, node SSH keys and backend credentials in SQLite. Start with `cargo run --locked` and open `http://localhost:8085`. Building the controller requires Rust, Node and npm for the embedded UI. Run it on a trusted management network.
+Use an x86_64 Linux controller with the Nullnet build toolchain and two dedicated, root-SSH-accessible Debian workload nodes with Docker, systemd and a kernel supporting encrypted VXLAN and MACsec. The local compiler needs 6 GiB RAM and 20 GiB free disk on the controller. The full controller image includes the build tools. Persist its database, encryption key and artifacts across restarts.
+
+Set `LAB_ENCRYPTION_KEY` once to a persistent secret (32 raw bytes or 64 hex digits), then start the controller with `cargo run --locked --release`. Open the dashboard on your management network, or bind to loopback using `LAB_LISTEN_ADDR=127.0.0.1:8085` and use an SSH tunnel. On first use, **Settings** asks for the server/proxy IPv4 address, the second node’s IPv4 address, and a dedicated OpenSSH key authorized for root on both nodes. It verifies Docker over SSH before enabling runs. The key is encrypted in the controller database. Existing single-preset installations keep their node assignments. For unattended setup, set `LAB_SSH_NODES=server_ip,worker_ip` and `LAB_SSH_KEY=/path/to/key` instead. Use separate workload nodes reserved for the lab.
+
+## Run entirely in GitHub Actions
+
+In the Nullnet repository, choose **Nullnet traffic checks** or **Nullnet ingress benchmarks** in Actions, select the branch and click **Run workflow**. Each run records the selected Nullnet SHA and the checked-out nullnet-lab main SHA. While nullnet-lab is private, configure a read-only repository token as the Nullnet Actions secret `NULLNET_LAB_READ_TOKEN`.
+
+The hosted runner builds the selected commit and starts two Debian KVM guests on a private network. Both guests use the same SSH deployment and preset as the dashboard. The traffic workflow reports each check separately. Benchmarks report confirmed aggregate rates and sustained windows for cold dedicated, cold multiplexed and warm ingress. Both workflows upload `lab-result.json`. A runner with access to a persistent controller can also use `python3 scripts/run-ci.py run REF --url URL`.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
@@ -13,25 +21,7 @@ Set `LAB_ENCRYPTION_KEY` to 32 raw bytes or 64 hex characters and keep it across
 | `NULLNET_WORKSPACE_DIR` | `workspace/nullnet` | Disposable builder checkout. The builder force-checks out the selected revision and cleans ignored and untracked files on a cache miss. Give it a dedicated directory. |
 | `NULLNET_ARTIFACTS_DIR` | `artifacts` | Release bundles shared by builds of the same commit, compiler and host triple |
 
-The full Docker image includes the local Linux build toolchain. Mount a persistent volume at `/data`. The light image in `Dockerfile.lts` serves the controller without a compiler. Local is the currently implemented builder.
-
-## Deploy a topology
-
-1. Register a Proxmox backend and wait for its golden template. New templates use the Debian 13 generic amd64 kernel, Docker, the Compose plugin and Nullnet client packages. Cloned nodes use DHCP.
-2. Create nodes, assign them to a topology and check reachability. Assign exactly one server and one proxy. They may share a node. Every node runs the client.
-3. Select a branch, tag or commit and build. The builder runs `cargo xtask build --release` for the client and embedded eBPF, then locked release builds for server and proxy. The artifact includes all three binaries, their systemd units, and the selected revision's client host configuration and runtime helpers.
-4. Deploy the build. The controller stages artifacts on every node, installs missing client packages, then activates the server, distributes its CA, starts the proxy and finally starts clients. All roles use the selected build. Redeployment preserves the server database and TLS state. **Wipe database** explicitly resets users and Nullnet configuration.
-5. Add Compose YAML in the topology's Stacks panel, pin each stack to its node and apply it. Use the Nullnet admin UI at `https://<server-ip>:8080` to configure service discovery, endpoints and permitted dependencies, or import a Nullnet stack definition there. The Compose file describes what Docker runs. The Nullnet definition describes which services may communicate.
-
-Ordinary redeploys reapply assigned Compose projects and leave unrelated Docker containers and Swarm services running. For a container damaged by an older Nullnet client, use the node's explicit restart action.
-
-## Updating an existing lab
-
-Trigger a fresh build after upgrading from the binaries-only artifact format. Select the resulting build for the topology. Existing templates and VMs retain their OS and kernel. A new backend template uses Debian 13, while redeploy installs missing client tools on existing nodes. Ensure an existing node's kernel supports the networking features of the selected revision.
-
-The upstream `prepare.sh`, `deploy.sh` and `rollback.sh` operate on a source checkout on each host and track backups in `/opt/nullnet`. Lab-managed nodes receive prebuilt artifacts. Their deployment follows the same server/proxy-before-client ordering and uses the controller's build history. Selecting a previous build restores its binaries on redeploy. Restoring a database across incompatible schema changes requires a compatible backup.
-
-The lab sets `IPINFO_DISABLED=true`. Before a benchmark, check the current server invocation's journal for `[geo] enrichment disabled by IPINFO_DISABLED`. Earlier Nullnet revisions may lack that switch.
+Existing lab setup and provisioning APIs can still manage VMs. The CI path only needs SSH to its two assigned nodes. It preserves the Nullnet database and TLS state on redeployment. The lab sets `IPINFO_DISABLED=true` on its Nullnet server.
 
 ## Verification
 
@@ -39,9 +29,9 @@ Run `cargo fmt -- --check`, `cargo clippy --locked -- -D warnings` and `cargo te
 
 ## Two-node development mesh
 
-In the topology detail page, choose **Install development mesh** after deploying Nullnet with encrypted VXLAN and GeoIP disabled. The installer uses the two assigned nodes, reuses an existing Swarm manager and worker, or initializes a fresh pair with the non-proxy node as manager. A worker already in another Swarm is left in place. Both nodes need Docker and access to the `python:3.13-alpine` image. The server needs its lab bootstrap login to work without MFA. The preset imports its own namespaced stack through the Nullnet API.
+The controller installs the development mesh when it first deploys to an empty preset. The installer uses the two assigned nodes, reuses an existing Swarm manager and worker, or initializes a fresh pair with the non-proxy node as manager. A worker already in another Swarm is left in place. Both nodes need Docker and access to the `python:3.13-alpine` image. The server needs its lab bootstrap login to work without MFA. The preset imports its own namespaced stack through the Nullnet API.
 
-The manager hosts web, catalog, inventory and audit. The worker hosts api, orders, search and ledger. Catalog has two replicas on the manager. Cache has one replica on each node. Billing has three replicas with a maximum of two per node, so Swarm can place the pair on either node. This gives fourteen tasks across ten services. Web and api keep fixed placements for comparable same-host and cross-host benchmarks. Each service has its own Docker network, TLS certificate and backend port. All ten services have HTTPS entry points on proxy ports 20443 through 20452. Use **Add probe ports to topology config** and deploy the configuration before testing. This preserves existing outbound rules and allows the non-proxy node to connect to those listeners.
+The manager hosts web, catalog, inventory and audit. The worker hosts api, orders, search and ledger. Catalog has two replicas on the manager. Cache has one replica on each node. Billing has three replicas with a maximum of two per node, so Swarm can place the pair on either node. This gives fourteen tasks across ten services. Web and api keep fixed placements for comparable same-host and cross-host benchmarks. Each service has its own Docker network, TLS certificate and backend port. All ten services have HTTPS entry points on proxy ports 20443 through 20452. The SSH preset includes these ports in its outbound rules. This preserves existing outbound rules and allows the non-proxy node to connect to those listeners.
 
 **Run traffic checks** has a six-minute overall deadline, including restoration. It temporarily gives the ten services an eight-second ingress timeout. A lab-only nftables policy sets the conntrack TIME_WAIT and CLOSE timeouts to two seconds for new fixture backend and egress TCP flows. This accelerates kernel eviction during functional checks. The benchmark uses native timers. The controller reserves the last 15 seconds for stopping fixtures, removing the lab rules and restoring service settings. A deadline fails the run and unexecuted checks appear as skipped.
 
