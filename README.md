@@ -8,6 +8,8 @@ Use an x86_64 Linux controller with the Nullnet build toolchain and two dedicate
 
 Set `LAB_ENCRYPTION_KEY` once to a persistent secret (32 raw bytes or 64 hex digits), then start the controller with `cargo run --locked --release`. Open the dashboard on your management network, or bind to loopback using `LAB_LISTEN_ADDR=127.0.0.1:8085` and use an SSH tunnel. On first use, **Settings** asks for the server/proxy IPv4 address, the second node’s IPv4 address, and a dedicated OpenSSH key authorized for root on both nodes. It verifies Docker over SSH before enabling runs. The key is encrypted in the controller database. Existing single-preset installations keep their node assignments. For unattended setup, set `LAB_SSH_NODES=server_ip,worker_ip` and `LAB_SSH_KEY=/path/to/key` instead. Use separate workload nodes reserved for the lab.
 
+**Stop run** interrupts compilation or the active suite. Deployment and installation finish their current operation safely. The dashboard keeps the preset locked during cleanup and reports any restoration failure.
+
 ## Run entirely in GitHub Actions
 
 In the Nullnet repository, choose **Nullnet traffic checks** or **Nullnet ingress benchmarks** in Actions, select the branch and click **Run workflow**. Each run records the selected Nullnet SHA and the checked-out nullnet-lab main SHA. While nullnet-lab is private, configure a read-only repository token as the Nullnet Actions secret `NULLNET_LAB_READ_TOKEN`.

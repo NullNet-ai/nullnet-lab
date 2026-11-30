@@ -15,9 +15,10 @@ export default function CiRunner() {
   const [failure, setFailure] = useState('')
   const { data, error, reload } = useFetch<{ nodes: Node[]; report: Report }>('/api/ci')
   useIntervalWhen(true, reload, 2500)
-  const running = data?.report.status === 'running'
+  const stopping = data?.report.status === 'stopping'
+  const running = data?.report.status === 'running' || stopping
   const ref = (running ? data?.report.git_ref : choice) ?? data?.report.git_ref ?? 'main'
-  const busy = submitting || data?.report.status === 'running'
+  const busy = submitting || running
   const ready = data?.nodes.length === 2 && data.nodes.every(n => n.status === 'occupied' && n.ip)
 
   async function start(action: 'run' | 'benchmark') {
@@ -28,6 +29,20 @@ export default function CiRunner() {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ git_ref: ref.trim() }),
       })
+      reload()
+    } catch (err) {
+      setFailure(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function stop() {
+    if (!data?.report.run_id) return
+    setSubmitting(true)
+    setFailure('')
+    try {
+      await fetchJson('/api/ci/runs/' + data.report.run_id + '/stop', {method: 'POST'})
       reload()
     } catch (err) {
       setFailure(err instanceof Error ? err.message : String(err))
@@ -61,6 +76,8 @@ export default function CiRunner() {
           className="rounded-md bg-accent px-4 py-2 font-medium text-slate-950 disabled:opacity-50">Run checks</button>
         <button disabled={!ready || busy || !!error || !ref.trim()} onClick={() => start('benchmark')}
           className="rounded-md border border-slate-500 px-4 py-2 font-medium disabled:opacity-50">Run benchmarks</button>
+        {running && <button disabled={submitting || stopping} onClick={stop}
+          className="rounded-md border border-red-400 px-4 py-2 font-medium text-red-300 disabled:opacity-50">{stopping ? 'Stopping…' : 'Stop run'}</button>}
       </div>
     </section></>}
     {(failure || error) && <p role="alert" className="text-bad">{failure || error}</p>}

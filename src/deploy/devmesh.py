@@ -755,7 +755,7 @@ def main(action, args):
         token, = args
         if not re.fullmatch(r"[0-9a-f]{32}", token):
             raise ValueError("Invalid run token")
-        for pattern in (f"nnlab-sink-{token}*.service", f"nnlab-check-return-{token}.service"):
+        for pattern in (f"nnlab-sink-{token}*.service", f"nnlab-check-return-{token}.service", f"nnlab-check-delay-{token}.service"):
             for line in cmd("systemctl", "list-units", "--plain", "--no-legend", pattern).splitlines():
                 cmd("systemctl", "stop", line.split()[0])
     elif action == "start-sink":

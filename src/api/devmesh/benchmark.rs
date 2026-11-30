@@ -225,7 +225,11 @@ impl Benchmark<'_> {
 
     async fn multiplexed(&self) -> anyhow::Result<()> {
         clean(self.server, self.proxy, self.other).await?;
-        let token = uuid::Uuid::new_v4().simple().to_string();
+        let token = self
+            .proxy
+            .run_token
+            .as_deref()
+            .context("Missing benchmark operation ID")?;
         let trial = async {
             self.server.bench(&format!("limit {token}")).await?;
             let scout = self.stage(256, 10, "cold multiplexed").await?;

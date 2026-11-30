@@ -32,6 +32,8 @@ const RESTORE_SECONDS: u64 = 15;
 
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct Report {
+    #[serde(skip)]
+    stop: crate::stop::Stop,
     run_id: Option<String>,
     git_ref: Option<String>,
     commit_sha: Option<String>,
@@ -362,6 +364,29 @@ pub(crate) async fn ci_start(
     response
 }
 
+pub(crate) async fn ci_stop(
+    State(db): State<Db>,
+    State(jobs): State<MeshJobs>,
+    Path(run_id): Path<String>,
+) -> Response {
+    let id = match preset_id(&db).await {
+        Ok(id) => id,
+        Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    };
+    let mut reports = jobs.0.lock().unwrap();
+    let Some(report) = reports
+        .get_mut(&id)
+        .filter(|r| r.run_id.as_deref() == Some(&run_id))
+    else {
+        return (StatusCode::CONFLICT, "Run has changed").into_response();
+    };
+    if report.status == "running" {
+        report.status = "stopping".into();
+        report.stop.request();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 async fn launch(
     db: Db,
     jobs: MeshJobs,
@@ -386,9 +411,11 @@ async fn launch(
             .into_response();
     }
     let run_id = ci.as_ref().map(|_| Uuid::new_v4().to_string());
+    let stop = crate::stop::Stop::default();
     jobs.0.lock().unwrap().insert(
         id.clone(),
         Report {
+            stop: stop.clone(),
             run_id: run_id.clone(),
             git_ref: ci.as_ref().map(|(_, r)| r.clone()),
             commit_sha: None,
@@ -417,25 +444,31 @@ async fn launch(
                     "CI requires two assigned workload nodes"
                 );
                 jobs.line(&id, format!("Building {git_ref}"));
-                let build = queue.build_for_ci(&db, &id, &git_ref).await?;
+                let build = queue.build_for_ci(&db, &id, &git_ref, &stop).await?;
+                stop.check()?;
                 let sha = build.commit_sha.context("Build has no commit SHA")?;
                 jobs.0.lock().unwrap().get_mut(&id).unwrap().commit_sha = Some(sha.clone());
                 jobs.line(&id, format!("Deploying {sha}"));
                 db.topologies().start_deploy(&id).await?;
                 crate::deploy::run_selected(&db, &id, false, Some(&build.id)).await?;
+                stop.check()?;
                 if read_inventory(&db, &id).await?.services.is_empty() {
                     jobs.line(&id, "Installing the CI workload");
-                    execute(db.clone(), &jobs, &id, "install", Instant::now()).await?;
+                    execute(db.clone(), &jobs, &id, "install", Instant::now(), &stop).await?;
                 }
             }
+            stop.check()?;
             let deadline =
                 Instant::now() + Duration::from_secs(TRAFFIC_CHECK_SECONDS + RESTORE_SECONDS);
-            let work = execute(db, &jobs, &id, &action, deadline);
+            let work = execute(db, &jobs, &id, &action, deadline, &stop);
+            tokio::pin!(work);
             if action == "run" {
-                timeout_at(deadline, work)
-                    .await
-                    .context("Traffic-check deadline exceeded during setup, checks, or restoration")
-                    .and_then(|r| r)
+                tokio::select! {
+                    biased;
+                    _ = stop.wait() => work.await,
+                    result = timeout_at(deadline, &mut work) => result
+                    .context("Traffic-check deadline exceeded during setup, checks, or restoration").and_then(|r| r),
+                }
             } else {
                 work.await
             }
@@ -446,17 +479,34 @@ async fn launch(
                 timer.finish();
             }
             let result = result.and_then(|()| {
+                stop.check()?;
                 if action == "run" {
                     report.confirm_traffic_checks()
                 } else {
                     Ok(())
                 }
             });
-            report.status = if result.is_ok() { "passed" } else { "failed" }.into();
+            report.status = match &result {
+                Ok(_) => "passed",
+                Err(e) if e.is::<crate::stop::Stopped>() => "stopped",
+                Err(_) => "failed",
+            }
+            .into();
             if let Err(e) = result {
                 let detail = format!("{e:#}");
                 let reason = failure_summary(&detail);
-                report.fail_running_checks(None, &reason);
+                if report.status == "stopped" {
+                    for (key, state) in &mut report.checks {
+                        if state == "running" {
+                            *state = "stopped".into();
+                            if let Some(t) = report.check_elapsed_ms.get_mut(key) {
+                                t.finish();
+                            }
+                        }
+                    }
+                } else {
+                    report.fail_running_checks(None, &reason);
+                }
                 report.run_failure = Some(reason);
                 report.lines.push(detail);
             }
@@ -544,6 +594,7 @@ async fn execute(
     id: &str,
     action: &str,
     deadline: Instant,
+    stop: &crate::stop::Stop,
 ) -> anyhow::Result<()> {
     if action == "run" {
         jobs.check(id, "setup", "running");
@@ -660,7 +711,19 @@ async fn execute(
         return Ok(());
     }
     if action == "benchmark" {
-        return benchmark::run(server, proxy, manager, worker, jobs, id).await;
+        let outcome = stop
+            .during(benchmark::run(server, proxy, manager, worker, jobs, id))
+            .await;
+        if stop.requested() {
+            let (a, b) = tokio::join!(manager.stop_work(&token), worker.stop_work(&token));
+            let restore = server.bench(&format!("restore {token}")).await;
+            let drain = benchmark::clean(server, manager, worker).await;
+            a?;
+            b?;
+            restore?;
+            drain?;
+        }
+        return outcome;
     }
     async fn profile(host: &Host, action: &str, token: &str) -> anyhow::Result<()> {
         let role = if host.server { "server" } else { "client" };
@@ -682,7 +745,10 @@ async fn execute(
         );
         m?;
         w?;
-        traffic_checks(server, proxy, manager, worker, jobs, id, &token).await
+        stop.during(traffic_checks(
+            server, proxy, manager, worker, jobs, id, &token,
+        ))
+        .await
     };
     let outcome = timeout_at(deadline - Duration::from_secs(RESTORE_SECONDS), work)
         .await
@@ -701,6 +767,9 @@ async fn execute(
     restore?;
     m?;
     w?;
+    if stop.requested() {
+        benchmark::clean(server, manager, worker).await?;
+    }
     outcome
 }
 

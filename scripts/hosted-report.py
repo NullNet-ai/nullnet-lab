@@ -80,14 +80,14 @@ def wait_for(kind, name):
         elif kind == "phase":
             # Scouts and fallback trials can still add a confirmation until the next regime starts.
             next_modes = list(MODES)[list(MODES).index(name) + 1:]
-            if r["status"] != "running" or any(row["phase"].removesuffix(" scout") in next_modes for row in r["results"]) or any(
+            if r["status"] not in ("running", "stopping") or any(row["phase"].removesuffix(" scout") in next_modes for row in r["results"]) or any(
                     line.startswith(mode + " scout ·") for line in r["lines"] for mode in next_modes):
                 rows = sustained(r, name)
                 print(name, "confirmed" if rows else "unconfirmed", [row["rate"] for row in rows])
                 return bool(rows)
         elif kind == "ready" and any(line.startswith("All ten services registered") for line in r["lines"]):
             return True
-        if r["status"] != "running":
+        if r["status"] not in ("running", "stopping"):
             if kind == "summary":
                 Path("lab-result.json").write_text(json.dumps(r, indent=2))
                 ok, body = summary(r)

@@ -158,8 +158,20 @@ fn real_build_of_server_and_proxy_against_local_nullnet_checkout() {
     let sha = git::resolve_commit(&workspace, "main").unwrap();
     git::checkout(&workspace, &sha).unwrap();
 
-    super::run_cargo(&workspace, &["build", "-p", "nullnet-server", "--release"]).unwrap();
-    super::run_cargo(&workspace, &["build", "-p", "nullnet-proxy", "--release"]).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    super::run_cargo(
+        &workspace,
+        &["build", "-p", "nullnet-server", "--release"],
+        &Default::default(),
+    )
+    .unwrap();
+    super::run_cargo(
+        &workspace,
+        &["build", "-p", "nullnet-proxy", "--release"],
+        &Default::default(),
+    )
+    .unwrap();
 
     assert!(workspace.join("target/release/nullnet-server").is_file());
     assert!(workspace.join("target/release/nullnet-proxy").is_file());
@@ -288,4 +300,54 @@ fn recognizes_the_stale_nightly_toolchain_rename_failure_and_nothing_else() {
     assert!(!super::is_stale_nightly_toolchain_rename_failure(
         real_compile_error
     ));
+}
+
+#[tokio::test]
+async fn stopping_cargo_terminates_its_build_script() {
+    use std::time::Duration;
+    let dir = temp_dir("stop-compiler");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname='stop_test'\nversion='0.0.1'\nedition='2021'\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+    std::fs::write(
+        dir.join("build.rs"),
+        r#"fn main() {
+        std::fs::write("started", "").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(12));
+        std::fs::write("finished", "").unwrap();
+    }"#,
+    )
+    .unwrap();
+    let stop = crate::stop::Stop::default();
+    let task = tokio::task::spawn_blocking({
+        let dir = dir.clone();
+        let stop = stop.clone();
+        move || {
+            super::run_cargo(
+                &dir,
+                &["build", "--offline", "--target-dir", "target"],
+                &stop,
+            )
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !dir.join("started").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.request();
+    let err = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(err.is::<crate::stop::Stopped>());
+    assert!(!dir.join("finished").exists());
+    std::fs::remove_dir_all(dir).unwrap();
 }

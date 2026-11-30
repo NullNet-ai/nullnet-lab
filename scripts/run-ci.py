@@ -24,7 +24,7 @@ def run(url, action, ref):
         if message != last:
             print(message, file=sys.stderr, flush=True)
             last = message
-        if report["status"] != "running":
+        if report["status"] not in ("running", "stopping"):
             print(json.dumps(report))
             return 0 if report["status"] == "passed" else 1
         time.sleep(3)

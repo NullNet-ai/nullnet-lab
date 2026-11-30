@@ -7,6 +7,7 @@ mod tests;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use anyhow::Context;
 use async_trait::async_trait;
 
 use super::Builder;
@@ -42,11 +43,20 @@ impl LocalBuilderConfig {
 /// nullnet's own CI/setup scripts do — no build steps are reimplemented here.
 pub(crate) struct LocalBuilder {
     config: LocalBuilderConfig,
+    stop: crate::stop::Stop,
 }
 
 impl LocalBuilder {
     pub(crate) fn new(config: LocalBuilderConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            stop: Default::default(),
+        }
+    }
+
+    pub(crate) fn with_stop(mut self, stop: crate::stop::Stop) -> Self {
+        self.stop = stop;
+        self
     }
 }
 
@@ -216,10 +226,11 @@ impl Builder for LocalBuilder {
 
         for (i, (_, args)) in CARGO_STEPS.iter().enumerate() {
             let workspace = workspace.clone();
+            let stop = self.stop.clone();
             let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
             let result = run_pending_step(db, &steps[4 + i], move || {
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                let output = run_cargo_with_retry(&workspace, &args)?;
+                let output = run_cargo_with_retry(&workspace, &args, &stop)?;
                 Ok(((), output))
             })
             .await;
@@ -362,11 +373,25 @@ fn path_string(path: &Path) -> String {
 /// Captures stdout+stderr instead of inheriting the parent process's (as
 /// `.status()` would) — see `git::run_git`'s doc comment for why: this
 /// text becomes the step's `output` in `build_steps` either way.
-fn run_cargo(workspace: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let output = Command::new("cargo")
-        .current_dir(workspace)
-        .args(args)
-        .output()?;
+fn run_cargo(workspace: &Path, args: &[&str], stop: &crate::stop::Stop) -> anyhow::Result<String> {
+    stop.check()?;
+    let output = tokio::runtime::Handle::current().block_on(async {
+        use std::process::Stdio;
+        let child = tokio::process::Command::new("cargo").current_dir(workspace).args(args)
+            .process_group(0).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let pid = child.id().context("Missing cargo PID")?;
+        let output = child.wait_with_output();
+        tokio::pin!(output);
+        tokio::select! {
+            result = &mut output => Ok::<_, anyhow::Error>(result?),
+            _ = stop.wait() => {
+                let status = tokio::process::Command::new("/bin/kill").args(["-KILL","--",&format!("-{pid}")]).status().await?;
+                let output = output.await?;
+                anyhow::ensure!(status.success() || output.status.success(), "Could not stop compiler group");
+                Err(crate::stop::Stopped.into())
+            }
+        }
+    })?;
     let text = git::combined_output(&output);
     anyhow::ensure!(
         output.status.success(),
@@ -400,8 +425,12 @@ fn run_cargo(workspace: &Path, args: &[&str]) -> anyhow::Result<String> {
 /// open items" for the durable fix (moving `RUSTUP_HOME` onto the
 /// persisted `/data` volume so the rename can never cross a layer
 /// boundary in the first place) and remove this once that's done.
-fn run_cargo_with_retry(workspace: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let first_attempt = match run_cargo(workspace, args) {
+fn run_cargo_with_retry(
+    workspace: &Path,
+    args: &[&str],
+    stop: &crate::stop::Stop,
+) -> anyhow::Result<String> {
+    let first_attempt = match run_cargo(workspace, args, stop) {
         Ok(output) => return Ok(output),
         Err(e) => e,
     };
@@ -410,7 +439,7 @@ fn run_cargo_with_retry(workspace: &Path, args: &[&str]) -> anyhow::Result<Strin
     }
 
     let repair = repair_nightly_toolchain()?;
-    match run_cargo(workspace, args) {
+    match run_cargo(workspace, args, stop) {
         Ok(retried) => Ok(format!("{first_attempt}\n\n{repair}\n\n{retried}")),
         Err(e) => Err(anyhow::anyhow!(
             "{first_attempt}\n\n{repair}\n\nretried after reinstalling the nightly toolchain, but it failed again:\n{e}"
