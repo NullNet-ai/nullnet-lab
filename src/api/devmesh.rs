@@ -27,6 +27,9 @@ use crate::{
     },
 };
 
+const TRAFFIC_CHECK_SECONDS: u64 = 600;
+const RESTORE_SECONDS: u64 = 15;
+
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct Report {
     run_id: Option<String>,
@@ -425,12 +428,13 @@ async fn launch(
                     execute(db.clone(), &jobs, &id, "install", Instant::now()).await?;
                 }
             }
-            let deadline = Instant::now() + Duration::from_secs(360);
+            let deadline =
+                Instant::now() + Duration::from_secs(TRAFFIC_CHECK_SECONDS + RESTORE_SECONDS);
             let work = execute(db, &jobs, &id, &action, deadline);
             if action == "run" {
                 timeout_at(deadline, work)
                     .await
-                    .context("Six-minute traffic-check deadline exceeded")
+                    .context("Traffic-check deadline exceeded during setup, checks, or restoration")
                     .and_then(|r| r)
             } else {
                 work.await
@@ -502,8 +506,13 @@ impl Host {
             } else {
                 String::new()
             };
+            let runtime_seconds = if self.benchmark {
+                345
+            } else {
+                TRAFFIC_CHECK_SECONDS
+            };
             format!(
-                "systemd-run --quiet --wait --pipe --collect --unit={unit} {owner}--property=RuntimeMaxSec=345s {command}"
+                "systemd-run --quiet --wait --pipe --collect --unit={unit} {owner}--property=RuntimeMaxSec={runtime_seconds}s {command}"
             )
         } else {
             command
@@ -675,9 +684,11 @@ async fn execute(
         w?;
         traffic_checks(server, proxy, manager, worker, jobs, id, &token).await
     };
-    let outcome = timeout_at(deadline - Duration::from_secs(15), work)
+    let outcome = timeout_at(deadline - Duration::from_secs(RESTORE_SECONDS), work)
         .await
-        .context("Traffic checks exceeded 345 seconds; restoring the mesh")
+        .with_context(|| {
+            format!("Traffic checks exceeded {TRAFFIC_CHECK_SECONDS} seconds; restoring the mesh")
+        })
         .and_then(|r| r);
     let (a, b) = tokio::join!(manager.stop_work(&token), worker.stop_work(&token));
     let restore = server.bench(&format!("restore {token}")).await;
