@@ -70,7 +70,7 @@ CONFIG
   sudo virt-install --connect qemu:///system --name "nnlab-$n" --virt-type kvm --os-variant generic --import --transient \
     --memory "$guest_mb" --vcpus 2 --cpu host-passthrough --graphics none --noautoconsole \
     --serial "file,path=/var/log/libvirt/qemu/nnlab-$n-serial.log" \
-    --boot hd --disk "path=$image_dir/node-$n.qcow2,format=qcow2,bus=virtio" \
+    --machine q35 --boot uefi --disk "path=$image_dir/node-$n.qcow2,format=qcow2,bus=virtio" \
     --disk "path=$image_dir/seed-$n.iso,format=raw,device=cdrom" \
     --network "network=nnlab,model=virtio,mac=52:54:00:ab:cd:0$n"
 done
@@ -79,12 +79,17 @@ for n in 1 2; do
   remote=(ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$state/known_hosts" -i "$state/identity" "root@192.168.194.1$n")
   for i in {1..90}; do
     if "${remote[@]}" true 2>"$state/ssh-$n.err"; then break; fi
-    if (( i == 90 )); then
-      echo "SSH readiness failed for nnlab-$n" >&2
+    boots=$(sudo grep -ac 'Booting .*Debian GNU/Linux' "/var/log/libvirt/qemu/nnlab-$n-serial.log" || true)
+    if (( boots >= 3 || i == 90 )); then
+      reason="SSH readiness failed for nnlab-$n (192.168.194.1$n)."
+      if (( boots >= 3 )); then
+        reason+=" Detected $boots Debian boot attempts before SSH became ready."
+      fi
+      echo "$reason" >&2
       cat "$state/ssh-$n.err" >&2
       if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
         {
-          echo "SSH readiness failed for nnlab-$n (192.168.194.1$n)."
+          echo "$reason"
           echo
           sed 's/^/    /' "$state/ssh-$n.err"
         } >> "$GITHUB_STEP_SUMMARY"
@@ -97,6 +102,7 @@ for n in 1 2; do
       sudo virsh domiflist "nnlab-$n"
       ip -brief link show master virbr-nnlab
       sudo tail -n 100 "/var/log/libvirt/qemu/nnlab-$n-serial.log"
+      sudo journalctl -k -b --no-pager -g 'kvm|KVM|triple fault|hardware error' -n 40
       exit 1
     fi
     sleep 2
