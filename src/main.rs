@@ -7,6 +7,7 @@ mod db;
 mod deploy;
 mod preset;
 mod static_files;
+mod stop;
 
 use anyhow::Context;
 

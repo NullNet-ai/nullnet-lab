@@ -5,7 +5,7 @@ import type { Node, Topology } from '../../api/types'
 import { useFetch } from '../../hooks/useFetch'
 import { useIntervalWhen } from '../../hooks/useIntervalWhen'
 
-type CheckState = 'passed' | 'failed' | 'running'
+type CheckState = 'passed' | 'failed' | 'running' | 'stopped'
 type BenchmarkRow = {
   paths: Record<string, BenchmarkRow>; phase: string; rate?: number; cps?: number; complete?: boolean; stable?: boolean; overflow_only?: boolean; assisted?: boolean; normal?: boolean
   warm?: { rps: number; min_window_rps: number }; modes?: string[]; drained: boolean; peak_queue?: number
@@ -13,7 +13,7 @@ type BenchmarkRow = {
   skipped?: Record<string, number>; failures?: Record<string, number>
   by_mode?: Record<string, { cycles: number; seconds: number }>
 }
-export type Report = { git_ref?: string; commit_sha?: string; action: string; status: CheckState | ''; checks: Partial<Record<string, CheckState>>; lines: string[]; results: BenchmarkRow[]; failures?: Record<string, string>; run_failure?: string; elapsed_ms?: number; check_order?: string[]; check_elapsed_ms?: Record<string, number> }
+export type Report = { run_id?: string; git_ref?: string; commit_sha?: string; action: string; status: CheckState | 'stopping' | ''; checks: Partial<Record<string, CheckState>>; lines: string[]; results: BenchmarkRow[]; failures?: Record<string, string>; run_failure?: string; elapsed_ms?: number; check_order?: string[]; check_elapsed_ms?: Record<string, number> }
 
 function duration(ms: number) {
   if (ms < 1000) return '<1s'
@@ -27,6 +27,8 @@ const states = {
   passed: ['✓', 'Passed', 'text-good'],
   failed: ['×', 'Failed', 'text-bad'],
   running: ['◌', 'Running', 'text-warn'],
+  stopping: ['◌', 'Stopping and cleaning up', 'text-warn'],
+  stopped: ['—', 'Stopped', 'text-slate-400'],
   pending: ['○', 'Pending', 'text-slate-400'],
   skipped: ['—', 'Not run', 'text-slate-400'],
 } as const
@@ -83,7 +85,7 @@ export function MeshResults({ report }: { report: Report }) {
     {benchmark && <BenchmarkResults report={report} />}
     {traffic && <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
       {orderedChecks.map(([key, name, detail]) => {
-        const state = report.checks[key] ?? (report.status === 'failed' ? 'skipped' : 'pending')
+        const state = report.checks[key] ?? (['failed', 'stopped'].includes(report.status) ? 'skipped' : 'pending')
         const [icon, status, tone] = states[state]
         const elapsed = report.check_elapsed_ms?.[key]
         return <li key={key} className="flex items-center gap-2 rounded border border-slate-800 p-2">

@@ -91,6 +91,7 @@ impl BuildQueueHandle {
         db: &Db,
         id: &str,
         git_ref: &str,
+        stop: &crate::stop::Stop,
     ) -> anyhow::Result<crate::db::models::Build> {
         if let Some(path) = std::env::var_os("LAB_CI_BUNDLE") {
             let dir = std::path::PathBuf::from(path).canonicalize()?;
@@ -118,10 +119,14 @@ impl BuildQueueHandle {
                 .await?
                 .context("Missing prepared build");
         }
-        let builder = super::from_kind("local")?;
+        use super::Builder;
+        let builder =
+            super::LocalBuilder::new(super::LocalBuilderConfig::from_env()).with_stop(stop.clone());
         let report = crate::capability::check(&builder.hardware_minimums());
         anyhow::ensure!(report.ok, "CI host: {}", report.reasons.join(", "));
-        let _permit = self.permits.acquire().await?;
+        let _permit = stop
+            .during(async { Ok(self.permits.acquire().await?) })
+            .await?;
         let build = db.builds().create(git_ref).await?;
         if let Err(error) = builder.build(db, &build.id, git_ref).await {
             db.builds()

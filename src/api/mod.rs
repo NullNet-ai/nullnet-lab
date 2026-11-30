@@ -109,6 +109,7 @@ pub(crate) fn router(
     };
     Router::new()
         .route("/api/ci", get(devmesh::ci_status))
+        .route("/api/ci/runs/{run_id}/stop", post(devmesh::ci_stop))
         .route("/api/ci/settings", post(devmesh::settings))
         .route("/api/ci/{action}", post(devmesh::ci_start))
         .route(
