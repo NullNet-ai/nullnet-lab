@@ -77,6 +77,15 @@ impl Benchmark<'_> {
         self.jobs
             .line(self.id, format!("{phase} · checking idle baseline"));
         clean(self.server, self.proxy, self.other).await?;
+        let (local_memory, remote_memory) =
+            tokio::try_join!(self.proxy.bench("memory"), self.other.bench("memory"),)?;
+        self.jobs.line(
+            self.id,
+            format!(
+                "{phase} · available memory: {} {local_memory} MiB, {} {remote_memory} MiB",
+                self.proxy.ip, self.other.ip
+            ),
+        );
         let target = Instant::now() + Duration::from_secs(8);
         let (p, o, s) = tokio::try_join!(
             self.proxy.start_time(target),
@@ -96,8 +105,8 @@ impl Benchmark<'_> {
             format!("{action} {local} {p}"),
             format!("{action} {remote} {o}"),
             format!("proxy {remote} {p}"),
-            format!("task {local} {p}"),
-            format!("task {remote} {o}"),
+            format!("benchmark-task {local} {p}"),
+            format!("benchmark-task {remote} {o}"),
             format!("observe {local} {s}"),
             format!("observe {remote} {s}"),
         ];
@@ -108,21 +117,50 @@ impl Benchmark<'_> {
                 rate * 2
             ),
         );
-        let (near, far, root, near_task, far_task, near_control, far_control) = tokio::join!(
-            self.proxy.bench(&commands[0]),
-            self.other.bench(&commands[1]),
-            self.proxy.bench(&commands[2]),
-            self.proxy.bench(&commands[3]),
-            self.other.bench(&commands[4]),
-            self.server.bench(&commands[5]),
-            self.server.bench(&commands[6])
-        );
-        // All role processes release their temporary routes before another trial can start.
+        let roles = async {
+            tokio::try_join!(
+                self.proxy.bench(&commands[0]),
+                self.other.bench(&commands[1]),
+                self.proxy.bench(&commands[2]),
+                self.proxy.bench(&commands[3]),
+                self.other.bench(&commands[4]),
+                self.server.bench(&commands[5]),
+                self.server.bench(&commands[6])
+            )
+        };
+        // Allow the 8s start delay and the observers' 110s drain window.
+        let finished = tokio::time::timeout(Duration::from_secs(u64::from(duration) + 150), roles)
+            .await
+            .context("Benchmark roles exceeded the trial deadline")
+            .and_then(|r| r);
+        let (near, far, root, near_task, far_task, near_control, far_control) = match finished {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.jobs
+                    .line(self.id, format!("{phase} stopped: {error:#}"));
+                let token = self
+                    .proxy
+                    .run_token
+                    .as_deref()
+                    .context("Missing benchmark operation ID")?;
+                let (a, b) =
+                    tokio::join!(self.proxy.stop_units(token), self.other.stop_units(token));
+                for stop in [a, b] {
+                    if let Err(stop) = stop {
+                        self.jobs
+                            .line(self.id, format!("Stopping benchmark roles: {stop:#}"));
+                    }
+                }
+                if let Err(drain) = clean(self.server, self.proxy, self.other).await {
+                    return Err(error.context(format!("Benchmark cleanup failed: {drain:#}")));
+                }
+                return Err(error);
+            }
+        };
         clean(self.server, self.proxy, self.other).await?;
-        let root = root?;
         for (service, data) in [
-            (self.near, [near?, root.clone(), near_task?, near_control?]),
-            (self.far, [far?, root, far_task?, far_control?]),
+            (self.near, [near, root.clone(), near_task, near_control]),
+            (self.far, [far, root, far_task, far_control]),
         ] {
             self.server
                 .write(

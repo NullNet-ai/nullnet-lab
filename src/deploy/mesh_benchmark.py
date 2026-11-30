@@ -6,6 +6,8 @@ import contextlib
 import fcntl
 import ipaddress
 import json
+import os
+import shutil
 import signal
 from pathlib import Path
 import ssl
@@ -20,6 +22,27 @@ import devmesh as mesh
 COLD_LEAD = 60
 DRAIN = 110
 MAX_IN_FLIGHT = 96
+PREFLIGHT_MEMORY_MIB = 1024
+RUNNING_MEMORY_MIB = 256
+
+
+def available_memory(required_mib):
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            mib = int(line.split()[1]) // 1024
+            if mib < required_mib:
+                raise RuntimeError(f"Insufficient benchmark memory: {mib} MiB available, "
+                                   f"{required_mib} MiB required")
+            return mib
+    raise RuntimeError("MemAvailable missing from /proc/meminfo")
+
+
+def require_free_prefix(pool):
+    # Refuse existing specific routes in any table, including interface addresses.
+    for row in json.loads(mesh.cmd("ip", "-j", "-4", "route", "show", "table", "all")):
+        dst = row.get("dst", "default")
+        if dst != "default" and ipaddress.ip_network(dst, strict=False).overlaps(pool):
+            raise RuntimeError(f"Benchmark prefix {pool} overlaps {dst}")
 
 
 @contextlib.contextmanager
@@ -27,12 +50,18 @@ def source_route(pool, via=None):
     if pool.is_loopback:
         yield
         return
-    # Refuse existing specific routes in any table, including interface addresses.
-    for row in json.loads(mesh.cmd("ip", "-j", "-4", "route", "show", "table", "all")):
-        dst = row.get("dst", "default")
-        if dst != "default" and ipaddress.ip_network(dst, strict=False).overlaps(pool):
-            raise RuntimeError(f"Benchmark prefix {pool} overlaps {dst}")
+    require_free_prefix(pool)
     args = ([str(pool), "via", via] if via else ["local", str(pool), "dev", "lo"])
+    if owner := os.environ.get("NNLAB_ROLE_UNIT"):
+        # systemd removes the route even if the load process is killed.
+        ip = shutil.which("ip")
+        mesh.cmd("systemd-run", "--quiet", "--collect", "--unit=nnlab-route-" + owner,
+                 "--property=Type=oneshot", "--property=RemainAfterExit=yes",
+                 "--property=BindsTo=" + owner, "--property=After=" + owner,
+                 "--property=ExecStop=" + " ".join([ip, "-4", "route", "del", *args]),
+                 ip, "-4", "route", "add", *args)
+        yield
+        return
     mesh.cmd("ip", "-4", "route", "add", *args)
     try:
         yield
@@ -101,7 +130,7 @@ async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0
         windows = [sum(bins[i:i+5])/5 for i in range(0,duration,5)]
         return {"warm": {"windows": windows, "rps": sum(bins)/duration, "min_window_rps": min(windows),
                          "failed": rate*duration-len(ok)}, "ok": [0], "missed": missed, "skipped": dict(skipped), "failures": dict(failures), "errors": errors}
-    return {"ok": ok, "missed": missed, "skipped": dict(skipped), "failures": dict(failures), "errors": errors}
+    return {"ok": ok, "in_window": sum(bins), "missed": missed, "skipped": dict(skipped), "failures": dict(failures), "errors": errors}
 
 
 def route_ids(prefix):
@@ -115,7 +144,7 @@ def route_ids(prefix):
     return found
 
 
-def watch(side, service, pool, remote, duration, start):
+def watch(side, service, pool, remote, duration, start, monitor_memory=False):
     prefix = []
     if side == "task":
         containers = mesh.cmd("docker", "ps", "-q", "--filter",
@@ -130,6 +159,8 @@ def watch(side, service, pool, remote, duration, start):
         opened, closed = {}, {}
         while True:
             elapsed = time.monotonic() - start
+            if monitor_memory:
+                available_memory(RUNNING_MEMORY_MIB)
             current = route_ids(prefix)
             for net in current - previous:
                 opened[net] = round(elapsed, 3)
@@ -244,13 +275,14 @@ def summarize(service, pool, rate, duration, path):
         if normal_time >= 1 and normal_opens:
             peak = normal_opens / normal_time
         return {"scout": True, "skipped": load_data.get("skipped", {}), "failures": load_data.get("failures", {}), "rate": rate, "clients": len(ok), "cycles": len(cycles),
-                "estimate": max(1, int(peak)), "delivered_rate": len(ok)/duration,
+                "estimate": max(1, int(peak)), "delivered_rate": load_data["in_window"]/duration,
                 "delivered": len(ok) == rate*duration and len(rows) == len(ok), "drained": drained, "modes": sorted(
                     {s[1] for s in telemetry["samples"] if 0 <= s[0] < duration})}
     if "warm" in load_data:
         drained = (len(all_ids) == 1 and not unclosed and set(cycles) == all_ids and telemetry["idle"])
+        continuous = drained and minimum_active(cycles, proxy, task, 0, duration) == 1
         return {"skipped": load_data.get("skipped", {}), "failures": load_data.get("failures", {}), "warm": load_data["warm"], "networks": len(all_ids),
-                "drained": drained, "complete": bool(load_data["warm"]["failed"] == 0 and load_data["warm"]["min_window_rps"] > 0 and drained and len(rows) == 1)}
+                "drained": drained, "complete": bool(load_data["warm"]["failed"] == 0 and load_data["warm"]["min_window_rps"] > 0 and continuous and len(rows) == 1)}
     starts = sorted(begin for begin, _ in cycles.values())
     ends = sorted(end for _, end in cycles.values())
     start_window = COLD_LEAD
@@ -401,6 +433,8 @@ def clean_kernel():
                 return False
         return True
     mesh.wait_for(quiet, 200, "Nullnet kernel networks and endpoint routes to drain", interval=1)
+    if os.environ.get("NNLAB_ROLE_UNIT"):
+        require_free_prefix(CHECK_POOLS[1])
     return True
 
 
@@ -591,6 +625,8 @@ def main():
         return clean_control(*args)
     if action == "clean-kernel":
         return clean_kernel()
+    if action == "memory":
+        return available_memory(PREFLIGHT_MEMORY_MIB)
     if action == "timeout":
         services = tomllib.loads(mesh.api()("service-config/" + mesh.stack + "/export").decode())["services"]
         if {s["name"] for s in services if s.get("timeout") == 60} != {mesh.domain(n) for n in mesh.MESH}:
@@ -614,8 +650,9 @@ def main():
         return asyncio.run(load(proxy, service, pool, rate, duration, start, warm=True))
     if action == "load":
         return asyncio.run(load(proxy, service, pool, rate, duration, start))
-    if action in ("proxy", "task"):
-        return watch(action, service, pool, remote, duration, start)
+    if action in ("proxy", "task", "benchmark-task"):
+        return watch("task" if action == "benchmark-task" else action, service, pool, remote,
+                     duration, start, monitor_memory=action == "benchmark-task")
     if action == "observe":
         return observe(remote, proxy, duration, start)
     if action == "summary":

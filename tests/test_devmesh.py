@@ -227,6 +227,15 @@ class DevelopmentMeshTests(unittest.TestCase):
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_benchmark_memory_headroom(self):
+        with patch.object(Path, "read_text", return_value="MemTotal: 8388608 kB\nMemAvailable: 524288 kB\n"):
+            with self.assertRaisesRegex(RuntimeError, "512 MiB available, 1024 MiB required"):
+                bench.available_memory(bench.PREFLIGHT_MEMORY_MIB)
+            self.assertEqual(bench.available_memory(bench.RUNNING_MEMORY_MIB), 512)
+        with patch.object(Path, "read_text", return_value="MemAvailable: 131072 kB\n"):
+            with self.assertRaisesRegex(RuntimeError, "128 MiB available, 256 MiB required"):
+                bench.available_memory(bench.RUNNING_MEMORY_MIB)
+
     def test_cold_clients_unique_within_each_stage(self):
         pool = ipaddress.ip_network("127.64.0.0/16")
         async def run():
@@ -241,6 +250,36 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(len(set(seen[:4])), 4)
             self.assertEqual(seen[:4], seen[4:])
         asyncio.run(run())
+
+    def test_scout_excludes_https_completed_after_the_offer_window(self):
+        pool = ipaddress.ip_network("127.64.0.0/16")
+        endpoint = {"opened": {"1": 0}, "closed": {"1": 63}}
+        telemetry = {"since": 0, "samples": [[0, "normal"], [10, "normal"]], "idle": True}
+        history = {"sessions": [{"blocked": False, "peer_ip": str(pool[1]), "net_id": 1,
+                                 "started_at": 1, "ended_at": 63}], "next_before_id": None}
+        data = [{"ok": [0], "in_window": 0}, endpoint, endpoint, telemetry]
+        with patch.object(mesh, "api", return_value=lambda _: json.dumps(history)), \
+             patch.object(Path, "read_text", return_value=json.dumps(data)):
+            row = bench.summarize("api", pool, 1, 10, Path("trial"))
+        self.assertEqual(row["clients"], 1)
+        self.assertEqual(row["delivered_rate"], 0)
+
+    def test_warm_confirmation_requires_one_network_on_both_paths_for_the_timed_window(self):
+        pool = ipaddress.ip_network("127.64.0.0/16")
+        history = {"sessions": [{"peer_ip": str(pool[1]), "net_id": 1, "started_at": 1,
+                                 "ended_at": 180, "blocked": False}], "next_before_id": None}
+        telemetry = {"since": 0, "idle": True}
+        endpoint = {"opened": {"1": -2}, "closed": {"1": 180}}
+        warm = {"failed": 0, "min_window_rps": 1}
+        with patch.object(mesh, "api", return_value=lambda _: json.dumps(history)):
+            for opened, failed, expected in [(-1, 0, True), (2, 0, False), (-1, 1, False)]:
+                with self.subTest(opened=opened, failed=failed):
+                    load = {"ok": [0], "warm": dict(warm, failed=failed)}
+                    task = dict(endpoint, opened={"1": opened})
+                    with patch.object(Path, "read_text", return_value=json.dumps([load, endpoint, task, telemetry])):
+                        row = bench.summarize("api", pool, 1, 120, Path("trial"))
+                    self.assertTrue(row["drained"])
+                    self.assertEqual(row["complete"], expected)
 
     def test_shared_network_requires_both_teardowns_and_counts_only_once(self):
         pool = ipaddress.ip_network("127.64.0.0/16")

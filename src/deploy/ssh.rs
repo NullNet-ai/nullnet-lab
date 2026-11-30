@@ -56,6 +56,10 @@ const SSH_OPTS: &[&str] = &[
     "BatchMode=yes",
     "-o",
     "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=10",
+    "-o",
+    "ServerAliveCountMax=3",
 ];
 
 /// Runs `command` on `ip` as root over SSH (cloud-init pins `ciuser=root`

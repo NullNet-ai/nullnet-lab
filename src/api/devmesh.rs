@@ -309,13 +309,21 @@ struct Host {
     server: bool,
     proxy: bool,
     run_token: Option<String>,
+    benchmark: bool,
     dir: String,
     stack: String,
 }
 impl Host {
+    async fn stop_units(&self, token: &str) -> anyhow::Result<()> {
+        let command = format!("systemctl stop 'nnlab-op-{token}-*.service'");
+        ssh::exec(&self.ip.to_string(), self.key.path(), &command).await?;
+        Ok(())
+    }
+
     async fn stop_work(&self, token: &str) -> anyhow::Result<String> {
+        self.stop_units(token).await?;
         let command = format!(
-            "systemctl stop 'nnlab-op-{token}-*.service' && python3 {}/devmesh.py {} stop-fixtures {token}",
+            "python3 {}/devmesh.py {} stop-fixtures {token}",
             self.dir, self.stack
         );
         ssh::exec(&self.ip.to_string(), self.key.path(), &command).await
@@ -324,8 +332,13 @@ impl Host {
     async fn script(&self, command: String) -> anyhow::Result<String> {
         let command = if let Some(token) = &self.run_token {
             let unit = format!("nnlab-op-{token}-{}", Uuid::new_v4().simple());
+            let owner = if self.benchmark {
+                format!("--setenv=NNLAB_ROLE_UNIT={unit}.service ")
+            } else {
+                String::new()
+            };
             format!(
-                "systemd-run --quiet --wait --pipe --collect --unit={unit} --property=RuntimeMaxSec=345s {command}"
+                "systemd-run --quiet --wait --pipe --collect --unit={unit} {owner}--property=RuntimeMaxSec=345s {command}"
             )
         } else {
             command
@@ -375,7 +388,8 @@ async fn execute(
             ip,
             key: node_key(&db, &node).await?,
             server: node.runs_server,
-            run_token: (action == "run").then(|| token.clone()),
+            benchmark: action == "benchmark",
+            run_token: matches!(action, "run" | "benchmark").then(|| token.clone()),
             proxy: node.runs_proxy,
             dir: format!("/root/nullnet-lab-presets/{stack}"),
             stack: stack.clone(),
