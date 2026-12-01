@@ -62,19 +62,22 @@ const SSH_OPTS: &[&str] = &[
     "ServerAliveCountMax=3",
 ];
 
-/// Runs `command` on `ip` as root over SSH (cloud-init pins `ciuser=root`
-/// on every node, see `backend::proxmox::node::configure_clone`), returning
-/// stdout.
-pub(crate) async fn exec(ip: &str, key_path: &Path, command: &str) -> anyhow::Result<String> {
-    let output = Command::new("ssh")
-        .kill_on_drop(true)
+pub(crate) fn command(ip: &str, key_path: &Path, command: &str) -> Command {
+    let mut ssh = Command::new("ssh");
+    ssh.kill_on_drop(true)
         .args(SSH_OPTS)
         .arg("-i")
         .arg(key_path)
         .arg(format!("root@{ip}"))
-        .arg(command)
-        .output()
-        .await?;
+        .arg(command);
+    ssh
+}
+
+/// Runs `command` on `ip` as root over SSH (cloud-init pins `ciuser=root`
+/// on every node, see `backend::proxmox::node::configure_clone`), returning
+/// stdout.
+pub(crate) async fn exec(ip: &str, key_path: &Path, command: &str) -> anyhow::Result<String> {
+    let output = self::command(ip, key_path, command).output().await?;
     if !output.status.success() {
         anyhow::bail!(
             "ssh to {ip} ({command:?}) failed: {}",

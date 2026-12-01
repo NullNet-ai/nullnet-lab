@@ -1,3 +1,4 @@
+import { TopologyPreview } from './components/topologies/TopologyPreview'
 import { CiSettings } from './CiSettings'
 import { useState } from 'react'
 import { fetchJson } from './api/client'
@@ -81,10 +82,13 @@ export default function CiRunner() {
       </div>
     </section></>}
     {(failure || error) && <p role="alert" className="text-bad">{failure || error}</p>}
+    {ready && !settings && !data?.report.status && <TopologyPreview running={false} idle/>}
     {data?.report.status && <section className="space-y-2">
       <p className="font-mono text-sm text-slate-300">{data.report.git_ref} {data.report.commit_sha?.slice(0, 12)}</p>
       {data.report.status === 'running' && data.report.action !== 'benchmark' &&
         <p role="status">{data.report.lines.at(-1)}</p>}
+      {['run', 'benchmark'].includes(data.report.action) &&
+        <TopologyPreview key={data.report.run_id} graph={data.report.graph} running={!!running}/>}
       <MeshResults report={data.report}/>
     </section>}
   </main>

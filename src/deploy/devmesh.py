@@ -742,6 +742,20 @@ def main(action, args):
         print(json.dumps(replica_paths(*args)))
     elif action == "listeners":
         wait_for_listeners()
+    elif action == "watch-graph":
+        request = api()
+        while True:
+            graph = json.loads(request("graph/" + stack))
+            # Many benchmark networks share one visible path. Keep each poll
+            # proportional to the number of paths in the UI.
+            paths = Counter((edge.get("via_proxy") or edge["from"], edge["to"],
+                             "egress" if edge.get("egress") else
+                             "ingress" if edge.get("via_proxy") else "backend")
+                            for edge in graph["edges"])
+            print(json.dumps({"nodes": graph["nodes"], "proxies": graph.get("proxies", []),
+                              "edges": [{"from": a, "to": b, "kind": kind, "count": count}
+                                        for (a, b, kind), count in sorted(paths.items())]}), flush=True)
+            time.sleep(3)
     elif action == "ready":
         request = api()
         def ready():

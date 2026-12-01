@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import type { StackGraph } from './TopologyPreview'
 import trafficChecks from '../../trafficChecks.json'
 import { API, fetchJson } from '../../api/client'
 import type { Node, Topology } from '../../api/types'
@@ -13,7 +14,7 @@ type BenchmarkRow = {
   skipped?: Record<string, number>; failures?: Record<string, number>
   by_mode?: Record<string, { cycles: number; seconds: number }>
 }
-export type Report = { run_id?: string; git_ref?: string; commit_sha?: string; action: string; status: CheckState | 'stopping' | ''; checks: Partial<Record<string, CheckState>>; lines: string[]; results: BenchmarkRow[]; failures?: Record<string, string>; run_failure?: string; elapsed_ms?: number; check_order?: string[]; check_elapsed_ms?: Record<string, number> }
+export type Report = { graph?: StackGraph; run_id?: string; git_ref?: string; commit_sha?: string; action: string; status: CheckState | 'stopping' | ''; checks: Partial<Record<string, CheckState>>; lines: string[]; results: BenchmarkRow[]; failures?: Record<string, string>; run_failure?: string; elapsed_ms?: number; check_order?: string[]; check_elapsed_ms?: Record<string, number> }
 
 function duration(ms: number) {
   if (ms < 1000) return '<1s'

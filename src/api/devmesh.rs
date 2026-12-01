@@ -1,4 +1,5 @@
 mod benchmark;
+mod graph;
 mod ingress;
 mod restart;
 use std::collections::HashMap;
@@ -47,6 +48,8 @@ pub(crate) struct Report {
     check_elapsed_ms: HashMap<String, Timer>,
     failures: HashMap<String, String>,
     run_failure: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graph: Option<serde_json::Value>,
 }
 
 #[derive(Clone)]
@@ -429,6 +432,7 @@ async fn launch(
             check_elapsed_ms: HashMap::new(),
             failures: HashMap::new(),
             run_failure: None,
+            graph: None,
         },
     );
     let preset_run = ci.is_some();
@@ -710,10 +714,14 @@ async fn execute(
         jobs.line(id, proxy.call(&format!("endpoints {}", proxy.ip)).await?);
         return Ok(());
     }
+    let preview = graph::observe(server, jobs, id);
+    tokio::pin!(preview);
     if action == "benchmark" {
-        let outcome = stop
-            .during(benchmark::run(server, proxy, manager, worker, jobs, id))
-            .await;
+        let trial = benchmark::run(server, proxy, manager, worker, jobs, id);
+        let outcome = tokio::select! {
+            result = stop.during(trial) => result,
+            never = &mut preview => match never {},
+        };
         if stop.requested() {
             let (a, b) = tokio::join!(manager.stop_work(&token), worker.stop_work(&token));
             let restore = server.bench(&format!("restore {token}")).await;
@@ -750,12 +758,14 @@ async fn execute(
         ))
         .await
     };
-    let outcome = timeout_at(deadline - Duration::from_secs(RESTORE_SECONDS), work)
-        .await
-        .with_context(|| {
-            format!("Traffic checks exceeded {TRAFFIC_CHECK_SECONDS} seconds; restoring the mesh")
-        })
-        .and_then(|r| r);
+    let outcome = tokio::select! {
+        result = timeout_at(deadline - Duration::from_secs(RESTORE_SECONDS), work) => result,
+        never = &mut preview => match never {},
+    }
+    .with_context(|| {
+        format!("Traffic checks exceeded {TRAFFIC_CHECK_SECONDS} seconds; restoring the mesh")
+    })
+    .and_then(|r| r);
     let (a, b) = tokio::join!(manager.stop_work(&token), worker.stop_work(&token));
     let restore = server.bench(&format!("restore {token}")).await;
     let (m, w) = tokio::join!(
