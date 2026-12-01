@@ -9,6 +9,8 @@ const colors = { ingress: '#70b7ff', backend: '#81dbaa', egress: '#f5b878' }
 function Graph({ graph }: { graph: StackGraph }) {
   const marker = useId()
   const viewport = useRef<HTMLDivElement>(null)
+  const drag = useRef<{ id: number; originX: number; originY: number } | null>(null)
+  const [pan, setPan] = useState({ x: 0, y: 0 })
   const [zoom, setZoom] = useState(1)
   const clamp = (value: number) => Math.min(8, Math.max(0.5, value))
 
@@ -35,9 +37,23 @@ function Graph({ graph }: { graph: StackGraph }) {
   const { pos, waypoints } = layoutNodes(nodes, graph.edges)
   const { w, h } = svgDims(pos)
   return <div className="relative h-full">
-    <div ref={viewport} className="h-full overflow-auto rounded bg-slate-950">
+    <div ref={viewport} className="h-full touch-none cursor-grab select-none overflow-hidden rounded bg-slate-950 active:cursor-grabbing"
+      onPointerDown={event => {
+        if (!event.isPrimary || event.button !== 0 || drag.current) return
+        event.currentTarget.setPointerCapture(event.pointerId)
+        drag.current = { id: event.pointerId, originX: event.clientX - pan.x, originY: event.clientY - pan.y }
+      }}
+      onPointerMove={event => {
+        const start = drag.current
+        if (start?.id === event.pointerId) {
+          setPan({ x: event.clientX - start.originX, y: event.clientY - start.originY })
+        }
+      }}
+      onLostPointerCapture={event => {
+        if (drag.current?.id === event.pointerId) drag.current = null
+      }}>
       <svg role="img" aria-label="Live service and proxy connections" viewBox={`0 0 ${w + 60} ${h}`}
-        style={{ width: zoom * 100 + '%', height: zoom * 100 + '%' }}>
+        className="h-full w-full" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}>
         <defs>{Object.entries(colors).map(([kind, color]) =>
           <marker key={kind} id={marker + kind} viewBox="0 0 8 8" refX="8" refY="4" markerWidth="6" markerHeight="6" orient="auto">
             <path d="M0 0 L8 4 L0 8Z" fill={color}/></marker>)}</defs>
@@ -65,7 +81,7 @@ function Graph({ graph }: { graph: StackGraph }) {
     </div>
     <div className="absolute right-2 bottom-2 flex gap-1 rounded border border-slate-700 bg-slate-900 px-1 text-sm">
       <button className="px-2 py-1" aria-label="Zoom out" onClick={() => setZoom(clamp(zoom / 1.4))}>−</button>
-      <button className="px-2" aria-label="Fit graph" onClick={() => setZoom(1)}>Fit</button>
+      <button className="px-2" aria-label="Fit graph" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }) }}>Fit</button>
       <button className="px-2" aria-label="Zoom in" onClick={() => setZoom(clamp(zoom * 1.4))}>+</button>
     </div>
   </div>
