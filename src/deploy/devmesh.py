@@ -325,7 +325,7 @@ def snapshot(local, peer):
         if info.get("local") == local and info.get("remote") == peer:
             stats = dev["stats64"]
             vnis[str(info["id"])] = [dev["ifindex"], stats["tx"]["packets"], stats["rx"]["packets"]]
-        elif dev["ifname"].startswith("nng_") and info.get("vnifilter"):
+        elif dev["ifname"].startswith(("nng_", "nnp_g")) and info.get("vnifilter"):
             groups[dev["ifname"]] = dev["ifindex"]
     for dev in json.loads(cmd("bridge", "-j", "-s", "vni", "show")):
         index = groups.get(dev["ifname"])

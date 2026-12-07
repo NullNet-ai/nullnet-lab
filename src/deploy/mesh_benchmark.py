@@ -139,8 +139,10 @@ def route_ids(prefix):
     found = set()
     for row in routes:
         dst = row.get("dst", "")
-        if row.get("dev") == "nnp_app" and dst.startswith("10.") and "/" not in dst:
-            found.add((int(ipaddress.IPv4Address(dst)) - base) // 8)
+        if dst.startswith("10.") and "/" not in dst:
+            net = (int(ipaddress.IPv4Address(dst)) - base) // 8
+            if row.get("dev") in ("nnp_app", f"nnp_{net}c", f"nnp_{net}s"):
+                found.add(net)
     return found
 
 
@@ -423,7 +425,7 @@ def clean_kernel():
                for x in links):
             return False
         if any(g["vnis"] for g in json.loads(mesh.cmd("bridge", "-j", "vni", "show"))
-               if g["ifname"].startswith("nng_")):
+               if g["ifname"].startswith(("nng_", "nnp_g"))):
             return False
         names = mesh.cmd("docker", "ps", "-q", "--filter", f"label=com.docker.stack.namespace={mesh.stack}").splitlines()
         if not names:
