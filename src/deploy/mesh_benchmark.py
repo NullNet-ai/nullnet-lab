@@ -141,7 +141,7 @@ def route_ids(prefix):
         dst = row.get("dst", "")
         if dst.startswith("10.") and "/" not in dst:
             net = (int(ipaddress.IPv4Address(dst)) - base) // 8
-            if row.get("dev") in ("nnp_app", f"nnp_{net}c", f"nnp_{net}s"):
+            if row.get("dev") in ("nnp_app", f"nnp_{net}c", f"nnp_{net}s", f"macsec-{net}c", f"macsec-{net}s"):
                 found.add(net)
     return found
 
