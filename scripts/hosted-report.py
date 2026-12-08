@@ -21,7 +21,14 @@ def read_report():
 
 
 def sustained(report, mode):
-    return [row for row in report["results"] if row["phase"] == mode and row.get(MODES[mode])]
+    return [row for row in report["results"] if row["phase"] == mode and row.get(MODES[mode])
+            and (mode != "cold" or row.get("confirmed_cps", row.get("cps")) is not None)]
+
+
+def capacity(row, mode):
+    if mode == "warm":
+        return row["warm"]["min_window_rps"]
+    return row.get("confirmed_cps", row["cps"])
 
 
 def summary(report):
@@ -47,19 +54,27 @@ def summary(report):
         for mode in MODES:
             confirmed = sustained(report, mode)
             if confirmed:
-                best = max(confirmed, key=lambda r: r["rate"])
-                metric = (f"{best['warm']['min_window_rps']:.2f} HTTPS requests/s (5 s)"
-                          if mode == 'warm' else f"{best['cps']:.2f} network cycles/s (20 s)")
+                best = max(confirmed, key=lambda r: capacity(r, mode))
+                unit = "HTTPS requests/s (5 s)" if mode == "warm" else "network cycles/s (20 s)"
+                metric = f"{capacity(best, mode):.2f} {unit}"
                 lines.append(f"| {mode} | {best['rate']} requests/s | {metric} |")
             else:
                 lines.append(f"| {mode} | Unconfirmed | — |")
                 ok = False
-        lines += ["", "| Trial | Offered/s | Skipped | HTTPS errors | Drained |", "|---|---:|---:|---:|---|"]
+        lines += ["", "| Trial | Offered/s | Skipped | HTTPS errors | Over 1 s | Max HTTPS latency | Drained |", "|---|---:|---:|---:|---:|---:|---|"]
         for row in report['results']:
             paths = row['paths'].values()
             skips = sum(sum(p.get('skipped', {}).values()) for p in paths)
             errors = sum(sum(p.get('failures', {}).values()) for p in paths)
-            lines.append(f"| {row['phase']} | {row['rate']} | {skips} | {errors} | {row['drained']} |")
+            delays = [p.get("latency") for p in paths]
+            maximum = "—"
+            over = "—"
+            if delays and all(d is not None for d in delays):
+                over = str(sum(d["over_1s"] for d in delays))
+                measured = [d["max_ms"] for d in delays if d["max_ms"] is not None]
+                if measured:
+                    maximum = f"{max(measured):.2f} ms"
+            lines.append(f"| {row['phase']} | {row['rate']} | {skips} | {errors} | {over} | {maximum} | {row['drained']} |")
     lines += ["", "**PASS**" if ok else "**FAIL**"]
     if report.get("run_failure"):
         lines += ["", report["run_failure"]]

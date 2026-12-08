@@ -8,9 +8,11 @@ import { useIntervalWhen } from '../../hooks/useIntervalWhen'
 
 type CheckState = 'passed' | 'failed' | 'running' | 'stopped'
 type BenchmarkRow = {
-  paths: Record<string, BenchmarkRow>; phase: string; rate?: number; cps?: number; complete?: boolean; stable?: boolean; overflow_only?: boolean; assisted?: boolean; normal?: boolean
+  paths: Record<string, BenchmarkRow>; phase: string; rate?: number; cps?: number; confirmed_cps?: number | null; complete?: boolean; stable?: boolean; overflow_only?: boolean; assisted?: boolean; normal?: boolean
   warm?: { rps: number; min_window_rps: number }; modes?: string[]; drained: boolean; peak_queue?: number
-  reference_active_per_path?: number; min_active?: number
+  reference_active_per_path?: number; min_active?: number; macsec_networks_sampled?: number
+  latency?: { p95_ms: number | null; max_ms: number | null; over_1s: number }
+  lifecycle?: { end_s: number; opened: number; retired: number; live: number; mean_pending: number }[]
   skipped?: Record<string, number>; failures?: Record<string, number>
   by_mode?: Record<string, { cycles: number; seconds: number }>
 }
@@ -39,7 +41,7 @@ function BenchmarkResults({ report }: { report: Report }) {
   const forced = report.results.filter(r => r.phase === 'cold multiplexed' && r.overflow_only)
   const warm = report.results.filter(r => r.phase === 'warm' && r.complete)
   const cards = [
-    { label: 'Cold · normal', unit: 'cycles/s', values: cold.filter(r => r.normal).map(r => r.cps!) },
+    { label: 'Cold · normal', unit: 'cycles/s', values: cold.filter(r => r.normal && r.confirmed_cps !== null).map(r => r.confirmed_cps ?? r.cps!) },
     { label: 'Cold · multiplexed', unit: 'cycles/s', values: forced.map(r => r.cps!) },
     { label: 'Warm', unit: 'requests/s', values: warm.map(r => r.warm!.min_window_rps) },
   ]
@@ -56,11 +58,19 @@ function BenchmarkResults({ report }: { report: Report }) {
         <strong>{r.phase} · {r.rate} requests/s</strong> · {r.drained ? 'Drained' : 'Incomplete teardown'}
         {Object.entries(r.paths ?? {}).map(([name,p]) => <div key={name}>{name} · {p.modes?.join(', ')}
           {p.cps !== undefined && ' · ' + p.cps.toFixed(2) + ' cycles/s'}
+          {r.phase === 'cold' && name === 'Same-host' && p.macsec_networks_sampled !== undefined &&
+            ' · bidirectional MACsec verified on ' + p.macsec_networks_sampled + ' sampled networks'}
+          {p.latency && p.latency.max_ms !== null && ' · HTTPS p95 ' + p.latency.p95_ms + ' ms · max ' + p.latency.max_ms + ' ms · ' + p.latency.over_1s + ' over 1 s'}
           {p.warm && ' · ' + p.warm.rps.toFixed(2) + ' requests/s'}
           {r.phase === 'cold multiplexed' && p.min_active !== undefined &&
             ' · minimum active ' + p.min_active + ' (reference ' + r.reference_active_per_path + ')'}
           {p.peak_queue !== undefined && ' · peak queue ' + p.peak_queue}
           {Object.entries({...p.skipped, ...p.failures}).map(([key, n]) => <span key={key}> · {n} {key}</span>)}
+          {!!p.lifecycle?.length && <details><summary>Network lifecycle in 20-second windows</summary>
+            <table><thead><tr>{['Time', 'Opened', 'Retired', 'Live at end', 'Mean pending'].map(h => <th key={h} className="pr-3">{h}</th>)}</tr></thead>
+              <tbody>{p.lifecycle.map(w => <tr key={w.end_s}>{[w.end_s + ' s', w.opened, w.retired, w.live, w.mean_pending].map((v,i) =>
+                <td key={i} className="pr-3 tabular-nums">{v}</td>)}</tr>)}</tbody></table>
+          </details>}
         </div>)}
       </li>)}</ul>
     </details>}
