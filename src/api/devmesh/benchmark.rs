@@ -62,14 +62,12 @@ struct Benchmark<'a> {
     id: &'a str,
 }
 
-fn close(a: u32, b: u32) -> bool {
-    a.abs_diff(b) <= (a.max(b) / 5).max(1)
-}
-
 impl Benchmark<'_> {
     async fn stage(&self, rate: u32, duration: u32, kind: &str) -> anyhow::Result<Value> {
         let warm = kind == "warm";
-        let phase = if duration < 120 {
+        let phase = if kind == "controller recovery" {
+            kind.to_owned()
+        } else if duration < 120 {
             format!("{kind} scout")
         } else {
             kind.to_owned()
@@ -214,7 +212,7 @@ impl Benchmark<'_> {
         // Idle queues alone cannot recover the controller: it needs successful completions.
         self.jobs
             .line(self.id, "Restoring normal control with light HTTPS traffic");
-        self.stage(1, 35, "cold").await?;
+        self.stage(1, 35, "controller recovery").await?;
         ensure!(
             self.server.bench(&state).await? == true,
             "Ingress controller did not recover to normal"
@@ -222,36 +220,38 @@ impl Benchmark<'_> {
         Ok(())
     }
 
-    async fn cold(&self) -> anyhow::Result<()> {
-        const CAP: u32 = 256;
-        let scout = self.stage(CAP, 10, "cold").await?;
-        let guess = (scout["estimate"]
+    async fn measure(&self, kind: &str, cap: u32) -> anyhow::Result<()> {
+        let scout = self.stage(cap, 10, kind).await?;
+        let mut rate = scout["candidate_per_path"]
             .as_u64()
-            .context("missing scout estimate")? as u32)
-            .clamp(1, CAP);
-        let offered = (scout["delivered_rate"]
-            .as_f64()
-            .context("missing delivery rate")? as u32)
-            .clamp(1, CAP);
-        // Keep discovery to a single refinement. Every new offer costs at least one idle timeout.
-        let mut normal = guess;
-        if !close(guess, offered) {
-            let mid = guess.midpoint(offered);
-            if !close(mid, guess) && !close(mid, offered) {
-                let trial = self.stage(mid, 10, "cold").await?;
-                if trial["delivered"] == true && trial["modes"] == serde_json::json!(["normal"]) {
-                    normal = mid;
-                } else if trial["delivered"] != true {
-                    normal = (trial["delivered_rate"].as_f64().unwrap_or(1.0) as u32).clamp(1, mid);
-                }
+            .context("Missing per-path scout rate")? as u32;
+        for attempt in 0..2 {
+            if kind == "cold" {
+                self.dedicated_baseline().await?;
+            }
+            let row = self.stage(rate, 120, kind).await?;
+            let confirmed = match kind {
+                "cold" => row["confirmed_cps"].is_number(),
+                "cold multiplexed" => row["overflow_only"] == true,
+                _ => row["complete"] == true,
+            };
+            if confirmed {
+                return Ok(());
+            }
+            if attempt == 0
+                && let Some(retry) = row["retry_per_path"].as_u64()
+            {
+                rate = retry as u32;
+                self.jobs
+                    .line(self.id, format!("{kind} · retrying at {rate}/s per path"));
+            } else {
+                break;
             }
         }
-        self.dedicated_baseline().await?;
-        let trial = self.stage(normal, 120, "cold").await?;
-        if trial["confirmed_cps"].is_null() && normal > 1 {
-            self.dedicated_baseline().await?;
-            self.stage((normal / 2).max(1), 120, "cold").await?;
-        }
+        self.jobs.line(
+            self.id,
+            format!("{kind} · no confirmed sustained throughput"),
+        );
         Ok(())
     }
 
@@ -264,38 +264,11 @@ impl Benchmark<'_> {
             .context("Missing benchmark operation ID")?;
         let trial = async {
             self.server.bench(&format!("limit {token}")).await?;
-            let scout = self.stage(256, 10, "cold multiplexed").await?;
-            let rate = (scout["delivered_rate"]
-                .as_f64()
-                .context("Missing multiplexed scout rate")? as u32)
-                .clamp(1, 256);
-            let result = self.stage(rate, 120, "cold multiplexed").await?;
-            if result["overflow_only"] != true && rate > 1 {
-                self.stage((rate / 2).max(1), 120, "cold multiplexed")
-                    .await?;
-            }
-            Ok(())
+            self.measure("cold multiplexed", 256).await
         }
         .await;
         self.server.bench(&format!("restore {token}")).await?;
         trial
-    }
-
-    async fn warm(&self) -> anyhow::Result<()> {
-        // Each concurrency trial primes one new network, measures it, then drains it.
-        let scout = self.stage(512, 10, "warm").await?;
-        let slower = ["Same-host", "Cross-host"]
-            .into_iter()
-            .filter_map(|path| scout["paths"][path]["warm"]["rps"].as_f64())
-            .reduce(f64::min)
-            .context("Missing warm results")?;
-        let rate = (slower as u32).clamp(1, 512);
-        let result = self.stage(rate, 120, "warm").await?;
-        if result["complete"] != true {
-            let fallback = self.stage((rate * 3 / 4).max(1), 120, "warm").await?;
-            ensure!(fallback["complete"] == true, "No confirmed warm throughput");
-        }
-        Ok(())
     }
 }
 
@@ -327,8 +300,8 @@ pub(super) async fn run(
         jobs,
         id,
     };
-    benchmark.cold().await?;
+    benchmark.measure("cold", 256).await?;
     benchmark.multiplexed().await?;
-    benchmark.warm().await?;
+    benchmark.measure("warm", 512).await?;
     Ok(())
 }

@@ -30,9 +30,8 @@ def tasks():
 
 def direct_pairs(lib, fd, key_size, value_size, capacity):
     # OutKey and Rule in Nullnet shared/policy.rs (native C layout).
-    if key_size != 8 or value_size != 56:
+    if key_size != 8 or value_size != 64:
         raise RuntimeError("Unsupported POLICY_OUT map layout")
-    rows = collections.defaultdict(set)
     encrypted = collections.defaultdict(set)
     prev = None
     for _ in range(capacity + 1):
@@ -43,11 +42,9 @@ def direct_pairs(lib, fd, key_size, value_size, capacity):
             break
         value = ctypes.create_string_buffer(value_size)
         if lib.bpf_map_lookup_elem(fd, key, value) == 0:
-            _, net, own, peer, local, remote, transport, _, output, enabled = struct.unpack_from("=Q9I", value)
-            interface, destination = struct.unpack_from("=II", key)
-            if enabled and local == remote and transport == 0 and output and output != interface:
-                rows[net].add((interface, output))
-            elif enabled and local == remote and transport and output and destination == peer:
+            _, net, own, peer, local, remote, transport, _, _, output, _, _, enabled = struct.unpack_from("=Q12I", value)
+            _, destination = struct.unpack_from("=II", key)
+            if enabled and local == remote and transport and output and destination == peer:
                 side = "c" if own > peer else "s"
                 try:
                     device = socket.if_indextoname(transport)
@@ -60,7 +57,7 @@ def direct_pairs(lib, fd, key_size, value_size, capacity):
         prev = key
     else:
         raise RuntimeError("POLICY_OUT changed during the ingress snapshot")
-    return {net for group in (rows, encrypted) for net, pairs in group.items()
+    return {net for net, pairs in encrypted.items()
             if any(a != b and (b, a) in pairs for a, b in pairs)}
 
 

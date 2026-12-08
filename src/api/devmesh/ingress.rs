@@ -97,8 +97,8 @@ async fn trials(
         let forced = async {
         server.bench(&format!("limit {token}")).await?;
         let mark: [u64; 2] = serde_json::from_str(&server.restart_check("watermark").await?)?;
-        let m = format!("snapshot {} {}", proxy.ip, other.ip);
-        let w = format!("snapshot {} {}", other.ip, proxy.ip);
+        let m = format!("multiplexed-snapshot {} {}", proxy.ip, other.ip);
+        let w = format!("multiplexed-snapshot {} {}", other.ip, proxy.ip);
         let (mb, wb) = tokio::try_join!(proxy.call(&m), other.call(&w))?;
         let delivered = load(proxy, other, near, far, 0, 2, 4).await?;
         ensure!(
@@ -119,7 +119,7 @@ async fn trials(
         let ids: [Vec<u32>; 2] = serde_json::from_value(networks)?;
         let direct: Vec<u32> = serde_json::from_str(&direct)?;
         ensure!(ids[0].iter().all(|net| direct.contains(net)), "Missing bidirectional same-host policy redirects for {ids:?}");
-        server.write("multiplexed-cross-ids.json", &serde_json::to_string(&ids[1])?).await?;
+        server.write("multiplexed-ids.json", &serde_json::to_string(&ids)?).await?;
         server.call(&format!("verify-multiplexed {} {}", proxy.ip, other.ip)).await?;
         Ok(())
     }

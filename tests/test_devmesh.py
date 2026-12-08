@@ -212,6 +212,21 @@ class DevelopmentMeshTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 mesh.encrypted_transport(mgr, worker)
 
+    def test_multiplexed_esp_is_specific_to_vni_scope_and_direction(self):
+        hosts = ("192.0.2.1", "192.0.2.2")
+        for scope, addresses in [("inner_esp", ("100.64.0.7", "100.96.0.7")), ("esp", hosts)]:
+            keys = [f"src {addresses[0]} dst {addresses[1]} 0x4e40000e",
+                    f"src {addresses[1]} dst {addresses[0]} 0x4e40000f"]
+            samples = {h: [{"esp": {}, "inner_esp": {}}, {"esp": {}, "inner_esp": {}}] for h in hosts}
+            for before, after in samples.values():
+                after[scope].update(dict.fromkeys(keys, 5))
+            mesh.verify_edge_esp(7, samples, *hosts)
+            with self.assertRaises(RuntimeError):
+                mesh.verify_edge_esp(8, samples, *hosts)
+            samples[hosts[1]][0][scope][keys[0]] = 5
+            with self.assertRaises(RuntimeError):
+                mesh.verify_edge_esp(7, samples, *hosts)
+
     def test_verifier_requires_actual_child_status_and_trace(self):
         leaf = {"service": mesh.domain("audit"), "trace": "r", "dependencies": {}}
         ledger = {"service": mesh.domain("ledger"), "trace": "r", "dependencies": {
@@ -367,6 +382,21 @@ class BenchmarkTests(unittest.TestCase):
             samples[t][2] = 4
         windows = bench.lifecycle_windows(starts, list(range(60, 180)), samples, 120)
         self.assertFalse(bench.bounded_lifecycle(windows, 3, 1))
+
+    def test_scout_and_retry_use_the_slower_path(self):
+        def scout(delivered):
+            return dict(drained=True, delivered=True, delivered_rate=delivered)
+        paths = {"Same-host": scout(39), "Cross-host": scout(21.9)}
+        self.assertEqual(bench.combine(paths, 40, 10, False)["candidate_per_path"], 21)
+        def path(opens, retires):
+            return {"lifecycle": [dict(opened=o*20, retired=r*20) for o,r in zip(opens, retires)]}
+        paths = {"Same-host": path([40]*3, [40]*3), "Cross-host": path([40]*3, [2,20,30])}
+        self.assertEqual(bench.retry_rate(paths, 40, False), 18)
+        paths["Cross-host"]["lifecycle"].pop()
+        self.assertIsNone(bench.retry_rate(paths, 40, False))
+        warm = {k: {"warm": {"min_window_rps": r}} for k,r in zip(paths, [70,30])}
+        self.assertEqual(bench.retry_rate(warm, 40, True), 27)
+        self.assertIsNone(bench.retry_rate(warm, 1, True))
 
     def test_combined_rate_uses_concurrent_windows_and_both_paths(self):
         common = {"complete": True, "stable": True, "assisted": False, "overflow_only": False, "min_active": 300, "normal": True,

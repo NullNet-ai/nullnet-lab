@@ -306,20 +306,8 @@ def summarize(service, pool, rate, duration, path):
     retired = set(proxy["closed"]) & set(task["closed"])
     drained = not unclosed and all_ids <= retired and telemetry["idle"]
     if duration < 120 and "warm" not in load_data:
-        # Seed from achieved throughput while arrivals were still being offered.
-        times = sorted(begin for begin, _ in cycles.values() if begin < duration)
-        peak = len(times) / duration
-        samples = telemetry["samples"]
-        normal_time = normal_opens = 0
-        for left, right in zip(samples, samples[1:]):
-            a, b = max(0, left[0]), min(duration, right[0])
-            if b > a and left[1] == right[1] == "normal":
-                normal_time += b-a
-                normal_opens += bisect.bisect_right(times,b) - bisect.bisect_right(times,a)
-        if normal_time >= 1 and normal_opens:
-            peak = normal_opens / normal_time
         return {"scout": True, "skipped": load_data.get("skipped", {}), "failures": load_data.get("failures", {}), "rate": rate, "clients": len(ok), "cycles": len(cycles),
-                "estimate": max(1, int(peak)), "delivered_rate": load_data["in_window"]/duration,
+                "delivered_rate": load_data["in_window"]/duration,
                 "delivered": len(ok) == rate*duration and len(rows) == len(ok), "drained": drained, "modes": sorted(
                     {s[1] for s in telemetry["samples"] if 0 <= s[0] < duration})}
     if "warm" in load_data:
@@ -391,13 +379,28 @@ def summarize(service, pool, rate, duration, path):
             "stable": stable, "normal": stable and len(ids) == len(ok) and modes == ["normal"] and all(s[4] == 0 for s in samples if 0 <= s[0] <= duration), "errors": load_data["errors"]}
 
 
+def retry_rate(paths, offered, warm):
+    if offered <= 1:
+        return None
+    rates = []
+    for path in paths.values():
+        if warm:
+            rates.append(path["warm"]["min_window_rps"])
+        else:
+            windows = path.get("lifecycle", [])
+            if len(windows) != 3:
+                return None
+            # The middle window rate discounts a single burst or stall.
+            rates.append(sorted(min(w["opened"], w["retired"]) / 20 for w in windows)[1])
+    return max(1, int(0.9 * min(offered, *rates)))
+
+
 def combine(paths, rate, duration, warm):
     left, right = paths.values()
     row = {"paths": paths, "rate": 2*rate, "drained": all(p["drained"] for p in paths.values()),
            "modes": sorted(set(left.get("modes", [])) | set(right.get("modes", [])))}
     if not warm and duration < 120:
-        row.update(estimate=min(p["estimate"] for p in paths.values()),
-                   delivered_rate=min(p["delivered_rate"] for p in paths.values()),
+        row.update(delivered_rate=min(p["delivered_rate"] for p in paths.values()),
                    delivered=all(p["delivered"] for p in paths.values()))
     else:
         row["complete"] = all(p["complete"] for p in paths.values())
@@ -415,6 +418,11 @@ def combine(paths, rate, duration, warm):
             # Rate × idle timeout is a reference occupancy for evenly paced cold traffic.
             row["reference_active_per_path"] = row["cps"] * COLD_LEAD / 2
             row["overflow_only"] &= row["cps"] > 0
+    if duration < 120:
+        achieved = min(p["warm"]["rps"] if warm else p["delivered_rate"] for p in paths.values())
+        row["candidate_per_path"] = max(1, min(rate, int(achieved)))
+    else:
+        row["retry_per_path"] = retry_rate(paths, rate, warm)
     return row
 
 
@@ -470,7 +478,7 @@ def clean_kernel():
                for mark in mesh.re.findall(r"mark (0x[0-9a-fA-F]+)", policies)):
             return False
         links = json.loads(mesh.cmd("ip", "-j", "link", "show"))
-        if any(mesh.re.fullmatch(r"(?:macsec-\d+[cs]|br_\d+_[cs]|veth-\d+-[cs]|nnv_\d+_[cs])", x["ifname"])
+        if any(mesh.re.fullmatch(r"(?:macsec-\d+[cs]|br_\d+_[cs]|veth-\d+-[cs]|nnv_\d+_[cs]|nnp_(?:t[0-9a-f]+|m[0-9a-f]+[cs]|w\d+[cs]|(?:plain|esp)\d+))", x["ifname"])
                for x in links):
             return False
         if any(g["vnis"] for g in json.loads(mesh.cmd("bridge", "-j", "vni", "show"))
@@ -490,7 +498,7 @@ def clean_kernel():
 
 
 def service_limits(text, limits, field="max_networks"):
-    """Edit only the two maximums in a server-exported TOML document."""
+    """Edit only the selected limits in a server-exported TOML document."""
     parts = mesh.re.split(r"(?m)(?=^\[\[services\]\]\s*$)", text)
     for i, block in enumerate(parts):
         match = mesh.re.search(r'(?m)^name = "([^"]+)"$', block)
@@ -518,10 +526,10 @@ def policy_lease(action, token):
         request = mesh.api()
         url = f"service-config/{mesh.stack}"
         config = request(url + "/export").decode()
-        if action == "limit":
+        if action in ("limit", "limit-all"):
             if lease.exists():
                 raise RuntimeError("An earlier mesh benchmark still owns the service limits")
-            names = {mesh.domain(n) for n in ("api","web")}
+            names = {mesh.domain(n) for n in (mesh.ENTRIES if action == "limit-all" else ("api", "web"))}
             original = {s["name"]: s.get("max_networks") for s in tomllib.loads(config)["services"] if s["name"] in names}
             forced = service_limits(config, dict.fromkeys(names, 0))
             # Schedule recovery before changing the policy, including controller disconnects.
@@ -668,7 +676,7 @@ def main():
         return check_modes(action, args[3:], float(args[0]), float(args[1]), int(args[2]))
     if action in ("check-groups", "check-dedicated"):
         return check_modes(action, args)
-    if action in ("limit", "restore"):
+    if action in ("limit", "limit-all", "restore"):
         return policy_lease(action, args[0])
     if action == "closed-networks":
         return closed_networks(int(args[0]))

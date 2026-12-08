@@ -783,6 +783,22 @@ async fn execute(
     outcome
 }
 
+async fn warm_shared_attachments(
+    server: &Host,
+    proxy: &Host,
+    manager: &Host,
+    worker: &Host,
+    token: &str,
+) -> anyhow::Result<()> {
+    server.bench(&format!("limit-all {token}")).await?;
+    let m = format!("baseline-ingress {} {} {token}", proxy.ip, manager.ip);
+    let w = format!("baseline-ingress {} {} {token}", proxy.ip, worker.ip);
+    let warmup = tokio::try_join!(manager.call(&m), worker.call(&w));
+    server.bench(&format!("restore {token}")).await?;
+    warmup?;
+    benchmark::clean(server, manager, worker).await
+}
+
 async fn traffic_checks(
     server: &Host,
     proxy: &Host,
@@ -804,10 +820,7 @@ async fn traffic_checks(
     }
     let (m, w) = tokio::try_join!(capture_baseline(manager), capture_baseline(worker))?;
     if !(m && w) {
-        let m = format!("baseline-ingress {} {} {token}", proxy.ip, manager.ip);
-        let w = format!("baseline-ingress {} {} {token}", proxy.ip, worker.ip);
-        tokio::try_join!(manager.call(&m), worker.call(&w))?;
-        benchmark::clean(server, manager, worker).await?;
+        warm_shared_attachments(server, proxy, manager, worker, token).await?;
         let (m, w) = tokio::try_join!(capture_baseline(manager), capture_baseline(worker))?;
         ensure!(
             m && w,
@@ -1030,6 +1043,7 @@ async fn traffic_checks(
         );
         jobs.check(id, &format!("closed_{direction}"), "passed");
     }
+    warm_shared_attachments(server, proxy, manager, worker, token).await?;
     tokio::try_join!(
         manager.restart_check("verify"),
         worker.restart_check("verify")

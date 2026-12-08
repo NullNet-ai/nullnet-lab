@@ -47,7 +47,7 @@ function BenchmarkResults({ report }: { report: Report }) {
   ]
   return <div className="space-y-2">
     {report.status === 'running' && <p role="status" className="text-xs text-slate-400">{report.lines.at(-1)}</p>}
-    <p className="text-xs text-slate-400">Combined ingress · 50% same-host / 50% cross-host</p>
+    <p className="text-xs text-slate-400">Confirmed sustained throughput · 50% same-host / 50% cross-host</p>
     <dl className="grid gap-2 sm:grid-cols-3">{cards.map(({label, unit, values}) =>
       <div key={label} className="rounded border border-slate-800 p-2"><dt>{label}</dt>
         <dd>{values.length ? Math.max(...values).toFixed(2) + ' ' + unit :
@@ -55,13 +55,13 @@ function BenchmarkResults({ report }: { report: Report }) {
     )}</dl>
     {!!report.results.length && <details className="text-xs"><summary>Trials ({report.results.length})</summary>
       <ul>{report.results.map((r,i) => <li key={i} className="py-1">
-        <strong>{r.phase} · {r.rate} requests/s</strong> · {r.drained ? 'Drained' : 'Incomplete teardown'}
+        <strong>{r.phase} · {r.rate} requests/s ({(r.rate ?? 0) / 2}/path)</strong> · {r.drained ? 'Drained' : 'Incomplete teardown'}
         {Object.entries(r.paths ?? {}).map(([name,p]) => <div key={name}>{name} · {p.modes?.join(', ')}
           {p.cps !== undefined && ' · ' + p.cps.toFixed(2) + ' cycles/s'}
           {r.phase === 'cold' && name === 'Same-host' && p.macsec_networks_sampled !== undefined &&
             ' · bidirectional MACsec verified on ' + p.macsec_networks_sampled + ' sampled networks'}
           {p.latency && p.latency.max_ms !== null && ' · HTTPS p95 ' + p.latency.p95_ms + ' ms · max ' + p.latency.max_ms + ' ms · ' + p.latency.over_1s + ' over 1 s'}
-          {p.warm && ' · ' + p.warm.rps.toFixed(2) + ' requests/s'}
+          {p.warm && ' · ' + p.warm.min_window_rps.toFixed(2) + ' requests/s (slowest window)'}
           {r.phase === 'cold multiplexed' && p.min_active !== undefined &&
             ' · minimum active ' + p.min_active + ' (reference ' + r.reference_active_per_path + ')'}
           {p.peak_queue !== undefined && ' · peak queue ' + p.peak_queue}

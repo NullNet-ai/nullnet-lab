@@ -5,6 +5,7 @@ import concurrent.futures
 import hashlib
 import http.cookiejar
 import http.server
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -291,18 +292,49 @@ def sink(run, *ingress_target):
         cmd("ip", "addr", "del", SINK + "/32", "dev", "lo")
 
 
-def esp_counters(local, peer):
+def esp_counters(local=None, peer=None, prefix=()):
     # Only return counters. XFRM state also contains key material.
-    text = cmd("ip", "-s", "xfrm", "state", "list", "nokeys")
+    text = cmd(*prefix, "ip", "-s", "xfrm", "state", "list", "nokeys")
     counters = {}
     for entry in re.split(r"(?m)(?=^src )", text):
         header = re.match(r"src (\S+) dst (\S+)", entry)
         spi = re.search(r"proto esp spi (0x[0-9a-fA-F]+)", entry)
         count = re.search(r"lifetime current:\s*\d+\(bytes\),\s*(\d+)\(packets\)", entry)
-        if header and set(header.groups()) == {local, peer} and "rfc4106(gcm(aes))" in entry and spi and count:
+        if header and (local is None or set(header.groups()) == {local, peer}) and "rfc4106(gcm(aes))" in entry and spi and count:
             # Nullnet's native XFRM SPI prefix covers dedicated and grouped transports.
             if int(spi[1], 16) >> 23 == 0x4e000000 >> 23:
                 counters[header[0] + " " + spi[1]] = int(count[1])
+    return counters
+
+
+def inner_esp_counters():
+    # The agent holds an fd for each anonymous crypto namespace. Match the cipher
+    # veth to its host peer before examining ESP counters in that namespace.
+    peers = {int(p.read_text()) for p in Path("/sys/class/net").glob("nnp_esp[0-9]*/ifindex")}
+    if not peers:
+        return {}
+    pid = cmd("systemctl", "show", "nullnet-client", "-p", "MainPID", "--value")
+    seen = {os.readlink("/proc/self/ns/net")}
+    counters = {}
+    for entry in (Path("/proc") / pid / "fd").iterdir():
+        try:
+            ns = os.readlink(entry)
+            if not ns.startswith("net:[") or ns in seen:
+                continue
+            fd = os.open(entry, os.O_RDONLY)
+        except FileNotFoundError:
+            continue
+        try:
+            path = f"/proc/{os.getpid()}/fd/{fd}"
+            if os.readlink(path) != ns:
+                continue
+            seen.add(ns)
+            prefix = ["nsenter", "--net=" + path]
+            links = json.loads(cmd(*prefix, "ip", "-j", "link", "show", "type", "veth"))
+            if any(link["ifname"] == "cipher" and link.get("link_index") in peers for link in links):
+                counters.update(esp_counters(prefix=prefix))
+        finally:
+            os.close(fd)
     return counters
 
 
@@ -340,6 +372,27 @@ def snapshot(local, peer):
             stats = vni["stats"]
             vnis[str(vni["vni"])] = [index, stats["tx_pkts"], stats["rx_pkts"]]
     return {"macsec": links, "vxlan": vnis, "esp": esp_counters(local, peer)}
+
+
+def multiplexed_snapshot(local, peer):
+    sample = snapshot(local, peer)
+    sample["inner_esp"] = inner_esp_counters()
+    return sample
+
+
+def verify_edge_esp(net, samples, proxy, other):
+    vni = int(net)
+    server = str(ipaddress.IPv4Address(0x64400000 | vni))
+    client = str(ipaddress.IPv4Address(0x64600000 | vni))
+    base = 0x4e400000 | (vni << 1)
+    for scope, source, target in (("inner_esp", client, server), ("esp", proxy, other)):
+        forward = int(ipaddress.IPv4Address(source) > ipaddress.IPv4Address(target))
+        keys = [f"src {source} dst {target} {base | forward:#010x}",
+                f"src {target} dst {source} {base | (1-forward):#010x}"]
+        if all(after[scope].get(key, 0) > before[scope].get(key, 0)
+               for before, after in (samples[proxy], samples[other]) for key in keys):
+            return
+    raise RuntimeError(f"No matching bidirectional AES-GCM ESP counter growth for multiplexed VNI {net}")
 
 
 def advancing_links(before, after):
@@ -796,6 +849,8 @@ def main(action, args):
             raise RuntimeError(f"No local {service} task for the held egress probe")
         for container in candidates:
             hold_egress(container, run)
+    elif action == "multiplexed-snapshot":
+        print(json.dumps(multiplexed_snapshot(*args)))
     elif action == "snapshot":
         print(json.dumps(snapshot(*args)))
     elif action == "establish-backends":
@@ -804,8 +859,14 @@ def main(action, args):
         cold_egress(*args)
     elif action == "verify-multiplexed":
         samples = json.loads((root / "multiplexed-samples.json").read_text())
-        ids = set(map(str, json.loads((root / "multiplexed-cross-ids.json").read_text())))
-        encrypted_transport(*args, samples=samples)
+        local, cross = json.loads((root / "multiplexed-ids.json").read_text())
+        local_ids, ids = set(map(str, local)), set(map(str, cross))
+        before, after = samples[args[0]]
+        missing = local_ids - macsec_pairs(advancing_links(before["macsec"], after["macsec"]))
+        if missing:
+            raise RuntimeError(f"Missing bidirectional MACsec traffic on multiplexed edges: {sorted(missing)}")
+        for net in ids:
+            verify_edge_esp(net, samples, *args)
         for host in args:
             before, after = samples[host]
             missing = ids - advancing_links(before["vxlan"], after["vxlan"])

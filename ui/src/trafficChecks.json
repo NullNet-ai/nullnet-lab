@@ -4,7 +4,7 @@
   ["adaptive", "Adaptive recovery", "Multiplexing → recovery → normal"],
   ["restart_manager", "Manager client restart", "Cleanup & traffic replay"],
   ["restart_proxy", "Proxy restart", "Cleanup & traffic replay"],
-  ["multiplexed", "Multiplexed ingress", "Both placements · HTTPS & retirement"],
+  ["multiplexed", "Multiplexed ingress", "Both placements · HTTPS, per-edge encryption & retirement"],
   ["restart_server", "Server restart", "Cleanup & traffic replay"],
   ["restart_worker", "Worker client restart", "Cleanup & traffic replay"],
   ["restart_deploy", "Deployment restart", "Unit order · full traffic replay & cleanup"],

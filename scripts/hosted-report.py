@@ -50,16 +50,17 @@ def summary(report):
             ok &= state == "passed"
     else:
         lines += ["Aggregate across both paths, with an equal offered rate per path.", "",
-                  "| Regime | Confirmed offered load | Slowest sustained window |", "|---|---:|---:|"]
+                  "| Regime | Confirmed offered load | Combined sustained | Same-host sustained | Cross-host sustained |", "|---|---:|---:|---:|---:|"]
         for mode in MODES:
             confirmed = sustained(report, mode)
             if confirmed:
                 best = max(confirmed, key=lambda r: capacity(r, mode))
                 unit = "HTTPS requests/s (5 s)" if mode == "warm" else "network cycles/s (20 s)"
                 metric = f"{capacity(best, mode):.2f} {unit}"
-                lines.append(f"| {mode} | {best['rate']} requests/s | {metric} |")
+                path_rates = [capacity(best["paths"][name], mode) for name in ("Same-host", "Cross-host")]
+                lines.append(f"| {mode} | {best['rate']} requests/s ({best['rate']//2}/path) | {metric} | {path_rates[0]:.2f} | {path_rates[1]:.2f} |")
             else:
-                lines.append(f"| {mode} | Unconfirmed | — |")
+                lines.append(f"| {mode} | Unconfirmed | — | — | — |")
                 ok = False
         lines += ["", "| Trial | Offered/s | Skipped | HTTPS errors | Over 1 s | Max HTTPS latency | Drained |", "|---|---:|---:|---:|---:|---:|---|"]
         for row in report['results']:
