@@ -290,7 +290,7 @@ class BenchmarkTests(unittest.TestCase):
         response = {"sessions": [
             {"peer_ip": str(pool[i+1]), "net_id": 42, "started_at": 101, "ended_at": 399, "blocked": False}
             for i in range(120)], "next_before_id": None}
-        load = {"ok": list(range(120)), "errors": [], "missed": 0}
+        load = {"ok": list(range(120)), "errors": [], "missed": 0, "latency": bench.cold_latency([0.1] * 120)}
         side = {"opened": {"42": 0.1}, "closed": {"42": 299}}
         with tempfile.TemporaryDirectory() as directory, patch.object(mesh, "api", return_value=lambda _: json.dumps(response)):
             path = Path(directory) / "samples.json"
@@ -299,6 +299,13 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual((row["clients"], row["cycles"], row["window_cycles"]), (120, 1, 0))
             self.assertTrue(row["drained"])
             self.assertTrue(row["assisted"])
+            load["latency"] = bench.cold_latency([0.1] * 119 + [1.00001])
+            path.write_text(json.dumps([load, side, side, observed]))
+            delayed = bench.summarize("api", pool, 1, 120, path)
+            self.assertTrue(delayed["bounded_inventory"])
+            self.assertFalse(delayed["stable"])
+            self.assertEqual(delayed["latency"]["over_1s"], 1)
+            load["latency"] = bench.cold_latency([1.0] * 120)
             observed["normal_in_window"] = True
             path.write_text(json.dumps([load, side, side, observed]))
             self.assertFalse(bench.summarize("api", pool, 1, 120, path)["assisted"])
@@ -311,7 +318,7 @@ class BenchmarkTests(unittest.TestCase):
     def test_only_cycles_completed_in_the_second_minute_count(self):
         pool = ipaddress.ip_network("127.64.0.0/16")
         ids = ["1", "2", "3", "4", "5"]
-        side = {"opened": dict.fromkeys(ids, 1), "closed": dict(zip(ids, [59, 61, 85, 120, 121]))}
+        side = {"encrypted": ["1", "3", "99"], "opened": dict.fromkeys(ids, 1), "closed": dict(zip(ids, [59, 61, 85, 120, 121]))}
         load = {"ok": list(range(5)), "errors": [], "missed": 0}
         samples = [[s, "normal", 0, 0, 0, 1] for s in range(122)]
         telemetry = {"since": 0, "samples": samples, "transitions": [], "normal_in_window": True, "idle": True}
@@ -322,7 +329,44 @@ class BenchmarkTests(unittest.TestCase):
             path.write_text(json.dumps([load, side, side, telemetry]))
             row = bench.summarize("api", pool, 1, 120, path)
         self.assertEqual((row["seconds"], row["cycles"], row["window_cycles"]), (60, 5, 3))
+        self.assertEqual(row["macsec_networks_sampled"], 2)
         self.assertEqual(row["windows"], [0.05, 0.05, 0.05])
+
+    def test_normal_control_needs_one_network_and_timely_https_per_client(self):
+        pool = ipaddress.ip_network("127.64.0.0/16")
+        samples = [[s, "normal", 0, 0, 0, 1] for s in range(121)]
+        health = {"since": 0, "samples": samples, "transitions": [], "normal_in_window": True, "idle": True}
+        rows = [{"peer_ip": str(pool[i+1]), "net_id": i, "started_at": i, "ended_at": i+60,
+                 "blocked": False} for i in range(120)]
+        side = {"opened": {str(i): i + 0.1 for i in range(120)},
+                "closed": {str(i): i + 60.1 for i in range(120)}}
+        load = {"ok": list(range(120)), "errors": [], "missed": 0,
+                "latency": bench.cold_latency([1.0] * 120)}
+        def summarize():
+            data = [load, side, side, health]
+            with patch.object(Path, "read_text", return_value=json.dumps(data)):
+                return bench.summarize("api", pool, 1, 120, Path("trial"))
+        with patch.object(mesh, "api", return_value=lambda _: json.dumps({"sessions": rows, "next_before_id": None})):
+            self.assertTrue(summarize()["normal"])
+            rows[-1]["net_id"] = 118
+            self.assertFalse(summarize()["normal"])
+            rows[-1]["net_id"] = 119
+            load["latency"] = bench.cold_latency([0.1] * 119 + [1.01])
+            self.assertFalse(summarize()["normal"])
+
+    def test_sustained_lifecycle_rejects_growth_even_with_a_final_drain(self):
+        starts = list(range(120))
+        samples = [[t, "normal", 0, 0] for t in range(121)]
+        for ends, bounded in [(list(range(60, 180)), True),
+                              ([60 + t + t // 8 for t in starts], False)]:
+            windows = bench.lifecycle_windows(starts, ends, samples, 120)
+            self.assertEqual(len(windows), 3)
+            self.assertEqual(windows[0]["opened"], 20)
+            self.assertEqual(bench.bounded_lifecycle(windows, 3, 1), bounded)
+        for t in range(80, 120):
+            samples[t][2] = 4
+        windows = bench.lifecycle_windows(starts, list(range(60, 180)), samples, 120)
+        self.assertFalse(bench.bounded_lifecycle(windows, 3, 1))
 
     def test_combined_rate_uses_concurrent_windows_and_both_paths(self):
         common = {"complete": True, "stable": True, "assisted": False, "overflow_only": False, "min_active": 300, "normal": True,

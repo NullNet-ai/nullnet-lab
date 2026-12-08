@@ -306,7 +306,7 @@ def esp_counters(local, peer):
     return counters
 
 
-def snapshot(local, peer):
+def macsec_snapshot():
     links = {}
     for dev in json.loads(cmd("ip", "-j", "-s", "macsec", "show")):
         name = dev["ifname"]
@@ -318,6 +318,11 @@ def snapshot(local, peer):
         rx = [channel for channel in dev["rx_sc"] if channel["active"]]
         links[f"{net}/{side}"] = [dev["ifindex"], dev["OutPktsEncrypted"],
                                   sum(channel["InOctetsDecrypted"] for channel in rx)]
+    return links
+
+
+def snapshot(local, peer):
+    links = macsec_snapshot()
     vnis = {}
     groups = {}
     for dev in json.loads(cmd("ip", "-j", "-s", "-d", "link", "show", "type", "vxlan")):

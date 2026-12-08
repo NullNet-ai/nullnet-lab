@@ -88,6 +88,13 @@ async def https(proxy, service, name, context, source, trace):
             writer.close()
 
 
+def cold_latency(samples):
+    ordered = sorted(samples)
+    return {"count": len(ordered), "over_1s": sum(s > 1 for s in ordered),
+            "p95_ms": round(1000 * ordered[(95 * len(ordered) - 1) // 100], 2) if ordered else None,
+            "max_ms": round(1000 * ordered[-1], 2) if ordered else None}
+
+
 async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0):
     context = ssl.create_default_context(cafile=mesh.root / "public-ca.pem")
     name = mesh.domain(service)
@@ -95,11 +102,13 @@ async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0
     skipped = collections.Counter()
     failures = collections.Counter()
     bins = [0] * duration
-    async def request(i):
+    latencies = []
+    async def request(i, scheduled):
         try:
             source = str(pool.network_address + (1 if warm else offset + i + 1))
             await https(proxy, service, name, context, source, f"{start}-{i}")
-            slot = int(time.monotonic() - start)
+            finished = time.monotonic()
+            slot = int(finished - start)
             if 0 <= slot < duration:
                 bins[slot] += 1
             ok.append(i)
@@ -107,6 +116,9 @@ async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0
             failures[type(error).__name__] += 1
             if len(errors) < 3:
                 errors.append(repr(error))
+        finally:
+            if not warm:
+                latencies.append(time.monotonic() - scheduled)
 
     with source_route(pool):
         if warm:
@@ -120,7 +132,7 @@ async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0
             if len(pending) >= MAX_IN_FLIGHT or time.monotonic() - deadline > 0.25:
                 skipped["concurrency cap" if len(pending) >= MAX_IN_FLIGHT else "scheduler late"] += 1
                 continue
-            task = asyncio.create_task(request(i))
+            task = asyncio.create_task(request(i, deadline))
             pending.add(task)
             task.add_done_callback(pending.discard)
         if pending:
@@ -130,7 +142,7 @@ async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0
         windows = [sum(bins[i:i+5])/5 for i in range(0,duration,5)]
         return {"warm": {"windows": windows, "rps": sum(bins)/duration, "min_window_rps": min(windows),
                          "failed": rate*duration-len(ok)}, "ok": [0], "missed": missed, "skipped": dict(skipped), "failures": dict(failures), "errors": errors}
-    return {"ok": ok, "in_window": sum(bins), "missed": missed, "skipped": dict(skipped), "failures": dict(failures), "errors": errors}
+    return {"ok": ok, "latency": cold_latency(latencies), "in_window": sum(bins), "missed": missed, "skipped": dict(skipped), "failures": dict(failures), "errors": errors}
 
 
 def route_ids(prefix):
@@ -146,7 +158,7 @@ def route_ids(prefix):
     return found
 
 
-def watch(side, service, pool, remote, duration, start, monitor_memory=False):
+def watch(side, service, pool, remote, duration, start, monitor_memory=False, sample_macsec=False):
     prefix = []
     if side == "task":
         containers = mesh.cmd("docker", "ps", "-q", "--filter",
@@ -159,11 +171,16 @@ def watch(side, service, pool, remote, duration, start, monitor_memory=False):
     with route:
         previous = route_ids(prefix)
         opened, closed = {}, {}
+        encrypted = None
+        if sample_macsec:
+            baseline = mesh.macsec_snapshot()
         while True:
             elapsed = time.monotonic() - start
             if monitor_memory:
                 available_memory(RUNNING_MEMORY_MIB)
             current = route_ids(prefix)
+            if sample_macsec and encrypted is None and elapsed >= 15:
+                encrypted = sorted(mesh.macsec_pairs(mesh.advancing_links(baseline, mesh.macsec_snapshot())))
             for net in current - previous:
                 opened[net] = round(elapsed, 3)
                 closed.pop(net, None)
@@ -174,7 +191,7 @@ def watch(side, service, pool, remote, duration, start, monitor_memory=False):
             if elapsed >= duration + DRAIN or (elapsed > duration + 12 and opened and opened.keys() == closed.keys()):
                 break
             time.sleep(0.5)
-    return {"opened": opened, "closed": closed}
+    return {"opened": opened, "closed": closed, "encrypted": encrypted}
 
 
 def observe(host, proxy, duration, start):
@@ -227,6 +244,31 @@ def minimum_active(ids, proxy, task, begin, end):
         active += changes[instant]
         minimum = min(minimum, active)
     return minimum
+
+
+def lifecycle_windows(starts, ends, samples, duration):
+    windows = []
+    for begin in range(COLD_LEAD, duration - 19, 20):
+        end = begin + 20
+        opened = bisect.bisect_right(starts, end) - bisect.bisect_right(starts, begin)
+        retired = bisect.bisect_right(ends, end) - bisect.bisect_right(ends, begin)
+        times = [s for s in samples if begin <= s[0] < end]
+        if not times:
+            continue
+        def active(t):
+            return bisect.bisect_right(starts, t) - bisect.bisect_right(ends, t)
+        windows.append({"end_s": end, "opened": opened, "retired": retired, "live": active(end),
+                        "mean_live": round(sum(active(s[0]) for s in times) / len(times), 2),
+                        "mean_pending": round(sum(s[2] + s[3] for s in times) / len(times), 2)})
+    return windows
+
+
+def bounded_lifecycle(windows, expected, rate):
+    if not windows or len(windows) != expected:
+        return False
+    first = windows[0]
+    return all(w["mean_live"] <= first["mean_live"] + max(2, rate)
+               and w["mean_pending"] <= first["mean_pending"] + 2 for w in windows[1:])
 
 
 def summarize(service, pool, rate, duration, path):
@@ -329,10 +371,15 @@ def summarize(service, pool, rate, duration, path):
                and telemetry["idle"])
     complete = (len(ok) == rate*duration and len(rows) == len(ok)
                 and len(cycles) == len(all_ids) and drained)
-    stable = bool(complete and deltas and observed >= measured - 2 and deltas[0] <= 2
+    lifecycle = lifecycle_windows(starts, ends, samples, duration)
+    bounded = bounded_lifecycle(lifecycle, measured // 20, rate)
+    latency = load_data.get("latency")
+    on_time = bool(latency and latency["count"] == rate * duration and latency["over_1s"] == 0)
+    stable = bool(on_time and bounded and complete and deltas and observed >= measured - 2 and deltas[0] <= 2
                   and deltas[1] <= max(2, rate) and (min(buckets) > 0 or modes != ["normal"]))
     return {"skipped": load_data.get("skipped", {}), "failures": load_data.get("failures", {}), "rate": rate, "offered": rate*duration, "clients": len(ok), "networks": len(all_ids),
-            "cycles": len(cycles), "seconds": measured, "window_cycles": completion_count,
+            "cycles": len(cycles), "seconds": measured, "window_cycles": completion_count, "lifecycle": lifecycle,
+            "bounded_inventory": bounded, "latency": latency,
             "min_active": minimum_active(cycles, proxy, task, start_window, duration),
             "windows": buckets, "cps": min(buckets), "mean_cps": round(completion_count/measured, 3),
             "assisted": (stable and assisted_seconds >= measured - 0.001 and not telemetry["normal_in_window"]
@@ -340,7 +387,8 @@ def summarize(service, pool, rate, duration, path):
             "overflow_only": stable and overflow_only_seconds >= measured - 0.001, "modes": modes, "by_mode": by_mode,
             "queue_delta": deltas, "peak_queue": max(s[2]+s[3] for s in samples),
             "missed": load_data["missed"], "drained": drained, "complete": complete,
-            "stable": stable, "normal": stable and modes == ["normal"] and all(s[4] == 0 for s in samples if 0 <= s[0] <= duration), "errors": load_data["errors"]}
+            "macsec_networks_sampled": len(set(task.get("encrypted") or []) & cycles.keys()),
+            "stable": stable, "normal": stable and len(ids) == len(ok) and modes == ["normal"] and all(s[4] == 0 for s in samples if 0 <= s[0] <= duration), "errors": load_data["errors"]}
 
 
 def combine(paths, rate, duration, warm):
@@ -358,7 +406,8 @@ def combine(paths, rate, duration, warm):
         if warm:
             row["warm"] = {"rps": sum(windows)/len(windows), "min_window_rps": min(windows)}
         else:
-            row.update(cps=min(windows), stable=all(p["stable"] for p in paths.values()),
+            row.update(macsec_networks_sampled=paths["Same-host"].get("macsec_networks_sampled", 0),
+                       cps=min(windows), stable=all(p["stable"] for p in paths.values()),
                        overflow_only=all(p["overflow_only"] for p in paths.values()),
                        normal=all(p["normal"] for p in paths.values()),
                        assisted=all(p["assisted"] for p in paths.values()),
@@ -623,6 +672,9 @@ def main():
         return policy_lease(action, args[0])
     if action == "closed-networks":
         return closed_networks(int(args[0]))
+    if action == "controllers-normal":
+        nodes = {n["ip"]: n for n in json.loads(mesh.api()("nodes/" + mesh.stack))}
+        return all(nodes[ip]["ingress_control"]["state"] == "normal" for ip in args)
     if action == "clean-control":
         return clean_control(*args)
     if action == "clean-kernel":
@@ -652,9 +704,10 @@ def main():
         return asyncio.run(load(proxy, service, pool, rate, duration, start, warm=True))
     if action == "load":
         return asyncio.run(load(proxy, service, pool, rate, duration, start))
-    if action in ("proxy", "task", "benchmark-task"):
-        return watch("task" if action == "benchmark-task" else action, service, pool, remote,
-                     duration, start, monitor_memory=action == "benchmark-task")
+    if action in ("proxy", "task", "benchmark-task", "macsec-task"):
+        monitor_memory = action in ("benchmark-task", "macsec-task")
+        return watch("task" if monitor_memory else action, service, pool, remote, duration, start,
+                     monitor_memory=monitor_memory, sample_macsec=action == "macsec-task")
     if action == "observe":
         return observe(remote, proxy, duration, start)
     if action == "summary":

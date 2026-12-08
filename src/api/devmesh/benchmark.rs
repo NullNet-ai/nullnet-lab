@@ -101,11 +101,16 @@ impl Benchmark<'_> {
             self.far, self.proxy.ip, self.other.ip
         );
         let action = if warm { "warm" } else { "load" };
+        let near_observer = if phase == "cold" {
+            "macsec-task"
+        } else {
+            "benchmark-task"
+        };
         let commands = [
             format!("{action} {local} {p}"),
             format!("{action} {remote} {o}"),
             format!("proxy {remote} {p}"),
-            format!("benchmark-task {local} {p}"),
+            format!("{near_observer} {local} {p}"),
             format!("benchmark-task {remote} {o}"),
             format!("observe {local} {s}"),
             format!("observe {remote} {s}"),
@@ -177,6 +182,15 @@ impl Benchmark<'_> {
             ))
             .await?;
         row["phase"] = phase.as_str().into();
+        if phase == "cold" {
+            row["confirmed_cps"] = if row["normal"] == true
+                && row["macsec_networks_sampled"].as_u64().unwrap_or(0) > 0
+            {
+                row["cps"].clone()
+            } else {
+                Value::Null
+            };
+        }
         self.jobs
             .0
             .lock()
@@ -190,6 +204,22 @@ impl Benchmark<'_> {
             "Missing teardown evidence for {phase}"
         );
         Ok(row)
+    }
+
+    async fn dedicated_baseline(&self) -> anyhow::Result<()> {
+        let state = format!("controllers-normal {} {}", self.proxy.ip, self.other.ip);
+        if self.server.bench(&state).await? == true {
+            return Ok(());
+        }
+        // Idle queues alone cannot recover the controller: it needs successful completions.
+        self.jobs
+            .line(self.id, "Restoring normal control with light HTTPS traffic");
+        self.stage(1, 35, "cold").await?;
+        ensure!(
+            self.server.bench(&state).await? == true,
+            "Ingress controller did not recover to normal"
+        );
+        Ok(())
     }
 
     async fn cold(&self) -> anyhow::Result<()> {
@@ -216,8 +246,10 @@ impl Benchmark<'_> {
                 }
             }
         }
+        self.dedicated_baseline().await?;
         let trial = self.stage(normal, 120, "cold").await?;
-        if trial["normal"] != true && normal > 1 {
+        if trial["confirmed_cps"].is_null() && normal > 1 {
+            self.dedicated_baseline().await?;
             self.stage((normal / 2).max(1), 120, "cold").await?;
         }
         Ok(())
