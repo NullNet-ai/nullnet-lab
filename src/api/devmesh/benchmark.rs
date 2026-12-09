@@ -4,6 +4,53 @@ use serde_json::Value;
 
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Mode {
+    Cold,
+    Multiplexed,
+    Warm,
+}
+
+impl Mode {
+    fn phase(self) -> &'static str {
+        match self {
+            Self::Cold => "cold",
+            Self::Multiplexed => "cold multiplexed",
+            Self::Warm => "warm",
+        }
+    }
+
+    fn confirmed(self, row: &Value) -> bool {
+        match self {
+            Self::Cold => row["confirmed_cps"].is_number(),
+            Self::Multiplexed => row["overflow_only"] == true,
+            Self::Warm => row["complete"] == true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+pub(super) struct Fixed {
+    mode: Mode,
+    rate: u32,
+}
+
+impl Fixed {
+    pub(super) fn validate(self) -> anyhow::Result<()> {
+        ensure!(
+            self.rate >= 2 && self.rate.is_multiple_of(2),
+            "Use a positive even combined rate for the 50/50 split"
+        );
+        // Each cold arrival needs a distinct source address from the path's /16.
+        ensure!(
+            matches!(self.mode, Mode::Warm) || self.rate / 2 <= 65534 / 120,
+            "Cold and multiplexed trials support up to 1092 requests/s combined"
+        );
+        Ok(())
+    }
+}
+
 impl Host {
     pub(super) async fn bench(&self, args: &str) -> anyhow::Result<Value> {
         let deadline = if args.starts_with("clean-") {
@@ -220,23 +267,24 @@ impl Benchmark<'_> {
         Ok(())
     }
 
-    async fn measure(&self, kind: &str, cap: u32) -> anyhow::Result<()> {
-        let scout = self.stage(cap, 10, kind).await?;
-        let mut rate = scout["candidate_per_path"]
-            .as_u64()
-            .context("Missing per-path scout rate")? as u32;
+    async fn measure(&self, mode: Mode, cap: u32, fixed: Option<u32>) -> anyhow::Result<()> {
+        let kind = mode.phase();
+        let mut rate = match fixed {
+            Some(target) => target / 2,
+            None => self.stage(cap, 10, kind).await?["candidate_per_path"]
+                .as_u64()
+                .context("Missing per-path scout rate")? as u32,
+        };
         for attempt in 0..2 {
-            if kind == "cold" {
+            if matches!(mode, Mode::Cold) {
                 self.dedicated_baseline().await?;
             }
             let row = self.stage(rate, 120, kind).await?;
-            let confirmed = match kind {
-                "cold" => row["confirmed_cps"].is_number(),
-                "cold multiplexed" => row["overflow_only"] == true,
-                _ => row["complete"] == true,
-            };
-            if confirmed {
+            if mode.confirmed(&row) {
                 return Ok(());
+            }
+            if let Some(target) = fixed {
+                anyhow::bail!("{kind} failed confirmation at {target} requests/s combined");
             }
             if attempt == 0
                 && let Some(retry) = row["retry_per_path"].as_u64()
@@ -255,7 +303,7 @@ impl Benchmark<'_> {
         Ok(())
     }
 
-    async fn multiplexed(&self) -> anyhow::Result<()> {
+    async fn multiplexed(&self, fixed: Option<u32>) -> anyhow::Result<()> {
         clean(self.server, self.proxy, self.other).await?;
         let token = self
             .proxy
@@ -264,7 +312,7 @@ impl Benchmark<'_> {
             .context("Missing benchmark operation ID")?;
         let trial = async {
             self.server.bench(&format!("limit {token}")).await?;
-            self.measure("cold multiplexed", 256).await
+            self.measure(Mode::Multiplexed, 256, fixed).await
         }
         .await;
         self.server.bench(&format!("restore {token}")).await?;
@@ -279,6 +327,7 @@ pub(super) async fn run(
     worker: &Host,
     jobs: &MeshJobs,
     id: &str,
+    fixed: Option<Fixed>,
 ) -> anyhow::Result<()> {
     server.bench("timeout").await?;
     let other = if proxy.ip == manager.ip {
@@ -300,8 +349,52 @@ pub(super) async fn run(
         jobs,
         id,
     };
-    benchmark.measure("cold", 256).await?;
-    benchmark.multiplexed().await?;
-    benchmark.measure("warm", 512).await?;
+    let modes = [Mode::Cold, Mode::Multiplexed, Mode::Warm];
+    let selected = fixed
+        .as_ref()
+        .map_or(modes.as_slice(), |f| std::slice::from_ref(&f.mode));
+    for &mode in selected {
+        let rate = fixed.map(|f| f.rate);
+        match mode {
+            Mode::Cold => benchmark.measure(mode, 256, rate).await?,
+            Mode::Multiplexed => benchmark.multiplexed(rate).await?,
+            Mode::Warm => benchmark.measure(mode, 512, rate).await?,
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn fixed_rates_split_evenly_and_fit_the_cold_address_pool() {
+        for mode in [Mode::Cold, Mode::Multiplexed] {
+            for rate in [2, 166, 400, 1092] {
+                assert!(Fixed { mode, rate }.validate().is_ok());
+            }
+            for rate in [0, 1, 165, 1094] {
+                assert!(Fixed { mode, rate }.validate().is_err());
+            }
+        }
+        assert!(
+            Fixed {
+                mode: Mode::Warm,
+                rate: 2000
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn only_the_requested_regime_can_confirm_a_target() {
+        let row = json!({"complete": true, "overflow_only": true, "confirmed_cps": null});
+        assert!(!Mode::Cold.confirmed(&row));
+        assert!(Mode::Multiplexed.confirmed(&row));
+        assert!(!Mode::Multiplexed.confirmed(&json!({"complete": true})));
+        assert!(Mode::Warm.confirmed(&json!({"complete": true})));
+    }
 }

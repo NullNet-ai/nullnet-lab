@@ -38,6 +38,8 @@ pub(crate) struct Report {
     run_id: Option<String>,
     git_ref: Option<String>,
     commit_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fixed: Option<benchmark::Fixed>,
     status: String,
     action: String,
     checks: HashMap<String, String>,
@@ -249,7 +251,7 @@ pub(crate) async fn start(
     State(lock): State<DeployJobs>,
     Path((id, action)): Path<(String, String)>,
 ) -> Response {
-    launch(db, jobs, lock, id, action, None).await
+    launch(db, jobs, lock, id, action, None, None).await
 }
 
 async fn preset_id(db: &Db) -> anyhow::Result<String> {
@@ -330,6 +332,7 @@ pub(crate) async fn settings(
 #[derive(Deserialize)]
 pub(crate) struct RefRequest {
     git_ref: String,
+    fixed: Option<benchmark::Fixed>,
 }
 
 pub(crate) async fn ci_start(
@@ -344,6 +347,18 @@ pub(crate) async fn ci_start(
     if !matches!(action.as_str(), "run" | "benchmark") || git_ref.is_empty() {
         return (StatusCode::BAD_REQUEST, "Choose a Git ref and a CI action").into_response();
     }
+    if let Some(fixed) = request.fixed {
+        if action != "benchmark" {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Fixed rate applies only to benchmarks",
+            )
+                .into_response();
+        }
+        if let Err(e) = fixed.validate() {
+            return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+        }
+    }
     if !lock.reserve("ci-preset") {
         return (StatusCode::CONFLICT, "A CI operation is running").into_response();
     }
@@ -356,6 +371,7 @@ pub(crate) async fn ci_start(
                 id,
                 action,
                 Some((queue, git_ref.to_owned())),
+                request.fixed,
             )
             .await
         }
@@ -397,6 +413,7 @@ async fn launch(
     id: String,
     action: String,
     ci: Option<(BuildQueueHandle, String)>,
+    fixed: Option<benchmark::Fixed>,
 ) -> Response {
     if !matches!(action.as_str(), "install" | "run" | "benchmark") {
         return StatusCode::NOT_FOUND.into_response();
@@ -422,6 +439,7 @@ async fn launch(
             run_id: run_id.clone(),
             git_ref: ci.as_ref().map(|(_, r)| r.clone()),
             commit_sha: None,
+            fixed,
             status: "running".into(),
             action: action.clone(),
             checks: HashMap::new(),
@@ -458,13 +476,13 @@ async fn launch(
                 stop.check()?;
                 if read_inventory(&db, &id).await?.services.is_empty() {
                     jobs.line(&id, "Installing the CI workload");
-                    execute(db.clone(), &jobs, &id, "install", Instant::now(), &stop).await?;
+                    execute(db.clone(), &jobs, &id, "install", Instant::now(), &stop, None).await?;
                 }
             }
             stop.check()?;
             let deadline =
                 Instant::now() + Duration::from_secs(TRAFFIC_CHECK_SECONDS + RESTORE_SECONDS);
-            let work = execute(db, &jobs, &id, &action, deadline, &stop);
+            let work = execute(db, &jobs, &id, &action, deadline, &stop, fixed);
             tokio::pin!(work);
             if action == "run" {
                 tokio::select! {
@@ -599,6 +617,7 @@ async fn execute(
     action: &str,
     deadline: Instant,
     stop: &crate::stop::Stop,
+    fixed: Option<benchmark::Fixed>,
 ) -> anyhow::Result<()> {
     if action == "run" {
         jobs.check(id, "setup", "running");
@@ -717,7 +736,7 @@ async fn execute(
     let preview = graph::observe(server, jobs, id);
     tokio::pin!(preview);
     if action == "benchmark" {
-        let trial = benchmark::run(server, proxy, manager, worker, jobs, id);
+        let trial = benchmark::run(server, proxy, manager, worker, jobs, id, fixed);
         let outcome = tokio::select! {
             result = stop.during(trial) => result,
             never = &mut preview => match never {},

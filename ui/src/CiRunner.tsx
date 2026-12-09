@@ -10,6 +10,10 @@ import { useIntervalWhen } from './hooks/useIntervalWhen'
 type Node = { name: string; ip: string | null; status: string; server: boolean; proxy: boolean }
 
 export default function CiRunner() {
+  const [mode, setMode] = useState("auto")
+  const [rate, setRate] = useState("")
+  const target = Number(rate)
+  const validRate = Number.isSafeInteger(target) && target >= 2 && target % 2 === 0 && target <= (mode === "warm" ? 4294967294 : 1092)
   const [settings, setSettings] = useState(false)
   const [choice, setRef] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
@@ -28,7 +32,7 @@ export default function CiRunner() {
     try {
       await fetchJson('/api/ci/' + action, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ git_ref: ref.trim() }),
+        body: JSON.stringify({ git_ref: ref.trim(), fixed: action === "benchmark" && mode !== "auto" ? {mode, rate: target} : undefined }),
       })
       reload()
     } catch (err) {
@@ -72,10 +76,21 @@ export default function CiRunner() {
         </div>)}
         {data && !ready && <p className="text-warn">The preset needs two assigned nodes with IP addresses.</p>}
       </div>
+      <fieldset disabled={busy} className="flex flex-wrap items-end gap-3 text-sm">
+        <label>Benchmark mode<select className="block rounded border border-slate-600 bg-slate-950 p-2" value={mode} onChange={e => setMode(e.target.value)}>
+          <option value="auto">All · automatic scouting</option>
+          <option value="cold">Cold · dedicated</option><option value="multiplexed">Cold · multiplexed</option><option value="warm">Warm HTTPS</option>
+        </select></label>
+        {mode !== 'auto' && <label>Combined requests/s · 50% per path
+          <input className="block rounded border border-slate-600 bg-slate-950 p-2" type="number" min={2} step={2} max={mode === 'warm' ? 4294967294 : 1092}
+            placeholder="Even rate" value={rate} onChange={e => setRate(e.target.value)}/>
+        </label>}
+        {mode !== 'auto' && rate && !validRate && <span className="text-warn">Enter an even combined rate of 2{mode !== 'warm' && ' to 1092'}{mode === 'warm' && ' or more'}.</span>}
+      </fieldset>
       <div className="flex flex-wrap gap-3">
         <button disabled={!ready || busy || !!error || !ref.trim()} onClick={() => start('run')}
           className="rounded-md bg-accent px-4 py-2 font-medium text-slate-950 disabled:opacity-50">Run checks</button>
-        <button disabled={!ready || busy || !!error || !ref.trim()} onClick={() => start('benchmark')}
+        <button disabled={!ready || busy || !!error || !ref.trim() || (mode !== 'auto' && !validRate)} onClick={() => start('benchmark')}
           className="rounded-md border border-slate-500 px-4 py-2 font-medium disabled:opacity-50">Run benchmarks</button>
         {running && <button disabled={submitting || stopping} onClick={stop}
           className="rounded-md border border-red-400 px-4 py-2 font-medium text-red-300 disabled:opacity-50">{stopping ? 'Stopping…' : 'Stop run'}</button>}

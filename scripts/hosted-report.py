@@ -51,7 +51,9 @@ def summary(report):
     else:
         lines += ["Aggregate across both paths, with an equal offered rate per path.", "",
                   "| Regime | Confirmed offered load | Combined sustained | Same-host sustained | Cross-host sustained |", "|---|---:|---:|---:|---:|"]
-        for mode in MODES:
+        fixed = report.get("fixed")
+        selected = {"multiplexed": "cold multiplexed"}.get(fixed["mode"], fixed["mode"]) if fixed else None
+        for mode in ([selected] if selected else MODES):
             confirmed = sustained(report, mode)
             if confirmed:
                 best = max(confirmed, key=lambda r: capacity(r, mode))

@@ -16,7 +16,7 @@ type BenchmarkRow = {
   skipped?: Record<string, number>; failures?: Record<string, number>
   by_mode?: Record<string, { cycles: number; seconds: number }>
 }
-export type Report = { graph?: StackGraph; run_id?: string; git_ref?: string; commit_sha?: string; action: string; status: CheckState | 'stopping' | ''; checks: Partial<Record<string, CheckState>>; lines: string[]; results: BenchmarkRow[]; failures?: Record<string, string>; run_failure?: string; elapsed_ms?: number; check_order?: string[]; check_elapsed_ms?: Record<string, number> }
+export type Report = { fixed?: {mode: string; rate: number}; graph?: StackGraph; run_id?: string; git_ref?: string; commit_sha?: string; action: string; status: CheckState | 'stopping' | ''; checks: Partial<Record<string, CheckState>>; lines: string[]; results: BenchmarkRow[]; failures?: Record<string, string>; run_failure?: string; elapsed_ms?: number; check_order?: string[]; check_elapsed_ms?: Record<string, number> }
 
 function duration(ms: number) {
   if (ms < 1000) return '<1s'
@@ -41,13 +41,13 @@ function BenchmarkResults({ report }: { report: Report }) {
   const forced = report.results.filter(r => r.phase === 'cold multiplexed' && r.overflow_only)
   const warm = report.results.filter(r => r.phase === 'warm' && r.complete)
   const cards = [
-    { label: 'Cold · normal', unit: 'cycles/s', values: cold.filter(r => r.normal && r.confirmed_cps !== null).map(r => r.confirmed_cps ?? r.cps!) },
-    { label: 'Cold · multiplexed', unit: 'cycles/s', values: forced.map(r => r.cps!) },
-    { label: 'Warm', unit: 'requests/s', values: warm.map(r => r.warm!.min_window_rps) },
-  ]
+    { mode: 'cold', label: 'Cold · normal', unit: 'cycles/s', values: cold.filter(r => r.normal && r.confirmed_cps !== null).map(r => r.confirmed_cps ?? r.cps!) },
+    { mode: 'multiplexed', label: 'Cold · multiplexed', unit: 'cycles/s', values: forced.map(r => r.cps!) },
+    { mode: 'warm', label: 'Warm', unit: 'requests/s', values: warm.map(r => r.warm!.min_window_rps) },
+  ].filter(card => !report.fixed || card.mode === report.fixed.mode)
   return <div className="space-y-2">
     {report.status === 'running' && <p role="status" className="text-xs text-slate-400">{report.lines.at(-1)}</p>}
-    <p className="text-xs text-slate-400">Confirmed sustained throughput · 50% same-host / 50% cross-host</p>
+    <p className="text-xs text-slate-400">{report.fixed ? `Fixed offer · ${report.fixed.rate} requests/s` : 'Confirmed sustained throughput'} · 50% same-host / 50% cross-host</p>
     <dl className="grid gap-2 sm:grid-cols-3">{cards.map(({label, unit, values}) =>
       <div key={label} className="rounded border border-slate-800 p-2"><dt>{label}</dt>
         <dd>{values.length ? Math.max(...values).toFixed(2) + ' ' + unit :
