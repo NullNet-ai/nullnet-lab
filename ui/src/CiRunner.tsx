@@ -13,7 +13,8 @@ export default function CiRunner() {
   const [mode, setMode] = useState("auto")
   const [rate, setRate] = useState("")
   const target = Number(rate)
-  const validRate = Number.isSafeInteger(target) && target >= 2 && target % 2 === 0 && target <= (mode === "warm" ? 4294967294 : 1092)
+  const httpsMode = mode === "warm" || mode === "direct"
+  const validRate = Number.isSafeInteger(target) && target >= 2 && target % 2 === 0 && target <= (httpsMode ? 4294967294 : 1092)
   const [settings, setSettings] = useState(false)
   const [choice, setRef] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
@@ -80,12 +81,13 @@ export default function CiRunner() {
         <label>Benchmark mode<select className="block rounded border border-slate-600 bg-slate-950 p-2" value={mode} onChange={e => setMode(e.target.value)}>
           <option value="auto">All · automatic scouting</option>
           <option value="cold">Cold · dedicated</option><option value="multiplexed">Cold · multiplexed</option><option value="warm">Warm HTTPS</option>
+          <option value="direct">Direct HTTPS · Nullnet stopped</option>
         </select></label>
         {mode !== 'auto' && <label>Combined requests/s · 50% per path
-          <input className="block rounded border border-slate-600 bg-slate-950 p-2" type="number" min={2} step={2} max={mode === 'warm' ? 4294967294 : 1092}
+          <input className="block rounded border border-slate-600 bg-slate-950 p-2" type="number" min={2} step={2} max={httpsMode ? 4294967294 : 1092}
             placeholder="Even rate" value={rate} onChange={e => setRate(e.target.value)}/>
         </label>}
-        {mode !== 'auto' && rate && !validRate && <span className="text-warn">Enter an even combined rate of 2{mode !== 'warm' && ' to 1092'}{mode === 'warm' && ' or more'}.</span>}
+        {mode !== 'auto' && rate && !validRate && <span className="text-warn">Enter an even combined rate of 2{!httpsMode && ' to 1092'}{httpsMode && ' or more'}.</span>}
       </fieldset>
       <div className="flex flex-wrap gap-3">
         <button disabled={!ready || busy || !!error || !ref.trim()} onClick={() => start('run')}

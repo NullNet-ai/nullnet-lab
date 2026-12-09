@@ -4,6 +4,7 @@ import bisect
 import collections
 import contextlib
 import fcntl
+from functools import partial
 import ipaddress
 import json
 import os
@@ -69,18 +70,20 @@ def source_route(pool, via=None):
         mesh.cmd("ip", "-4", "route", "del", *args)
 
 
-async def https(proxy, service, name, context, source, trace):
+async def https(proxy, service, name, context, source, trace, direct_task=None):
     writer = None
     try:
         async with asyncio.timeout(8):
             reader, writer = await asyncio.open_connection(
-                proxy, mesh.INGRESS[service], local_addr=(source, 0), ssl=context, server_hostname=name)
+                proxy, mesh.PORT[service] if direct_task else mesh.INGRESS[service], local_addr=(source, 0), ssl=context, server_hostname=name)
             writer.write(f"GET /health HTTP/1.0\r\nHost: {name}\r\nX-Lab-Trace: {trace}\r\nConnection: close\r\n\r\n".encode())
             await writer.drain()
             head = await reader.readuntil(b"\r\n\r\n")
             size = next(int(line.split(b":", 1)[1]) for line in head.splitlines()
                         if line.lower().startswith(b"content-length:"))
             body = json.loads(await reader.readexactly(size))
+            if direct_task and body.get("task") != direct_task:
+                raise ValueError("The original Swarm task did not serve this request")
             if head.split()[1] != b"200" or body.get("service") != name or body.get("trace") != trace:
                 raise ValueError("Unexpected HTTPS response")
     finally:
@@ -99,7 +102,7 @@ class FixedTrialFailed(RuntimeError):
     pass
 
 
-async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0, fixed=False):
+async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0, fixed=False, direct=None):
     context = ssl.create_default_context(cafile=mesh.root / "public-ca.pem")
     name = mesh.domain(service)
     pending, ok, errors = set(), [], []
@@ -107,14 +110,16 @@ async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0
     failures = collections.Counter()
     bins = [0] * duration
     latencies = []
+    fixed_source, task_id = direct or (str(pool.network_address + 1), None)
+    send = partial(https, direct_task=task_id) if direct else https
     async def request(i, scheduled):
         try:
-            source = str(pool.network_address + (1 if warm else offset + i + 1))
+            source = fixed_source if warm else str(pool.network_address + offset + i + 1)
             if fixed and not warm:
                 async with asyncio.timeout_at(scheduled + 1):
                     await https(proxy, service, name, context, source, f"{start}-{i}")
             else:
-                await https(proxy, service, name, context, source, f"{start}-{i}")
+                await send(proxy, service, name, context, source, f"{start}-{i}")
             finished = time.monotonic()
             if fixed and not warm and finished - scheduled > 1:
                 raise TimeoutError()
@@ -133,10 +138,10 @@ async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0
             if not warm:
                 latencies.append(time.monotonic() - scheduled)
 
-    with source_route(pool):
+    with contextlib.nullcontext() if direct else source_route(pool):
         if warm:
             await asyncio.sleep(max(0, start - time.monotonic() - 4))
-            await https(proxy, service, name, context, str(pool.network_address+1), "prime")
+            await send(proxy, service, name, context, fixed_source, "prime")
             if time.monotonic() >= start:
                 raise RuntimeError("Warm network setup missed the measurement start")
         try:

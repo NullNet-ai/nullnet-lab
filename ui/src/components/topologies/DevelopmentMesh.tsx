@@ -44,6 +44,7 @@ function BenchmarkResults({ report }: { report: Report }) {
     { mode: 'cold', label: 'Cold · normal', unit: 'cycles/s', values: cold.filter(r => r.normal && r.confirmed_cps !== null).map(r => r.confirmed_cps ?? r.cps!) },
     { mode: 'multiplexed', label: 'Cold · multiplexed', unit: 'cycles/s', values: forced.map(r => r.cps!) },
     { mode: 'warm', label: 'Warm', unit: 'requests/s', values: warm.map(r => r.warm!.min_window_rps) },
+    ...(report.fixed?.mode === 'direct' ? [{ mode: 'direct', label: 'Direct HTTPS · Nullnet stopped', unit: 'requests/s', values: report.results.filter(r => r.phase === 'direct' && r.complete).map(r => r.warm!.min_window_rps) }] : []),
   ].filter(card => !report.fixed || card.mode === report.fixed.mode)
   return <div className="space-y-2">
     {report.status === 'running' && <p role="status" className="text-xs text-slate-400">{report.lines.at(-1)}</p>}

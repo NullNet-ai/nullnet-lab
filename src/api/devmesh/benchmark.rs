@@ -10,6 +10,7 @@ pub(super) enum Mode {
     Cold,
     Multiplexed,
     Warm,
+    Direct,
 }
 
 impl Mode {
@@ -18,6 +19,7 @@ impl Mode {
             Self::Cold => "cold",
             Self::Multiplexed => "cold multiplexed",
             Self::Warm => "warm",
+            Self::Direct => "direct",
         }
     }
 
@@ -25,7 +27,7 @@ impl Mode {
         match self {
             Self::Cold => row["confirmed_cps"].is_number(),
             Self::Multiplexed => row["overflow_only"] == true,
-            Self::Warm => row["complete"] == true,
+            Self::Warm | Self::Direct => row["complete"] == true,
         }
     }
 }
@@ -37,6 +39,10 @@ pub(super) struct Fixed {
 }
 
 impl Fixed {
+    pub(super) fn direct_rate(self) -> Option<u32> {
+        matches!(self.mode, Mode::Direct).then_some(self.rate)
+    }
+
     pub(super) fn validate(self) -> anyhow::Result<()> {
         ensure!(
             self.rate >= 2 && self.rate.is_multiple_of(2),
@@ -44,7 +50,7 @@ impl Fixed {
         );
         // Each cold arrival needs a distinct source address from the path's /16.
         ensure!(
-            matches!(self.mode, Mode::Warm) || self.rate / 2 <= 65534 / 120,
+            matches!(self.mode, Mode::Warm | Mode::Direct) || self.rate / 2 <= 65534 / 120,
             "Cold and multiplexed trials support up to 1092 requests/s combined"
         );
         Ok(())
@@ -66,7 +72,7 @@ impl Host {
         Ok(serde_json::from_str(&out)?)
     }
 
-    async fn start_time(&self, target: Instant) -> anyhow::Result<f64> {
+    pub(super) async fn start_time(&self, target: Instant) -> anyhow::Result<f64> {
         let begin = Instant::now();
         let clock = self
             .bench("clock")
@@ -405,6 +411,7 @@ pub(super) async fn run(
             Mode::Cold => benchmark.measure(mode, 256, rate).await?,
             Mode::Multiplexed => benchmark.multiplexed(rate).await?,
             Mode::Warm => benchmark.measure(mode, 512, rate).await?,
+            Mode::Direct => anyhow::bail!("Direct HTTPS requires the standalone benchmark"),
         }
     }
     Ok(())

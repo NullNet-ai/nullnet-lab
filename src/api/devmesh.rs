@@ -1,4 +1,5 @@
 mod benchmark;
+mod direct;
 mod graph;
 mod ingress;
 mod restart;
@@ -659,6 +660,10 @@ async fn execute(
             include_str!("../deploy/mesh_benchmark.py"),
         )
         .await?;
+        if fixed.is_some_and(|f| f.direct_rate().is_some()) {
+            host.write("mesh_direct.py", include_str!("../deploy/mesh_direct.py"))
+                .await?;
+        }
         if action == "run" {
             host.write("mesh_profile.py", include_str!("../deploy/mesh_profile.py"))
                 .await?;
@@ -740,6 +745,39 @@ async fn execute(
     let preview = graph::observe(server, jobs, id);
     tokio::pin!(preview);
     if action == "benchmark" {
+        if let Some(rate) = fixed.and_then(|f| f.direct_rate()) {
+            let trial = stop
+                .during(direct::run(manager, worker, server, proxy, jobs, id, rate))
+                .await;
+            jobs.line(
+                id,
+                "Restoring Nullnet and verifying the workload on both nodes",
+            );
+            let (a, b) = tokio::join!(manager.stop_units(&token), worker.stop_units(&token));
+            let recovery = async {
+                direct::release(manager, worker).await?;
+                a?;
+                b?;
+                tokio::try_join!(server.call("ready"), proxy.call("listeners"))?;
+                benchmark::finish(server, manager, worker, &token).await
+            }
+            .await;
+            recovery.with_context(|| {
+                format!(
+                    "Direct benchmark recovery failed (trial error: {:?})",
+                    trial.as_ref().err()
+                )
+            })?;
+            let row = trial?;
+            jobs.0
+                .lock()
+                .unwrap()
+                .get_mut(id)
+                .unwrap()
+                .results
+                .push(row);
+            return Ok(());
+        }
         let trial = benchmark::run(server, proxy, manager, worker, jobs, id, fixed);
         let outcome = tokio::select! {
             result = stop.during(trial) => result,

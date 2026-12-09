@@ -17,6 +17,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "deploy"))
 import devmesh as mesh
 import mesh_benchmark as bench
+import mesh_direct as direct
 import mesh_restart as restart
 
 
@@ -242,6 +243,14 @@ class DevelopmentMeshTests(unittest.TestCase):
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_direct_requires_a_stopped_process_even_when_systemd_reports_failed(self):
+        for state, pid, stopped in [("inactive", 0, True), ("failed", 0, True),
+                                    ("failed", 123, False), ("activating", 0, False),
+                                    ("active", 123, False)]:
+            with self.subTest(state=state, pid=pid), patch.object(
+                    mesh, "cmd", return_value=f"ActiveState={state}\nMainPID={pid}"):
+                self.assertEqual(direct.units_in_state(["nullnet-proxy"], "inactive"), stopped)
+
     def test_benchmark_memory_headroom(self):
         with patch.object(Path, "read_text", return_value="MemTotal: 8388608 kB\nMemAvailable: 524288 kB\n"):
             with self.assertRaisesRegex(RuntimeError, "512 MiB available, 1024 MiB required"):
