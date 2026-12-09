@@ -472,6 +472,7 @@ async fn launch(
                 let sha = build.commit_sha.context("Build has no commit SHA")?;
                 jobs.0.lock().unwrap().get_mut(&id).unwrap().commit_sha = Some(sha.clone());
                 jobs.line(&id, format!("Deploying {sha}"));
+                crate::preset::ensure_probe_ports(&db, &id).await?;
                 db.topologies().start_deploy(&id).await?;
                 crate::deploy::run_selected(&db, &id, false, Some(&build.id)).await?;
                 stop.check()?;
@@ -706,7 +707,10 @@ async fn execute(
             manager.ip, worker.ip, proxy.ip
         ),
     );
-    if action == "install" {
+    if action == "install"
+        || manager.call("current-fixture").await?.trim() == "false"
+        || server.call("current-ingress").await?.trim() == "false"
+    {
         jobs.line(id, "Preparing the workload image on both nodes");
         tokio::try_join!(manager.call("image"), worker.call("image"))?;
         if manager.call("state").await?.trim() == "inactive false" {
@@ -729,6 +733,17 @@ async fn execute(
         let ca = manager.call("ca").await?;
         for host in &hosts {
             host.write("public-ca.pem", &ca).await?;
+        }
+        if server.ip != manager.ip {
+            for (action, name) in [
+                ("ingress-cert", "ingress-crt.pem"),
+                ("ingress-key", "ingress-key.pem"),
+            ] {
+                server.write(name, &manager.call(action).await?).await?;
+            }
+            server.call("install-cert transferred").await?;
+        } else {
+            server.call("install-cert").await?;
         }
         server.call("import").await?;
     }

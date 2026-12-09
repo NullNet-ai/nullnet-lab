@@ -90,18 +90,50 @@ pub(crate) async fn save(
     if db.secrets().get_for_topology(&preset.id).await?.is_none() {
         db.secrets().generate_for_topology(&preset.id).await?;
     }
-    let ports = (20443..=20452)
-        .map(|p| p.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
+    ensure_probe_ports(db, &preset.id).await?;
+    db.select_ci_preset(&preset.id).await
+}
+
+pub(crate) async fn ensure_probe_ports(db: &Db, id: &str) -> anyhow::Result<()> {
+    let topology = db
+        .topologies()
+        .get(id)
+        .await?
+        .context("Missing CI topology")?;
+    fn append(current: Option<&str>, defaults: &str, required: &[&str]) -> String {
+        let mut ports: Vec<_> = current
+            .unwrap_or(defaults)
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect();
+        for port in required {
+            if !ports.iter().any(|p| p == port) {
+                ports.push((*port).to_owned());
+            }
+        }
+        ports.join(",")
+    }
+    let tcp = append(
+        topology.egress_tcp_ports.as_deref(),
+        "80,443,2377,7946",
+        &["443", "20449"],
+    );
+    let udp = append(
+        topology.egress_udp_ports.as_deref(),
+        "53,123,7946,4789",
+        &["20452"],
+    );
     db.topologies()
         .update(
-            &preset.id,
+            id,
             TopologyUpdate {
-                egress_tcp_ports: Some(&format!("80,443,2377,7946,{ports}")),
+                egress_tcp_ports: Some(&tcp),
+                egress_udp_ports: Some(&udp),
                 ..Default::default()
             },
         )
         .await?;
-    db.select_ci_preset(&preset.id).await
+    Ok(())
 }

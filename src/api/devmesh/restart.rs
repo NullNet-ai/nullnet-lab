@@ -119,10 +119,7 @@ pub(super) async fn run(
         };
         let trial = async {
             let (source, service) = if manager.ip == proxy.ip {
-                (
-                    worker,
-                    ["api", "orders", "search", "orders", "ledger"][index],
-                )
+                (worker, ["api", "search", "api", "search", "api"][index])
             } else {
                 (
                     manager,

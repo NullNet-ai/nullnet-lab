@@ -82,6 +82,8 @@ async def https(proxy, service, name, context, source, trace, direct_task=None):
             size = next(int(line.split(b":", 1)[1]) for line in head.splitlines()
                         if line.lower().startswith(b"content-length:"))
             body = json.loads(await reader.readexactly(size))
+            if body.get("tls") is not bool(direct_task):
+                raise ValueError("Unexpected TLS termination on the benchmark path")
             if direct_task and body.get("task") != direct_task:
                 raise ValueError("The original Swarm task did not serve this request")
             if head.split()[1] != b"200" or body.get("service") != name or body.get("trace") != trace:

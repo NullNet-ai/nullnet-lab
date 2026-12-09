@@ -143,7 +143,9 @@ export function DevelopmentMesh({ topology, nodes, onChanged }: { topology: Topo
   const ready = nodes.filter(n => n.topology_id === topology.id && n.status === 'occupied').length === 2
 
   const ports = (topology.egress_tcp_ports ?? '80,443,2377,7946').split(',').map(p => p.trim()).filter(Boolean)
-  const missing = Array.from({ length: 10 }, (_, i) => String(20443 + i)).filter(p => !ports.includes(p))
+  const udp = (topology.egress_udp_ports ?? '53,123,7946,4789').split(',').map(p => p.trim()).filter(Boolean)
+  const missing = ['443', '20449'].filter(p => !ports.includes(p))
+  const needsUdp = !udp.includes('20452')
 
   async function enablePorts() {
     setStarting(true)
@@ -151,7 +153,7 @@ export function DevelopmentMesh({ topology, nodes, onChanged }: { topology: Topo
     try {
       await fetchJson(API.topologies + '/' + topology.id, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ egress_tcp_ports: [...ports, ...missing].join(',') }),
+        body: JSON.stringify({ egress_tcp_ports: [...ports, ...missing].join(','), egress_udp_ports: [...new Set([...udp, '20452'])].join(',') }),
       })
       onChanged()
     } catch (err) {
@@ -175,10 +177,10 @@ export function DevelopmentMesh({ topology, nodes, onChanged }: { topology: Topo
   }
 
   return <div className="space-y-2 text-sm">
-    <p>Install ten HTTPS services across a Swarm manager and worker. Both nodes call all ten ingress endpoints. Every service sends and receives same-host and cross-host backend calls and sends egress traffic.</p>
+    <p>Install eight HTTPS services, one TCP service and one UDP service across a Swarm manager and worker. Both nodes call all ten ingress endpoints. Every service sends and receives same-host and cross-host backend calls and sends egress traffic.</p>
     {ready && <SwarmInventory key={data?.status} url={url + '/inventory'} />}
     {!ready && <p>Deploy an encrypted VXLAN topology with exactly two running nodes first.</p>}
-    {missing.length > 0 && <p>Remote ingress probes need outbound TCP 20443–20452 on the test nodes.{' '}
+    {(missing.length > 0 || needsUdp) && <p>Remote ingress probes need outbound TCP 443 and 20449, and UDP 20452 on the test nodes.{' '}
       <button className="underline" disabled={starting || running} onClick={enablePorts}>Add probe ports to topology config</button>
     </p>}
     <p>Deploy after changing the firewall configuration.</p>

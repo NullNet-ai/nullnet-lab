@@ -41,7 +41,25 @@ class DevelopmentMeshTests(unittest.TestCase):
                     with socket.create_connection(server.server_address):
                         url = f"https://127.0.0.1:{server.server_port}/health"
                         with urllib.request.urlopen(url, context=ssl.create_default_context(cafile=cert), timeout=3) as r:
-                            self.assertEqual((r.status, json.load(r)["service"]), (200, "audit"))
+                            body = json.load(r)
+                            self.assertEqual((r.status, body["service"], body["tls"]), (200, "audit", True))
+                        with urllib.request.urlopen(url.replace("https:", "http:"), timeout=3) as r:
+                            self.assertIs(json.load(r)["tls"], False)
+                        payload = b'{"path":"/health","trace":"wire-test"}'
+                        with patch.dict(os.environ, INGRESS_PROTOCOL="tcp"), socket.create_connection(server.server_address, 3) as tcp:
+                            tcp.sendall(payload + b"\n")
+                            with tcp.makefile("rb") as stream:
+                                status, body = json.loads(stream.readline())
+                            self.assertEqual((status, body["trace"]), (200, "wire-test"))
+                        with mesh_service.socketserver.ThreadingUDPServer(("127.0.0.1", 0), mesh_service.Datagram) as udp:
+                            receiver = threading.Thread(target=udp.handle_request)
+                            receiver.start()
+                            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+                                client.settimeout(3)
+                                client.sendto(payload, udp.server_address)
+                                status, body = json.loads(client.recv(65535))
+                            receiver.join()
+                            self.assertEqual((status, body["trace"]), (200, "wire-test"))
                 finally:
                     server.shutdown()
                     thread.join()
@@ -56,10 +74,10 @@ class DevelopmentMeshTests(unittest.TestCase):
         self.assertEqual(list(mesh.session_rows(request, 100, 3)), [{"id": 5}, {"id": 4}])
 
     def test_listener_readiness_requires_all_ports_owned_by_the_proxy(self):
-        def sockets(last_pid):
-            return "\n".join(f"LISTEN 0 128 0.0.0.0:{port} *:* users:((proxy,pid={pid},fd=4))"
-                             for port, pid in zip(mesh.INGRESS.values(), ["12"] * 9 + [last_pid]))
-        with patch.object(mesh, "cmd", side_effect=["12", sockets("112"), "12", sockets("12")]), \
+        def sockets(ports, pid):
+            return "\n".join(f"LISTEN 0 128 0.0.0.0:{port} *:* users:((proxy,pid={pid},fd=4))" for port in ports)
+        tcp, udp = sockets([443, 20449], 12), sockets([20452], 12)
+        with patch.object(mesh, "cmd", side_effect=["12", tcp, sockets([20452], 112), "12", tcp, udp]), \
              patch.object(mesh.time, "sleep") as wait:
             mesh.wait_for_listeners()
             wait.assert_called_once()
@@ -125,12 +143,18 @@ class DevelopmentMeshTests(unittest.TestCase):
         self.assertEqual(len(services), 10)
         self.assertEqual(len(mesh.MANAGER), 5)
         self.assertEqual(set(mesh.PORT.values()), {row["port"] for row in policy})
+        self.assertEqual([r["protocol"] for r in policy].count("http"), 8)
+        self.assertEqual({mesh.PROTOCOL["web"], mesh.PROTOCOL["api"]}, {"http"})
         for row in policy:
             name = row["name"].split(".")[0]
             spec = services[name]
             self.assertEqual(row["docker_container"], mesh.stack + "_" + name)
             self.assertEqual(row["backends"], list(json.loads(spec["environment"]["PEERS"])))
-            self.assertEqual(row["listen_port"], mesh.INGRESS[name])
+            if row["protocol"] == "http":
+                self.assertNotIn("listen_port", row)
+            else:
+                self.assertEqual(row["protocol"], {"orders": "tcp", "ledger": "udp"}[name])
+                self.assertEqual(row["listen_port"], mesh.INGRESS[name])
             for outgoing in [mesh.PEERS[name], [n for n in mesh.ENTRIES if name in mesh.PEERS[n]]]:
                 self.assertEqual({peer in mesh.MANAGER for peer in outgoing}, {True, False})
             self.assertEqual(spec["networks"], [name])

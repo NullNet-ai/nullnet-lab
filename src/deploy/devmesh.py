@@ -3,6 +3,7 @@ from collections import Counter
 import contextlib
 import concurrent.futures
 import hashlib
+import http.client
 import http.cookiejar
 import http.server
 import ipaddress
@@ -17,6 +18,7 @@ import struct
 import subprocess
 import sys
 import threading
+import tomllib
 import time
 import urllib.request
 
@@ -46,7 +48,8 @@ for i, name in enumerate(ENTRIES):
     PEERS[name] = list(dict.fromkeys([*MESH[name], local_next, remote]))
 SINK = "198.18.255.241"
 IMAGE = "python:3.13-alpine"
-INGRESS = {n: 20443 + i for i, n in enumerate(ENTRIES)}
+PROTOCOL = {n: {"orders": "tcp", "ledger": "udp"}.get(n, "http") for n in MESH}
+INGRESS = {n: {"orders": 20449, "ledger": 20452}.get(n, 443) for n in MESH}
 
 
 def cmd(*args, data=None, timeout=90):
@@ -66,7 +69,9 @@ def policy():
         lines.extend(["[[services]]", f'name = "{domain(name)}"',
                       f'docker_container = "{stack}_{name}"', f"port = {PORT[name]}",
                       "backends = " + json.dumps([domain(d) for d in deps])])
-        lines.extend(["timeout = 60", 'protocol = "tcp"', f"listen_port = {INGRESS[name]}"])
+        lines.extend(["timeout = 60", f'protocol = "{PROTOCOL[name]}"'])
+        if PROTOCOL[name] != "http":
+            lines.append(f"listen_port = {INGRESS[name]}")
     return "\n".join(lines)
 
 
@@ -119,6 +124,7 @@ def compose(manager, worker):
         services[name] = {
             "image": IMAGE, "command": ["python3", "/srv/service.py"],
             "environment": {"SERVICE": domain(name), "TASK_ID": "{{.Task.ID}}", "PORT": str(PORT[name]),
+                            "INGRESS_PROTOCOL": PROTOCOL[name],
                             "DEPENDENCIES": json.dumps({domain(d): PORT[d] for d in deps}),
                             "PEERS": json.dumps({domain(d): PORT[d] for d in PEERS[name]})},
             "configs": [{"source": "app", "target": "/srv/service.py"},
@@ -141,8 +147,9 @@ def certificates():
         cmd("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
             "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
             "-days", "3650", "-subj", "/CN=" + stack, "-keyout", root / "ca.key", "-out", ca)
-    for name in MESH:
-        crt, key = root / (name + "-crt.pem"), root / (name + "-key.pem")
+    for name in [*MESH, "*"]:
+        label = "ingress" if name == "*" else name
+        crt, key = root / (label + "-crt.pem"), root / (label + "-key.pem")
         if crt.exists() and key.exists() and subprocess.run(["openssl", "x509", "-in", crt, "-checkend", "86400", "-noout"], stdout=subprocess.DEVNULL).returncode == 0:
             continue
         csr = cmd("openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
@@ -175,9 +182,10 @@ def api(require_probe_ports=False):
     if env.get(b"NET_TYPE", b"").upper() != b"VXLAN" or env.get(b"ENCRYPTION_ENABLED", b"true").lower() in (b"false", b"no", b"0"):
         raise RuntimeError("Deploy Nullnet with encrypted VXLAN enabled first")
     if require_probe_ports:
-        allowed = {p.strip() for p in env.get(b"EGRESS_ALLOW_TCP_PORTS", b"").decode().split(",")}
-        if not all(str(p) in allowed for p in INGRESS.values()):
-            raise RuntimeError("Add TCP 20443–20452 to the topology egress allowlist and deploy the configuration before running remote ingress probes")
+        for transport, required in [(b"TCP", {443, INGRESS["orders"]}), (b"UDP", {INGRESS["ledger"]})]:
+            allowed = env.get(b"EGRESS_ALLOW_" + transport + b"_PORTS", b"").decode().split(",")
+            if not all(str(port) in allowed for port in required):
+                raise RuntimeError(f"Mesh probes require outbound {transport.decode()} ports {sorted(required)}")
     invocation = cmd("systemctl", "show", "nullnet-server", "-p", "InvocationID", "--value")
     cmd("journalctl", f"_SYSTEMD_INVOCATION_ID={invocation}", "--grep", r"\[geo\] enrichment disabled by IPINFO_DISABLED", "-n1", "--quiet")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
@@ -212,10 +220,12 @@ def wait_for_listeners():
     deadline = time.monotonic() + 45
     while True:
         pid = cmd("systemctl", "show", "nullnet-proxy", "-p", "MainPID", "--value")
-        sockets = cmd("ss", "-H", "-lntp")
-        ports = {int(row.split()[3].rsplit(":", 1)[1]) for row in sockets.splitlines()
-                 if f"pid={pid}," in row}
-        missing = [f"{name}:{port}" for name, port in INGRESS.items() if port not in ports]
+        missing = []
+        for proto, ports in (("t", {443, INGRESS["orders"]}), ("u", {INGRESS["ledger"]})):
+            sockets = cmd("ss", "-H", "-lnp" + proto)
+            owned = {int(row.split()[3].rsplit(":", 1)[1]) for row in sockets.splitlines()
+                     if f"pid={pid}," in row}
+            missing.extend(str(port) for port in sorted(ports - owned))
         if not missing:
             return
         if time.monotonic() >= deadline:
@@ -271,7 +281,12 @@ def sink(run, *ingress_target):
                 proxy, service = ingress_target
                 tcp = resources.enter_context(socket.create_connection((proxy, INGRESS[service]), timeout=8))
                 tls = ssl.create_default_context(cafile=root / "public-ca.pem")
-                resources.enter_context(tls.wrap_socket(tcp, server_hostname=domain(service)))
+                held = resources.enter_context(tls.wrap_socket(tcp, server_hostname=domain(service)))
+                held.sendall(f"GET /hold HTTP/1.1\r\nHost: {domain(service)}\r\nConnection: close\r\n\r\n".encode())
+                reply = resources.enter_context(http.client.HTTPResponse(held))
+                reply.begin()
+                if reply.status != 200 or reply.read(1) != b"x":
+                    raise RuntimeError("Held HTTP request did not reach the application")
             server = resources.enter_context(Responder((SINK, 18080), Handler))
             if not ingress_target:
                 udp = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
@@ -506,12 +521,28 @@ def check_tree(body, name, trace, fault):
 
 def ingress(entry, proxy, client, trace, path, fault=False, observed=None, timeout=90):
     port, name = INGRESS[entry], domain(entry)
-    result = cmd("curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", str(timeout),
-                 "--connect-timeout", "5", "--interface", client, "--cacert", root / "public-ca.pem", "--resolve", f"{name}:{port}:{proxy}",
-                 "-H", "X-Lab-Trace: " + trace, "-H", "X-Lab-Fault: " + ("audit" if fault else ""),
-                 "-w", "\n%{http_code}", f"https://{name}:{port}/{path}", timeout=timeout + 5)
-    raw, code = result.rsplit("\n", 1)
-    body = json.loads(raw)
+    if PROTOCOL[entry] != "http":
+        payload = json.dumps({"path": "/" + path, "trace": trace, "fault": "audit" if fault else ""}).encode()
+    if PROTOCOL[entry] == "tcp":
+        with socket.create_connection((proxy, port), timeout, (client, 0)) as sock, sock.makefile("rb") as stream:
+            sock.sendall(payload + b"\n")
+            code, body = json.loads(stream.readline(65536))
+    elif PROTOCOL[entry] == "udp":
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind((client, 0))
+            sock.connect((proxy, port))
+            sock.settimeout(timeout)
+            sock.send(payload)
+            code, body = json.loads(sock.recv(65535))
+    else:
+        result = cmd("curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", str(timeout),
+                     "--connect-timeout", "5", "--interface", client, "--cacert", root / "public-ca.pem", "--resolve", f"{name}:{port}:{proxy}",
+                     "-H", "X-Lab-Trace: " + trace, "-H", "X-Lab-Fault: " + ("audit" if fault else ""),
+                     "-w", "\n%{http_code}", f"https://{name}:{port}/{path}", timeout=timeout + 5)
+        raw, code = result.rsplit("\n", 1)
+        body = json.loads(raw)
+        if body.get("tls") is not False:
+            raise ValueError(f"{entry}: TLS terminated at the wrong endpoint")
     if path == "chain":
         expected = check_tree(body, entry, trace, fault)
     else:
@@ -665,7 +696,7 @@ def traffic(role, proxy, run, client, warmup=False):
             for check in checks:
                 observed.update(check.result())
             observed.update(outbound.result())
-            report.append(f"Round {round_id}: {placement} client-to-proxy ingress from {client} to {proxy}: 10/10 services HTTP 200 on /health, /peers and /chain. Egress HTTP 200 from " + ", ".join(mine))
+            report.append(f"Round {round_id}: {placement} client-to-proxy ingress from {client} to {proxy}: 8 HTTPS routes, 1 TCP relay and 1 UDP relay verified on /health, /peers and /chain. Egress HTTP 200 from " + ", ".join(mine))
     if warmup:
         return
     code = ingress("web", proxy, client, run + role + "-fault", "chain", fault=True)
@@ -765,6 +796,46 @@ def main(action, args):
             cmd("docker", "swarm", "join", "--advertise-addr", args[1], "--token", token_path.read_text().strip(), args[0] + ":2377")
         finally:
             token_path.unlink(missing_ok=True)
+    elif action == "current-ingress":
+        rows = tomllib.loads(api()(f"service-config/{stack}/export").decode())["services"]
+        expected = {domain(n): (PROTOCOL[n], None if PROTOCOL[n] == "http" else INGRESS[n]) for n in MESH}
+        actual = {r["name"]: (r.get("protocol", "http"), r.get("listen_port")) for r in rows}
+        cert = root / "ingress-crt.pem"
+        pid = cmd("systemctl", "show", "nullnet-server", "-p", "MainPID", "--value")
+        installed = Path(f"/proc/{pid}/cwd/certs") / domain("*") / "fullchain.pem"
+        print(json.dumps(actual == expected and cert.exists() and installed.exists()
+              and installed.read_bytes() == cert.read_bytes()
+              and any((installed.parent / k).is_file() for k in ("privkey.pem", "privkey.enc"))
+              and subprocess.run(["openssl", "x509", "-in", cert, "-noout", "-checkend", "86400"],
+                                 stdout=subprocess.DEVNULL).returncode == 0))
+    elif action == "current-fixture":
+        ids = cmd("docker", "service", "ls", "-q", "--filter", "label=com.docker.stack.namespace=" + stack).split()
+        expected = resource("app", "service.py")["name"]
+        running = cmd("docker", "service", "ps", "-q", "--no-trunc", "--filter", "desired-state=running", *ids).split() if ids else []
+        tasks = json.loads(cmd("docker", "inspect", "--type", "task", *running)) if running else []
+        count = sum(REPLICATED.get(name, 1) for name in MESH)
+        print(json.dumps(len(ids) == len(MESH) and len(tasks) == count and all(
+            t["Status"]["State"] == "running" and any(c["ConfigName"] == expected
+            for c in t["Spec"]["ContainerSpec"].get("Configs", [])) for t in tasks)))
+    elif action == "ingress-cert":
+        print((root / "ingress-crt.pem").read_text())
+    elif action == "ingress-key":
+        print((root / "ingress-key.pem").read_text())
+    elif action == "install-cert":
+        pid = cmd("systemctl", "show", "nullnet-server", "-p", "MainPID", "--value")
+        dest = Path(f"/proc/{pid}/cwd").resolve() / "certs" / domain("*")
+        dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+        leaf = (root / "ingress-crt.pem").read_bytes()
+        if not ((dest / "fullchain.pem").exists() and (dest / "fullchain.pem").read_bytes() == leaf
+                and any((dest / k).is_file() for k in ("privkey.pem", "privkey.enc"))):
+            os.umask(0o077)
+            (dest / "privkey.enc").unlink(missing_ok=True)
+            for filename, data in [("fullchain.pem", leaf), ("privkey.pem", (root / "ingress-key.pem").read_bytes())]:
+                tmp = dest / (filename + ".new")
+                tmp.write_bytes(data)
+                tmp.replace(dest / filename)
+        if args == ["transferred"]:
+            (root / "ingress-key.pem").unlink(missing_ok=True)
     elif action == "import":
         api()(f"service-config/{stack}/import", policy().encode(), "application/toml")
     elif action == "preflight":
@@ -781,6 +852,9 @@ def main(action, args):
             cmd("docker", "pull", IMAGE, timeout=180)
     elif action == "endpoints":
         for name, port in INGRESS.items():
+            if PROTOCOL[name] != "http":
+                print(f"{domain(name)}: {PROTOCOL[name].upper()} {args[0]}:{port}")
+                continue
             print(f"curl --cacert {root}/public-ca.pem --resolve {domain(name)}:{port}:{args[0]} https://{domain(name)}:{port}/chain")
     elif action == "ca":
         print((root / "ca.pem").read_text())
