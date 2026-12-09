@@ -266,6 +266,71 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(seen[:4], seen[4:])
         asyncio.run(run())
 
+    def test_fixed_load_cancels_pending_requests_on_failure(self):
+        async def run(warm):
+            cancelled = asyncio.Event()
+            async def https(*args):
+                tag = args[-1]
+                if tag == "prime":
+                    return
+                if tag.endswith("-1"):
+                    raise ValueError("invalid response")
+                try:
+                    await asyncio.sleep(10)
+                finally:
+                    cancelled.set()
+            with patch.object(bench, "https", https), patch.object(bench.ssl, "create_default_context"):
+                mesh.root = Path(".")
+                with self.assertRaisesRegex(bench.FixedTrialFailed, "invalid response"):
+                    await asyncio.wait_for(bench.load("host", "api", ipaddress.ip_network("127.64.0.0/16"),
+                        20, 120, bench.time.monotonic()+0.1, warm=warm, fixed=True), timeout=2)
+            self.assertTrue(cancelled.is_set())
+        for warm in (False, True):
+            asyncio.run(run(warm))
+
+    def test_fixed_load_fails_on_skipped_arrival_or_cold_deadline(self):
+        async def run():
+            async def stalled(*args):
+                await asyncio.sleep(10)
+            with patch.object(bench, "https", stalled), patch.object(bench.ssl, "create_default_context"):
+                mesh.root = Path(".")
+                for delay, reason in [(0.5, "scheduler late"), (0, "missed 1s")]:
+                    with self.assertRaisesRegex(bench.FixedTrialFailed, reason):
+                        await asyncio.wait_for(bench.load("host", "api", ipaddress.ip_network("127.64.0.0/16"),
+                            4, 120, bench.time.monotonic()-delay, fixed=True), timeout=2)
+        asyncio.run(run())
+
+    def test_fixed_control_fails_on_current_or_recent_mode_violation(self):
+        for guard, elapsed, mode, history, mux, dedicated in [
+            ("cold", 5, "multiplexing", [], 1, 0),
+            ("cold", 5, "normal", [{"state":"recovery", "age_ms":1000}], 0, 1),
+            ("multiplexed", 65, "normal", [], 1, 1),
+        ]:
+            node = {"ip":"host", "ingress_control":{"state":mode, "recent_states":history},
+                    "ingress_groups":{"multiplexed":mux, "dedicated":dedicated},
+                    "pressure_windows":[], "setup_pressure_windows":[]}
+            with patch.object(mesh, "api", return_value=lambda _: json.dumps([node])), \
+                 patch.object(bench.time, "monotonic", return_value=elapsed):
+                with self.assertRaises(bench.FixedTrialFailed):
+                    bench.observe("host", "host", 120, 0, guard)
+
+    def test_finish_removes_only_the_trial_files_and_checks_idle_state(self):
+        token = "1" * 32
+        with tempfile.TemporaryDirectory() as directory, patch.object(mesh, "root", Path(directory)), \
+                patch.object(mesh, "cmd", return_value="") as cmd, patch.object(restart, "bpf_objects") as bpf:
+            own = [mesh.root / f"benchmark-{token}-{name}.json" for name in ("web", "api")]
+            other = mesh.root / ("benchmark-" + "2"*32 + "-web.json")
+            for path in [*own, other]:
+                path.touch()
+            self.assertTrue(bench.finish_trial(token))
+            self.assertTrue(other.exists())
+            self.assertFalse(any(path.exists() for path in own))
+            self.assertIn(f"nnlab-op-{token}-*.service", cmd.call_args.args)
+            bpf.assert_called_once()
+            (mesh.root / "benchmark-limits.json").write_text(json.dumps([token, {}]))
+            with self.assertRaisesRegex(RuntimeError, "still owns"):
+                bench.finish_trial(token)
+
     def test_scout_excludes_https_completed_after_the_offer_window(self):
         pool = ipaddress.ip_network("127.64.0.0/16")
         endpoint = {"opened": {"1": 0}, "closed": {"1": 63}}

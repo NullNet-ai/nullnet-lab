@@ -95,7 +95,11 @@ def cold_latency(samples):
             "max_ms": round(1000 * ordered[-1], 2) if ordered else None}
 
 
-async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0):
+class FixedTrialFailed(RuntimeError):
+    pass
+
+
+async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0, fixed=False):
     context = ssl.create_default_context(cafile=mesh.root / "public-ca.pem")
     name = mesh.domain(service)
     pending, ok, errors = set(), [], []
@@ -106,13 +110,22 @@ async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0
     async def request(i, scheduled):
         try:
             source = str(pool.network_address + (1 if warm else offset + i + 1))
-            await https(proxy, service, name, context, source, f"{start}-{i}")
+            if fixed and not warm:
+                async with asyncio.timeout_at(scheduled + 1):
+                    await https(proxy, service, name, context, source, f"{start}-{i}")
+            else:
+                await https(proxy, service, name, context, source, f"{start}-{i}")
             finished = time.monotonic()
+            if fixed and not warm and finished - scheduled > 1:
+                raise TimeoutError()
             slot = int(finished - start)
             if 0 <= slot < duration:
                 bins[slot] += 1
             ok.append(i)
         except Exception as error:
+            if fixed:
+                reason = "missed 1s HTTPS deadline" if not warm and isinstance(error, TimeoutError) else repr(error)
+                raise FixedTrialFailed(f"{service}: request {i+1} at +{scheduled-start:.2f}s: {reason}") from error
             failures[type(error).__name__] += 1
             if len(errors) < 3:
                 errors.append(repr(error))
@@ -126,17 +139,31 @@ async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0
             await https(proxy, service, name, context, str(pool.network_address+1), "prime")
             if time.monotonic() >= start:
                 raise RuntimeError("Warm network setup missed the measurement start")
-        for i in range(rate * duration):
-            deadline = start + i / rate
-            await asyncio.sleep(max(0, deadline - time.monotonic()))
-            if len(pending) >= MAX_IN_FLIGHT or time.monotonic() - deadline > 0.25:
-                skipped["concurrency cap" if len(pending) >= MAX_IN_FLIGHT else "scheduler late"] += 1
-                continue
-            task = asyncio.create_task(request(i, deadline))
-            pending.add(task)
-            task.add_done_callback(pending.discard)
-        if pending:
-            await asyncio.gather(*pending)
+        try:
+            async with asyncio.TaskGroup() if fixed else contextlib.nullcontext() as group:
+                spawn = group.create_task if fixed else asyncio.create_task
+                for i in range(rate * duration):
+                    deadline = start + i / rate
+                    await asyncio.sleep(max(0, deadline - time.monotonic()))
+                    if fixed and warm and i and i % (5 * rate) == 0:
+                        end = i // rate
+                        if not any(bins[end-5:end]):
+                            raise FixedTrialFailed(f"{service}: zero warm HTTPS completions from {end-5}s to {end}s")
+                    if len(pending) >= MAX_IN_FLIGHT or time.monotonic() - deadline > 0.25:
+                        reason = "concurrency cap" if len(pending) >= MAX_IN_FLIGHT else "scheduler late"
+                        if fixed:
+                            raise FixedTrialFailed(f"{service}: skipped request {i+1} at +{i/rate:.2f}s ({reason})")
+                        skipped[reason] += 1
+                        continue
+                    task = spawn(request(i, deadline))
+                    pending.add(task)
+                    task.add_done_callback(pending.discard)
+                if pending:
+                    await asyncio.gather(*pending)
+            if fixed and warm and not any(bins[-5:]):
+                raise FixedTrialFailed(f"{service}: zero warm HTTPS completions in final 5s")
+        except* FixedTrialFailed as errors_group:
+            raise errors_group.exceptions[0] from None
     missed = sum(skipped.values())
     if warm:
         windows = [sum(bins[i:i+5])/5 for i in range(0,duration,5)]
@@ -194,7 +221,7 @@ def watch(side, service, pool, remote, duration, start, monitor_memory=False, sa
     return {"opened": opened, "closed": closed, "encrypted": encrypted}
 
 
-def observe(host, proxy, duration, start):
+def observe(host, proxy, duration, start, guard=None):
     request = mesh.api()
     samples = []
     transitions = set()
@@ -217,6 +244,20 @@ def observe(host, proxy, duration, start):
         samples.append([round(elapsed, 3), control["state"],
                         waits[0]["waiters"] if waits and waits[0]["age_ms"] < 2500 else 0,
                         setups[0]["in_flight"] if setups and setups[0]["age_ms"] < 2500 else 0, groups["multiplexed"], groups["dedicated"]])
+        if guard == "cold" and (transitions - {"normal"} or
+                (0 <= elapsed <= duration and (control["state"] != "normal" or groups["multiplexed"]))):
+            raise FixedTrialFailed(f"{host}: dedicated control left normal or admitted multiplexed ingress at +{elapsed:.1f}s")
+        if guard == "multiplexed" and COLD_LEAD <= elapsed < duration and (
+                groups["dedicated"] or not groups["multiplexed"]):
+            raise FixedTrialFailed(f"{host}: missing multiplexed-only ingress during overlap at +{elapsed:.1f}s")
+        if guard in ("cold", "multiplexed") and len(samples) >= 2 and samples[-2][0] < COLD_LEAD + 40 <= samples[-1][0]:
+            means = []
+            for begin in (COLD_LEAD, COLD_LEAD + 20):
+                pending = [s[2] + s[3] for s in samples if begin <= s[0] < begin + 20]
+                if pending:
+                    means.append(round(sum(pending) / len(pending), 2))
+            if len(means) == 2 and means[1] > means[0] + 2:
+                raise FixedTrialFailed(f"{host}: mean pending work rose from {means[0]} to {means[1]} in the second overlap window")
         idle = not sum(groups.values())
         if elapsed >= duration + DRAIN or (elapsed > duration + 12 and idle):
             break
@@ -478,7 +519,7 @@ def clean_kernel():
                for mark in mesh.re.findall(r"mark (0x[0-9a-fA-F]+)", policies)):
             return False
         links = json.loads(mesh.cmd("ip", "-j", "link", "show"))
-        if any(mesh.re.fullmatch(r"(?:macsec-\d+[cs]|br_\d+_[cs]|veth-\d+-[cs]|nnv_\d+_[cs]|nnp_(?:t[0-9a-f]+|m[0-9a-f]+[cs]|w\d+[cs]|(?:plain|esp)\d+))", x["ifname"])
+        if any(mesh.re.fullmatch(r"(?:macsec-\d+[cs]|br_\d+_[cs]|veth-\d+-[cs]|nnv_\d+_[cs]|nnp_(?:g[0-9a-f]+|t[0-9a-f]+|m[0-9a-f]+[cs]|w\d+[cs]|(?:plain|esp)\d+))", x["ifname"])
                for x in links):
             return False
         if any(g["vnis"] for g in json.loads(mesh.cmd("bridge", "-j", "vni", "show"))
@@ -488,12 +529,39 @@ def clean_kernel():
         if not names:
             raise RuntimeError("Mesh tasks unavailable during recovery check")
         for pid in mesh.cmd("docker", "inspect", "-f", "{{.State.Pid}}", *names).splitlines():
-            if route_ids(["nsenter", "-t", pid, "-n"]):
+            prefix = ["nsenter", "-t", pid, "-n"]
+            if route_ids(prefix):
+                return False
+            if any(mesh.re.fullmatch(r"nnp_\d+[cs]", link["ifname"])
+                   for link in json.loads(mesh.cmd(*prefix, "ip", "-j", "link", "show"))):
                 return False
         return True
     mesh.wait_for(quiet, 200, "Nullnet kernel networks and endpoint routes to drain", interval=1)
     if os.environ.get("NNLAB_ROLE_UNIT"):
         require_free_prefix(CHECK_POOLS[1])
+    return True
+
+
+def finish_trial(token):
+    if not mesh.re.fullmatch(r"[0-9a-f]{32}", token):
+        raise ValueError("Invalid benchmark operation ID")
+    for service in ("web", "api"):
+        (mesh.root / f"benchmark-{token}-{service}.json").unlink(missing_ok=True)
+    lease = mesh.root / "benchmark-limits.json"
+    if lease.exists() and json.loads(lease.read_text())[0] == token:
+        raise RuntimeError("Benchmark still owns the forced service limits")
+    # A stop can land between scheduling the watchdog and writing its lease.
+    timer = f"nnlab-bench-restore-{token}.timer"
+    if mesh.cmd("systemctl", "list-units", "--no-legend", "--plain", timer):
+        mesh.cmd("systemctl", "stop", timer)
+    patterns = [f"nnlab-op-{token}-*.service", f"nnlab-route-nnlab-op-{token}-*.service",
+                f"nnlab-bench-restore-{token}.timer", f"nnlab-bench-restore-{token}.service"]
+    def units_gone():
+        return not mesh.cmd("systemctl", "list-units", "--no-legend", "--plain",
+                            "--state=activating,active,deactivating,failed", *patterns)
+    mesh.wait_for(units_gone, 10, "benchmark workers, source routes and policy watchdog to retire", interval=0.25)
+    from mesh_restart import bpf_objects
+    bpf_objects()  # Shared idle-map checks used by the traffic suite.
     return True
 
 
@@ -683,6 +751,8 @@ def main():
     if action == "controllers-normal":
         nodes = {n["ip"]: n for n in json.loads(mesh.api()("nodes/" + mesh.stack))}
         return all(nodes[ip]["ingress_control"]["state"] == "normal" for ip in args)
+    if action == "finish":
+        return finish_trial(*args)
     if action == "clean-control":
         return clean_control(*args)
     if action == "clean-kernel":
@@ -697,27 +767,26 @@ def main():
     if action == "clock":
         return time.monotonic()
     if action == "summary-mixed":
-        local_service, remote_service, rate, duration, phase = args
+        local_service, remote_service, rate, duration, phase, *tokens = args
+        prefix = f"benchmark-{tokens[0]}" if tokens else "benchmark"
         rate, duration = int(rate), int(duration)
         paths = {}
         for label, service, subnet in (("Same-host", local_service, "127.64.0.0/16"),
                                        ("Cross-host", remote_service, "198.19.0.0/16")):
             paths[label] = summarize(service, ipaddress.ip_network(subnet), rate, duration,
-                                     mesh.root / f"benchmark-{service}.json")
+                                     mesh.root / f"{prefix}-{service}.json")
         return combine(paths, rate, duration, phase == "warm")
-    service, proxy, remote, subnet, rate, duration, start = args
+    service, proxy, remote, subnet, rate, duration, start, *guards = args
     pool = ipaddress.ip_network(subnet)
     rate, duration, start = int(rate), int(duration), float(start)
-    if action == "warm":
-        return asyncio.run(load(proxy, service, pool, rate, duration, start, warm=True))
-    if action == "load":
-        return asyncio.run(load(proxy, service, pool, rate, duration, start))
+    if action in ("warm", "load"):
+        return asyncio.run(load(proxy, service, pool, rate, duration, start, warm=action == "warm", fixed=bool(guards)))
     if action in ("proxy", "task", "benchmark-task", "macsec-task"):
         monitor_memory = action in ("benchmark-task", "macsec-task")
         return watch("task" if monitor_memory else action, service, pool, remote, duration, start,
                      monitor_memory=monitor_memory, sample_macsec=action == "macsec-task")
     if action == "observe":
-        return observe(remote, proxy, duration, start)
+        return observe(remote, proxy, duration, start, *guards)
     if action == "summary":
         return summarize(service, pool, rate, duration, mesh.root / f"benchmark-{service}.json")
     raise ValueError(action)
@@ -726,4 +795,7 @@ def main():
 if __name__ == "__main__":
     # systemctl stop must unwind source_route() on a cancelled load.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
-    print(json.dumps(main()))
+    try:
+        print(json.dumps(main()))
+    except FixedTrialFailed as error:
+        sys.exit(str(error))

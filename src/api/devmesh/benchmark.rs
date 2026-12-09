@@ -99,6 +99,32 @@ pub(super) async fn clean(server: &Host, first: &Host, second: &Host) -> anyhow:
     Ok(())
 }
 
+pub(super) async fn finish(
+    server: &Host,
+    first: &Host,
+    second: &Host,
+    token: &str,
+) -> anyhow::Result<()> {
+    let (a, b) = tokio::join!(first.stop_units(token), second.stop_units(token));
+    let restore = server.bench(&format!("restore {token}")).await;
+    let drain = clean(server, first, second).await;
+    async fn verify(host: &Host, token: &str) -> anyhow::Result<String> {
+        let cmd = format!(
+            "python3 {}/mesh_benchmark.py {} finish {token}",
+            host.dir, host.stack
+        );
+        super::ssh::exec(&host.ip.to_string(), host.key.path(), &cmd).await
+    }
+    let (left, right) = tokio::join!(verify(first, token), verify(second, token));
+    a?;
+    b?;
+    restore?;
+    drain?;
+    left?;
+    right?;
+    Ok(())
+}
+
 struct Benchmark<'a> {
     server: &'a Host,
     proxy: &'a Host,
@@ -110,7 +136,13 @@ struct Benchmark<'a> {
 }
 
 impl Benchmark<'_> {
-    async fn stage(&self, rate: u32, duration: u32, kind: &str) -> anyhow::Result<Value> {
+    async fn stage(
+        &self,
+        rate: u32,
+        duration: u32,
+        kind: &str,
+        fixed: bool,
+    ) -> anyhow::Result<Value> {
         let warm = kind == "warm";
         let phase = if kind == "controller recovery" {
             kind.to_owned()
@@ -151,14 +183,24 @@ impl Benchmark<'_> {
         } else {
             "benchmark-task"
         };
+        let guard = if fixed {
+            match kind {
+                "cold" => " cold",
+                "cold multiplexed" => " multiplexed",
+                "warm" => " warm",
+                _ => unreachable!(),
+            }
+        } else {
+            ""
+        };
         let commands = [
-            format!("{action} {local} {p}"),
-            format!("{action} {remote} {o}"),
+            format!("{action} {local} {p}{guard}"),
+            format!("{action} {remote} {o}{guard}"),
             format!("proxy {remote} {p}"),
             format!("{near_observer} {local} {p}"),
             format!("benchmark-task {remote} {o}"),
-            format!("observe {local} {s}"),
-            format!("observe {remote} {s}"),
+            format!("observe {local} {s}{guard}"),
+            format!("observe {remote} {s}{guard}"),
         ];
         self.jobs.line(
             self.id,
@@ -186,8 +228,10 @@ impl Benchmark<'_> {
         let (near, far, root, near_task, far_task, near_control, far_control) = match finished {
             Ok(rows) => rows,
             Err(error) => {
-                self.jobs
-                    .line(self.id, format!("{phase} stopped: {error:#}"));
+                self.jobs.line(
+                    self.id,
+                    format!("{phase} stopped at {}/s; cleaning up: {error:#}", rate * 2),
+                );
                 let token = self
                     .proxy
                     .run_token
@@ -201,20 +245,22 @@ impl Benchmark<'_> {
                             .line(self.id, format!("Stopping benchmark roles: {stop:#}"));
                     }
                 }
-                if let Err(drain) = clean(self.server, self.proxy, self.other).await {
-                    return Err(error.context(format!("Benchmark cleanup failed: {drain:#}")));
-                }
                 return Err(error);
             }
         };
         clean(self.server, self.proxy, self.other).await?;
+        let token = self
+            .proxy
+            .run_token
+            .as_deref()
+            .context("Missing benchmark operation ID")?;
         for (service, data) in [
             (self.near, [near, root.clone(), near_task, near_control]),
             (self.far, [far, root, far_task, far_control]),
         ] {
             self.server
                 .write(
-                    &format!("benchmark-{service}.json"),
+                    &format!("benchmark-{token}-{service}.json"),
                     &serde_json::to_string(&data)?,
                 )
                 .await?;
@@ -222,7 +268,7 @@ impl Benchmark<'_> {
         let mut row = self
             .server
             .bench(&format!(
-                "summary-mixed {} {} {rate} {duration} {action}",
+                "summary-mixed {} {} {rate} {duration} {action} {token}",
                 self.near, self.far
             ))
             .await?;
@@ -259,7 +305,7 @@ impl Benchmark<'_> {
         // Idle queues alone cannot recover the controller: it needs successful completions.
         self.jobs
             .line(self.id, "Restoring normal control with light HTTPS traffic");
-        self.stage(1, 35, "controller recovery").await?;
+        self.stage(1, 35, "controller recovery", false).await?;
         ensure!(
             self.server.bench(&state).await? == true,
             "Ingress controller did not recover to normal"
@@ -271,7 +317,7 @@ impl Benchmark<'_> {
         let kind = mode.phase();
         let mut rate = match fixed {
             Some(target) => target / 2,
-            None => self.stage(cap, 10, kind).await?["candidate_per_path"]
+            None => self.stage(cap, 10, kind, false).await?["candidate_per_path"]
                 .as_u64()
                 .context("Missing per-path scout rate")? as u32,
         };
@@ -279,7 +325,7 @@ impl Benchmark<'_> {
             if matches!(mode, Mode::Cold) {
                 self.dedicated_baseline().await?;
             }
-            let row = self.stage(rate, 120, kind).await?;
+            let row = self.stage(rate, 120, kind, fixed.is_some()).await?;
             if mode.confirmed(&row) {
                 return Ok(());
             }

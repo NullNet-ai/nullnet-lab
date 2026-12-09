@@ -556,7 +556,9 @@ struct Host {
 }
 impl Host {
     async fn stop_units(&self, token: &str) -> anyhow::Result<()> {
-        let command = format!("systemctl stop 'nnlab-op-{token}-*.service'");
+        let command = format!(
+            "systemctl stop 'nnlab-op-{token}-*.service' 'nnlab-route-nnlab-op-{token}-*.service'"
+        );
         ssh::exec(&self.ip.to_string(), self.key.path(), &command).await?;
         Ok(())
     }
@@ -660,6 +662,8 @@ async fn execute(
         if action == "run" {
             host.write("mesh_profile.py", include_str!("../deploy/mesh_profile.py"))
                 .await?;
+        }
+        if matches!(action, "run" | "benchmark") {
             host.write("mesh_restart.py", include_str!("../deploy/mesh_restart.py"))
                 .await?;
         }
@@ -741,14 +745,12 @@ async fn execute(
             result = stop.during(trial) => result,
             never = &mut preview => match never {},
         };
-        if stop.requested() {
-            let (a, b) = tokio::join!(manager.stop_work(&token), worker.stop_work(&token));
-            let restore = server.bench(&format!("restore {token}")).await;
-            let drain = benchmark::clean(server, manager, worker).await;
-            a?;
-            b?;
-            restore?;
-            drain?;
+        jobs.line(id, "Checking benchmark cleanup on both nodes");
+        if let Err(cleanup) = benchmark::finish(server, manager, worker, &token).await {
+            return Err(cleanup.context(match &outcome {
+                Ok(()) => "Benchmark cleanup failed".into(),
+                Err(error) => format!("Benchmark cleanup failed after {error:#}"),
+            }));
         }
         return outcome;
     }
