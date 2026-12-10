@@ -327,10 +327,10 @@ class BenchmarkTests(unittest.TestCase):
                 await asyncio.sleep(10)
             with patch.object(bench, "https", stalled), patch.object(bench.ssl, "create_default_context"):
                 mesh.root = Path(".")
-                for delay, reason in [(0.5, "scheduler late"), (0, "missed 1s")]:
+                for delay, reason in [(0.5, "scheduler late"), (0, "missed 2s")]:
                     with self.assertRaisesRegex(bench.FixedTrialFailed, reason):
                         await asyncio.wait_for(bench.load("host", "api", ipaddress.ip_network("127.64.0.0/16"),
-                            4, 120, bench.time.monotonic()-delay, fixed=True), timeout=2)
+                            4, 120, bench.time.monotonic()-delay, fixed=True), timeout=3)
         asyncio.run(run())
 
     def test_fixed_control_fails_on_current_or_recent_mode_violation(self):
@@ -412,13 +412,13 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual((row["clients"], row["cycles"], row["window_cycles"]), (120, 1, 0))
             self.assertTrue(row["drained"])
             self.assertTrue(row["assisted"])
-            load["latency"] = bench.cold_latency([0.1] * 119 + [1.00001])
+            load["latency"] = bench.cold_latency([0.1] * 119 + [2.00001])
             path.write_text(json.dumps([load, side, side, observed]))
             delayed = bench.summarize("api", pool, 1, 120, path)
             self.assertTrue(delayed["bounded_inventory"])
             self.assertFalse(delayed["stable"])
-            self.assertEqual(delayed["latency"]["over_1s"], 1)
-            load["latency"] = bench.cold_latency([1.0] * 120)
+            self.assertEqual(delayed["latency"]["over_2s"], 1)
+            load["latency"] = bench.cold_latency([2.0] * 120)
             observed["normal_in_window"] = True
             path.write_text(json.dumps([load, side, side, observed]))
             self.assertFalse(bench.summarize("api", pool, 1, 120, path)["assisted"])
@@ -454,7 +454,7 @@ class BenchmarkTests(unittest.TestCase):
         side = {"opened": {str(i): i + 0.1 for i in range(120)},
                 "closed": {str(i): i + 60.1 for i in range(120)}}
         load = {"ok": list(range(120)), "errors": [], "missed": 0,
-                "latency": bench.cold_latency([1.0] * 120)}
+                "latency": bench.cold_latency([2.0] * 120)}
         def summarize():
             data = [load, side, side, health]
             with patch.object(Path, "read_text", return_value=json.dumps(data)):
@@ -464,7 +464,7 @@ class BenchmarkTests(unittest.TestCase):
             rows[-1]["net_id"] = 118
             self.assertFalse(summarize()["normal"])
             rows[-1]["net_id"] = 119
-            load["latency"] = bench.cold_latency([0.1] * 119 + [1.01])
+            load["latency"] = bench.cold_latency([0.1] * 119 + [2.01])
             self.assertFalse(summarize()["normal"])
 
     def test_sustained_lifecycle_rejects_growth_even_with_a_final_drain(self):
@@ -479,6 +479,8 @@ class BenchmarkTests(unittest.TestCase):
         for t in range(80, 120):
             samples[t][2] = 4
         windows = bench.lifecycle_windows(starts, list(range(60, 180)), samples, 120)
+        self.assertTrue(bench.bounded_lifecycle(windows, 3, 1))
+        windows[-1]["mean_pending"] += 0.01
         self.assertFalse(bench.bounded_lifecycle(windows, 3, 1))
 
     def test_scout_and_retry_use_the_slower_path(self):

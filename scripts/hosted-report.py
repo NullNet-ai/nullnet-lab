@@ -64,7 +64,7 @@ def summary(report):
             else:
                 lines.append(f"| {mode} | Unconfirmed | — | — | — |")
                 ok = False
-        lines += ["", "| Trial | Offered/s | Skipped | HTTPS errors | Over 1 s | Max HTTPS latency | Drained |", "|---|---:|---:|---:|---:|---:|---|"]
+        lines += ["", "| Trial | Offered/s | Skipped | HTTPS errors | Deadline misses | Max HTTPS latency | Drained |", "|---|---:|---:|---:|---:|---:|---|"]
         for row in report['results']:
             paths = row['paths'].values()
             skips = sum(sum(p.get('skipped', {}).values()) for p in paths)
@@ -73,7 +73,10 @@ def summary(report):
             maximum = "—"
             over = "—"
             if delays and all(d is not None for d in delays):
-                over = str(sum(d["over_1s"] for d in delays))
+                seconds = 2 if all("over_2s" in d for d in delays) else 1
+                key = f"over_{seconds}s"
+                if all(key in d for d in delays):
+                    over = f"{sum(d[key] for d in delays)} over {seconds} s"
                 measured = [d["max_ms"] for d in delays if d["max_ms"] is not None]
                 if measured:
                     maximum = f"{max(measured):.2f} ms"

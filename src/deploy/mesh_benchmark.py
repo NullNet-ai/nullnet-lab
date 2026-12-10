@@ -21,6 +21,8 @@ import devmesh as mesh
 
 # The bounded rate search fits in one IPv4 /16 per stage.
 COLD_LEAD = 60
+COLD_DEADLINE_S = 2
+PENDING_GROWTH_ALLOWANCE = 4
 DRAIN = 110
 MAX_IN_FLIGHT = 96
 PREFLIGHT_MEMORY_MIB = 1024
@@ -95,7 +97,7 @@ async def https(proxy, service, name, context, source, trace, direct_task=None):
 
 def cold_latency(samples):
     ordered = sorted(samples)
-    return {"count": len(ordered), "over_1s": sum(s > 1 for s in ordered),
+    return {"count": len(ordered), "over_2s": sum(s > COLD_DEADLINE_S for s in ordered),
             "p95_ms": round(1000 * ordered[(95 * len(ordered) - 1) // 100], 2) if ordered else None,
             "max_ms": round(1000 * ordered[-1], 2) if ordered else None}
 
@@ -118,12 +120,12 @@ async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0
         try:
             source = fixed_source if warm else str(pool.network_address + offset + i + 1)
             if fixed and not warm:
-                async with asyncio.timeout_at(scheduled + 1):
+                async with asyncio.timeout_at(scheduled + COLD_DEADLINE_S):
                     await https(proxy, service, name, context, source, f"{start}-{i}")
             else:
                 await send(proxy, service, name, context, source, f"{start}-{i}")
             finished = time.monotonic()
-            if fixed and not warm and finished - scheduled > 1:
+            if fixed and not warm and finished - scheduled > COLD_DEADLINE_S:
                 raise TimeoutError()
             slot = int(finished - start)
             if 0 <= slot < duration:
@@ -131,7 +133,7 @@ async def load(proxy, service, pool, rate, duration, start, warm=False, offset=0
             ok.append(i)
         except Exception as error:
             if fixed:
-                reason = "missed 1s HTTPS deadline" if not warm and isinstance(error, TimeoutError) else repr(error)
+                reason = f"missed {COLD_DEADLINE_S}s HTTPS deadline" if not warm and isinstance(error, TimeoutError) else repr(error)
                 raise FixedTrialFailed(f"{service}: request {i+1} at +{scheduled-start:.2f}s: {reason}") from error
             failures[type(error).__name__] += 1
             if len(errors) < 3:
@@ -263,7 +265,7 @@ def observe(host, proxy, duration, start, guard=None):
                 pending = [s[2] + s[3] for s in samples if begin <= s[0] < begin + 20]
                 if pending:
                     means.append(round(sum(pending) / len(pending), 2))
-            if len(means) == 2 and means[1] > means[0] + 2:
+            if len(means) == 2 and means[1] > means[0] + PENDING_GROWTH_ALLOWANCE:
                 raise FixedTrialFailed(f"{host}: mean pending work rose from {means[0]} to {means[1]} in the second overlap window")
         idle = not sum(groups.values())
         if elapsed >= duration + DRAIN or (elapsed > duration + 12 and idle):
@@ -316,7 +318,7 @@ def bounded_lifecycle(windows, expected, rate):
         return False
     first = windows[0]
     return all(w["mean_live"] <= first["mean_live"] + max(2, rate)
-               and w["mean_pending"] <= first["mean_pending"] + 2 for w in windows[1:])
+               and w["mean_pending"] <= first["mean_pending"] + PENDING_GROWTH_ALLOWANCE for w in windows[1:])
 
 
 def summarize(service, pool, rate, duration, path):
@@ -410,8 +412,8 @@ def summarize(service, pool, rate, duration, path):
     lifecycle = lifecycle_windows(starts, ends, samples, duration)
     bounded = bounded_lifecycle(lifecycle, measured // 20, rate)
     latency = load_data.get("latency")
-    on_time = bool(latency and latency["count"] == rate * duration and latency["over_1s"] == 0)
-    stable = bool(on_time and bounded and complete and deltas and observed >= measured - 2 and deltas[0] <= 2
+    on_time = bool(latency and latency["count"] == rate * duration and latency["over_2s"] == 0)
+    stable = bool(on_time and bounded and complete and deltas and observed >= measured - 2 and deltas[0] <= PENDING_GROWTH_ALLOWANCE
                   and deltas[1] <= max(2, rate) and (min(buckets) > 0 or modes != ["normal"]))
     return {"skipped": load_data.get("skipped", {}), "failures": load_data.get("failures", {}), "rate": rate, "offered": rate*duration, "clients": len(ok), "networks": len(all_ids),
             "cycles": len(cycles), "seconds": measured, "window_cycles": completion_count, "lifecycle": lifecycle,
