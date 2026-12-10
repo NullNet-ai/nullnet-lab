@@ -483,6 +483,16 @@ class BenchmarkTests(unittest.TestCase):
         windows[-1]["mean_pending"] += 0.01
         self.assertFalse(bench.bounded_lifecycle(windows, 3, 1))
 
+    def test_pending_growth_depends_on_retirement_in_each_window(self):
+        def window(pending, retired=10):
+            return dict(mean_live=100, mean_pending=pending, opened=10, retired=retired)
+
+        first = window(20)
+        for pending, retired, passed in [(30, 10, True), (30.01, 11, False),
+                                         (24, 9, True), (24.01, 9, False)]:
+            with self.subTest(pending=pending, retired=retired):
+                self.assertEqual(bench.bounded_lifecycle([first, window(25), window(pending, retired)], 3, 10), passed)
+
     def test_scout_and_retry_use_the_slower_path(self):
         def scout(delivered):
             return dict(drained=True, delivered=True, delivered_rate=delivered)

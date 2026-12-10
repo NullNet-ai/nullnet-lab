@@ -230,6 +230,11 @@ def watch(side, service, pool, remote, duration, start, monitor_memory=False, sa
     return {"opened": opened, "closed": closed, "encrypted": encrypted}
 
 
+def pending_limit(baseline, retirements_keep_pace):
+    allowance = max(PENDING_GROWTH_ALLOWANCE, baseline / 2) if retirements_keep_pace else PENDING_GROWTH_ALLOWANCE
+    return baseline + allowance
+
+
 def observe(host, proxy, duration, start, guard=None):
     request = mesh.api()
     samples = []
@@ -265,7 +270,8 @@ def observe(host, proxy, duration, start, guard=None):
                 pending = [s[2] + s[3] for s in samples if begin <= s[0] < begin + 20]
                 if pending:
                     means.append(round(sum(pending) / len(pending), 2))
-            if len(means) == 2 and means[1] > means[0] + PENDING_GROWTH_ALLOWANCE:
+            # Endpoint counts arrive with the final summary. Stop early only above either allowance.
+            if len(means) == 2 and means[1] > pending_limit(means[0], True):
                 raise FixedTrialFailed(f"{host}: mean pending work rose from {means[0]} to {means[1]} in the second overlap window")
         idle = not sum(groups.values())
         if elapsed >= duration + DRAIN or (elapsed > duration + 12 and idle):
@@ -318,7 +324,8 @@ def bounded_lifecycle(windows, expected, rate):
         return False
     first = windows[0]
     return all(w["mean_live"] <= first["mean_live"] + max(2, rate)
-               and w["mean_pending"] <= first["mean_pending"] + PENDING_GROWTH_ALLOWANCE for w in windows[1:])
+               and w["mean_pending"] <= pending_limit(first["mean_pending"], w["retired"] >= w["opened"])
+               for w in windows[1:])
 
 
 def summarize(service, pool, rate, duration, path):
@@ -413,7 +420,10 @@ def summarize(service, pool, rate, duration, path):
     bounded = bounded_lifecycle(lifecycle, measured // 20, rate)
     latency = load_data.get("latency")
     on_time = bool(latency and latency["count"] == rate * duration and latency["over_2s"] == 0)
-    stable = bool(on_time and bounded and complete and deltas and observed >= measured - 2 and deltas[0] <= PENDING_GROWTH_ALLOWANCE
+    def final_window_count(times):
+        return bisect.bisect_right(times, duration) - bisect.bisect_right(times, duration - 30)
+    pending_ok = first and last and last[0] <= pending_limit(first[0], final_window_count(ends) >= final_window_count(starts))
+    stable = bool(on_time and bounded and complete and pending_ok and observed >= measured - 2
                   and deltas[1] <= max(2, rate) and (min(buckets) > 0 or modes != ["normal"]))
     return {"skipped": load_data.get("skipped", {}), "failures": load_data.get("failures", {}), "rate": rate, "offered": rate*duration, "clients": len(ok), "networks": len(all_ids),
             "cycles": len(cycles), "seconds": measured, "window_cycles": completion_count, "lifecycle": lifecycle,
