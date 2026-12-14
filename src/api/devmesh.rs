@@ -1057,25 +1057,25 @@ async fn traffic_checks(
         } else {
             jobs.fail(id, "replicas", missing.join(", "));
         }
-        let esp = format!("verify-esp {} {}", manager.ip, worker.ip);
+        let cross_crypto = format!("verify-cross-crypto {} {}", manager.ip, worker.ip);
         let endpoints = format!(
             "{since} {} {} {} {first_row}",
             manager.ip, worker.ip, proxy.ip
         );
-        let macsec = format!("verify-macsec {endpoints}");
-        let egress_macsec = format!("verify-egress-macsec {endpoints}");
-        let ingress_macsec = format!("verify-ingress-macsec {endpoints}");
+        let crypto = format!("verify-crypto {endpoints}");
+        let egress_crypto = format!("verify-egress-crypto {endpoints}");
+        let ingress_crypto = format!("verify-ingress-crypto {endpoints}");
         let vxlan = format!("verify-vxlan {endpoints}");
-        let (esp_ok, macsec_ok, ingress_macsec_ok, mut egress_macsec_ok, vxlan_ok) = tokio::join!(
-            probe(server, &esp, "encryption", jobs, id),
-            probe(server, &macsec, "macsec", jobs, id),
-            probe(server, &ingress_macsec, "ingress_macsec", jobs, id),
-            probe(server, &egress_macsec, "egress_macsec", jobs, id),
+        let (cross_crypto_ok, crypto_ok, ingress_crypto_ok, mut egress_crypto_ok, vxlan_ok) = tokio::join!(
+            probe(server, &cross_crypto, "encryption", jobs, id),
+            probe(server, &crypto, "crypto", jobs, id),
+            probe(server, &ingress_crypto, "ingress_crypto", jobs, id),
+            probe(server, &egress_crypto, "egress_crypto", jobs, id),
             probe(server, &vxlan, "vxlan", jobs, id),
         );
         if let Some(reason) = cold_egress_failure {
-            jobs.fail(id, "egress_macsec", reason);
-            egress_macsec_ok = false;
+            jobs.fail(id, "egress_crypto", reason);
+            egress_crypto_ok = false;
         }
         jobs.check(id, "sessions", "running");
         let replay_ids = server
@@ -1091,7 +1091,7 @@ async fn traffic_checks(
         )?;
         jobs.check(id, "sessions", "passed");
         ensure!(
-            esp_ok && macsec_ok && ingress_macsec_ok && egress_macsec_ok && vxlan_ok,
+            cross_crypto_ok && crypto_ok && ingress_crypto_ok && egress_crypto_ok && vxlan_ok,
             "Encryption verification failed"
         );
         Ok(())

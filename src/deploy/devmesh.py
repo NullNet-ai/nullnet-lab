@@ -2,6 +2,8 @@
 from collections import Counter
 import contextlib
 import concurrent.futures
+import ctypes
+import errno
 import hashlib
 import http.client
 import http.cookiejar
@@ -179,8 +181,6 @@ def api(require_probe_ports=False):
     # Loopback on the server node, reached via the controller's SSH connection.
     pid = cmd("systemctl", "show", "nullnet-server", "-p", "MainPID", "--value")
     env = dict(item.split(b"=", 1) for item in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if b"=" in item)
-    if env.get(b"NET_TYPE", b"").upper() != b"VXLAN" or env.get(b"ENCRYPTION_ENABLED", b"true").lower() in (b"false", b"no", b"0"):
-        raise RuntimeError("Deploy Nullnet with encrypted VXLAN enabled first")
     if require_probe_ports:
         for transport, required in [(b"TCP", {443, INGRESS["orders"]}), (b"UDP", {INGRESS["ledger"]})]:
             allowed = env.get(b"EGRESS_ALLOW_" + transport + b"_PORTS", b"").decode().split(",")
@@ -307,69 +307,152 @@ def sink(run, *ingress_target):
         cmd("ip", "addr", "del", SINK + "/32", "dev", "lo")
 
 
-def esp_counters(local=None, peer=None, prefix=()):
-    # Only return counters. XFRM state also contains key material.
-    text = cmd(*prefix, "ip", "-s", "xfrm", "state", "list", "nokeys")
-    counters = {}
-    for entry in re.split(r"(?m)(?=^src )", text):
-        header = re.match(r"src (\S+) dst (\S+)", entry)
-        spi = re.search(r"proto esp spi (0x[0-9a-fA-F]+)", entry)
-        count = re.search(r"lifetime current:\s*\d+\(bytes\),\s*(\d+)\(packets\)", entry)
-        if header and (local is None or set(header.groups()) == {local, peer}) and "rfc4106(gcm(aes))" in entry and spi and count:
-            # Nullnet's native XFRM SPI prefix covers dedicated and grouped transports.
-            if int(spi[1], 16) >> 23 == 0x4e000000 >> 23:
-                counters[header[0] + " " + spi[1]] = int(count[1])
-    return counters
+DIRECTION_SIZE = {"TX": 48, "RX": 2096}
+POLICY_DIRECTORIES = {"POLICY_TX", "POLICY_RX", "POLICY_IN", "POLICY_OUT"}
 
 
-def inner_esp_counters():
-    # The agent holds an fd for each anonymous crypto namespace. Match the cipher
-    # veth to its host peer before examining ESP counters in that namespace.
-    peers = {int(p.read_text()) for p in Path("/sys/class/net").glob("nnp_esp[0-9]*/ifindex")}
-    if not peers:
-        return {}
-    pid = cmd("systemctl", "show", "nullnet-client", "-p", "MainPID", "--value")
-    seen = {os.readlink("/proc/self/ns/net")}
-    counters = {}
-    for entry in (Path("/proc") / pid / "fd").iterdir():
+def client_maps():
+    pid = int(cmd("systemctl", "show", "nullnet-client", "-p", "MainPID", "--value"))
+    ids = set()
+    for entry in Path(f"/proc/{pid}/fdinfo").iterdir():
         try:
-            ns = os.readlink(entry)
-            if not ns.startswith("net:[") or ns in seen:
-                continue
-            fd = os.open(entry, os.O_RDONLY)
+            match = re.search(r"^map_id:\s*(\d+)$", entry.read_text(), re.M)
         except FileNotFoundError:
             continue
-        try:
-            path = f"/proc/{os.getpid()}/fd/{fd}"
-            if os.readlink(path) != ns:
-                continue
-            seen.add(ns)
-            prefix = ["nsenter", "--net=" + path]
-            links = json.loads(cmd(*prefix, "ip", "-j", "link", "show", "type", "veth"))
-            if any(link["ifname"] == "cipher" and link.get("link_index") in peers for link in links):
-                counters.update(esp_counters(prefix=prefix))
-        finally:
-            os.close(fd)
-    return counters
+        if match:
+            ids.add(int(match[1]))
+    maps = [m for m in json.loads(cmd("bpftool", "-j", "map", "show")) if m["id"] in ids]
+    if not DIRECTION_SIZE.keys() <= {m["name"] for m in maps}:
+        raise RuntimeError("Running client has no readable directional eBPF crypto maps")
+    return maps
 
 
-def macsec_snapshot():
-    links = {}
-    for dev in json.loads(cmd("ip", "-j", "-s", "macsec", "show")):
-        name = dev["ifname"]
-        match = re.fullmatch(r"(?:macsec-(\d+)([cs])|br_(\d+)_([cs]))", name)
-        if not match or not (dev["protect"] and dev["encrypt"] and dev["validate"] == "strict"
-                             and dev["cipher_suite"] == "GCM-AES-256"):
+@contextlib.contextmanager
+def map_fd(lib, map_id):
+    fd = lib.bpf_map_get_fd_by_id(map_id)
+    if fd < 0:
+        err = ctypes.get_errno()
+        if err != errno.ENOENT:
+            raise OSError(err, "Open edge map")
+        yield None  # The client retired the shard during the snapshot.
+        return
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def check_map_layout(lib, fd, kind, key_size, value_size):
+    # The kernel sizes batch writes using the actual map, including newly published shards.
+    info = (ctypes.c_uint32 * 4)()  # type, id, key_size, value_size
+    length = ctypes.c_uint32(ctypes.sizeof(info))
+    if lib.bpf_obj_get_info_by_fd(fd, info, ctypes.byref(length)):
+        raise OSError(ctypes.get_errno(), "Read edge map layout")
+    if (info[0], info[2], info[3]) != (kind, key_size, value_size):
+        raise RuntimeError("Unexpected eBPF edge map layout")
+
+
+def map_batches(lib, fd, key_type, size, flags=0):
+    class Options(ctypes.Structure):
+        _fields_ = [("sz", ctypes.c_size_t), ("elem_flags", ctypes.c_uint64), ("flags", ctypes.c_uint64)]
+    options = Options(ctypes.sizeof(Options), flags, 0)
+    cursor = ctypes.c_uint32()
+    previous = None
+    capacity = 64
+    while True:
+        keys = (key_type * capacity)()
+        values = ctypes.create_string_buffer(size * capacity)
+        count = ctypes.c_uint32(capacity)
+        ret = lib.bpf_map_lookup_batch(fd, previous, ctypes.byref(cursor), keys, values,
+                                       ctypes.byref(count), ctypes.byref(options))
+        err = ctypes.get_errno() if ret else 0
+        if err == errno.ENOSPC and count.value == 0 and capacity < 65536:
+            capacity *= 2
             continue
-        net, side = match.groups()[:2] if match[1] else match.groups()[2:]
-        rx = [channel for channel in dev["rx_sc"] if channel["active"]]
-        links[f"{net}/{side}"] = [dev["ifindex"], dev["OutPktsEncrypted"],
-                                  sum(channel["InOctetsDecrypted"] for channel in rx)]
+        if err not in (0, errno.ENOENT, errno.ENOSPC):
+            raise OSError(err, "Read edge map batch")
+        yield keys, values, count.value
+        if err == errno.ENOENT:
+            return
+        if not count.value:
+            raise RuntimeError("Edge map batch made no progress")
+        previous = ctypes.byref(cursor)
+
+
+def leaf_maps(lib, names):
+    maps = client_maps()
+    directories = {m["name"] for m in maps if m["type"] == "hash_of_maps"}
+    for m in maps:
+        name = m["name"]
+        if name not in names or (name in directories and m["type"] == "hash"):
+            continue
+        with map_fd(lib, m["id"]) as fd:
+            if fd is None:
+                continue
+            if name not in directories:
+                yield name, fd
+                continue
+            # The directory owns every active shard. The client caches only one inner FD per table.
+            check_map_layout(lib, fd, 13, 4, 4)
+            for _, ids, count in map_batches(lib, fd, ctypes.c_uint32, 4):
+                for i in range(count):
+                    with map_fd(lib, struct.unpack_from("=I", ids, i * 4)[0]) as inner:
+                        if inner is not None:
+                            yield name, inner
+
+
+def crypto_snapshot():
+    lib = ctypes.CDLL("libbpf.so.1", use_errno=True)
+    links = {}
+
+    def read(direction, fd):
+        size = DIRECTION_SIZE[direction]
+        check_map_layout(lib, fd, 1, 8, size)
+        # Export only the sequence word. Key material never leaves this process.
+        for keys, values, count in map_batches(lib, fd, ctypes.c_uint64, size, flags=4):  # BPF_F_LOCK
+            for i in range(count):
+                wire = keys[i]
+                if wire < 1 << 24:
+                    net, client, generation = wire >> 1, bool(wire & 1), 0
+                else:
+                    addr = wire & 0xffffff
+                    net, client, generation = addr >> 3, (addr & 7) < 3, wire >> 24
+                if direction == "RX":
+                    client = not client
+                key = f"{net}/{'c' if client else 's'}"
+                if key not in links or links[key][0] < generation:
+                    links[key] = [generation, 0, 0]
+                if links[key][0] == generation:
+                    index = 1 if direction == "TX" else 2
+                    links[key][index] = max(links[key][index], struct.unpack_from("=Q", values, i * size + 40)[0])
+
+    for name, fd in leaf_maps(lib, {"TX", "RX", "POLICY_TX", "POLICY_RX"}):
+        read(name.removeprefix("POLICY_"), fd)
     return links
 
 
+def crypto_quiet():
+    lib = ctypes.CDLL("libbpf.so.1", use_errno=True)
+    maps = client_maps()
+    directories = {m["name"] for m in maps if m["type"] == "hash_of_maps" and m["name"] in POLICY_DIRECTORIES}
+    for m in maps:
+        if m["name"] not in DIRECTION_SIZE and m["name"] not in POLICY_DIRECTORIES:
+            continue
+        if m["type"] == "hash" and m["name"] in directories:
+            return False  # A cached inner FD still owns a shard.
+        with map_fd(lib, m["id"]) as fd:
+            if fd is None:
+                continue
+            key = ctypes.create_string_buffer(m["bytes_key"])
+            if lib.bpf_map_get_next_key(fd, None, key) == 0:
+                return False  # A flat entry or a published shard, even if the shard is empty.
+            if ctypes.get_errno() != errno.ENOENT:
+                raise OSError(ctypes.get_errno(), "Check edge map cleanup")
+    return True
+
+
 def snapshot(local, peer):
-    links = macsec_snapshot()
+    links = crypto_snapshot()
     vnis = {}
     groups = {}
     for dev in json.loads(cmd("ip", "-j", "-s", "-d", "link", "show", "type", "vxlan")):
@@ -386,28 +469,16 @@ def snapshot(local, peer):
         for vni in dev["vnis"]:
             stats = vni["stats"]
             vnis[str(vni["vni"])] = [index, stats["tx_pkts"], stats["rx_pkts"]]
-    return {"macsec": links, "vxlan": vnis, "esp": esp_counters(local, peer)}
+    return {"crypto": links, "vxlan": vnis}
 
 
-def multiplexed_snapshot(local, peer):
-    sample = snapshot(local, peer)
-    sample["inner_esp"] = inner_esp_counters()
-    return sample
-
-
-def verify_edge_esp(net, samples, proxy, other):
-    vni = int(net)
-    server = str(ipaddress.IPv4Address(0x64400000 | vni))
-    client = str(ipaddress.IPv4Address(0x64600000 | vni))
-    base = 0x4e400000 | (vni << 1)
-    for scope, source, target in (("inner_esp", client, server), ("esp", proxy, other)):
-        forward = int(ipaddress.IPv4Address(source) > ipaddress.IPv4Address(target))
-        keys = [f"src {source} dst {target} {base | forward:#010x}",
-                f"src {target} dst {source} {base | (1-forward):#010x}"]
-        if all(after[scope].get(key, 0) > before[scope].get(key, 0)
-               for before, after in (samples[proxy], samples[other]) for key in keys):
-            return
-    raise RuntimeError(f"No matching bidirectional AES-GCM ESP counter growth for multiplexed VNI {net}")
+def cross_crypto(left, right):
+    def advanced(pair):
+        before, after = pair
+        return {(key, after["crypto"][key][0]) for key in advancing_links(before["crypto"], after["crypto"])}
+    a, b = advanced(left), advanced(right)
+    return {key.split("/")[0] for key, generation in a
+            if (key[:-1] + ("s" if key.endswith("/c") else "c"), generation) in b}
 
 
 def advancing_links(before, after):
@@ -421,7 +492,7 @@ def advancing_links(before, after):
     return result
 
 
-def macsec_pairs(result):
+def endpoint_pairs(result):
     return {key.split("/")[0] for key in result
             if key.endswith("/c") and key[:-1] + "s" in result}
 
@@ -436,7 +507,7 @@ def missing_paths(reason, missing, total):
 def encrypted_sessions(mode, since, manager, worker, proxy, first_row):
     samples = json.loads((root / "counter-samples.json").read_text())
     cross = mode == "vxlan"
-    kind = "vxlan" if cross else "macsec"
+    kind = "vxlan" if cross else "crypto"
     advanced = {host: set().union(*(advancing_links(a[kind], b[kind]) for a, b in zip(series, series[1:])))
                 for host, series in samples.items()}
     if cross:
@@ -444,12 +515,12 @@ def encrypted_sessions(mode, since, manager, worker, proxy, first_row):
         ids = advanced[manager] & advanced[worker]
         advanced = {manager: ids, worker: ids}
     else:
-        advanced = {host: macsec_pairs(links) for host, links in advanced.items()}
+        advanced = {host: endpoint_pairs(links) for host, links in advanced.items()}
     expected = set()
     for direction, service, peer, source, target in json.loads((root / "replica-transport.json").read_text()):
         if (source != target) != cross:
             continue
-        if cross or (direction, mode) in (("backend", "macsec"), ("ingress", "ingress-macsec"), ("egress", "egress-macsec")):
+        if cross or (direction, mode) in (("backend", "crypto"), ("ingress", "ingress-crypto"), ("egress", "egress-crypto")):
             expected.add((direction, service, peer, source))
     if not expected:
         raise RuntimeError(f"No observed paths for {mode}")
@@ -488,16 +559,10 @@ def encrypted_sessions(mode, since, manager, worker, proxy, first_row):
 def encrypted_transport(manager, worker, samples=None):
     if samples is None:
         samples = json.loads((root / "counter-samples.json").read_text())
-    common = None
-    for host in (manager, worker):
-        series = samples[host]
-        advanced = {sa for before, after in zip(series, series[1:]) for sa, count in after["esp"].items()
-                    if count > before["esp"].get(sa, 0)}
-        common = advanced if common is None else common & advanced
-    for src, dst in ((manager, worker), (worker, manager)):
-        if not any(sa.startswith(f"src {src} dst {dst} ") for sa in common):
-            raise RuntimeError(f"No matching AES-GCM ESP packet increase on sender and receiver: {src} -> {dst}")
-    print("AES-GCM ESP counters advanced on both hosts for both traffic directions")
+    if not any(cross_crypto(left, right) for left, right in zip(
+            zip(samples[manager], samples[manager][1:]), zip(samples[worker], samples[worker][1:]))):
+        raise RuntimeError("No matching edge with bidirectional eBPF sequence growth across hosts")
+    print("Both hosts encrypted and authenticated traffic for the same cross-host edge")
 
 
 def check_tree(body, name, trace, fault):
@@ -611,10 +676,8 @@ for level, kind, info in control:
         if not match:
             raise RuntimeError(f"{task}: cold UDP request/reply used unexpected interfaces: {reply}")
         net = match[1]
-        links = json.loads(cmd("ip", "-j", "macsec", "show"))
-        protected = {d["ifname"] for d in links if d["protect"] and d["encrypt"] and d["validate"] == "strict"}
-        if not {f"br_{net}_s", f"macsec-{net}c"} <= protected:
-            raise RuntimeError(f"{task}: network {net} lacks the two active MACsec endpoints")
+        if net not in endpoint_pairs(advancing_links({}, crypto_snapshot())):
+            raise RuntimeError(f"{task}: network {net} lacks bidirectional edge crypto evidence")
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(check, local_tasks(role)))
 
@@ -924,7 +987,7 @@ def main(action, args):
         for container in candidates:
             hold_egress(container, run)
     elif action == "multiplexed-snapshot":
-        print(json.dumps(multiplexed_snapshot(*args)))
+        print(json.dumps(snapshot(*args)))
     elif action == "snapshot":
         print(json.dumps(snapshot(*args)))
     elif action == "establish-backends":
@@ -936,19 +999,20 @@ def main(action, args):
         local, cross = json.loads((root / "multiplexed-ids.json").read_text())
         local_ids, ids = set(map(str, local)), set(map(str, cross))
         before, after = samples[args[0]]
-        missing = local_ids - macsec_pairs(advancing_links(before["macsec"], after["macsec"]))
+        missing = local_ids - endpoint_pairs(advancing_links(before["crypto"], after["crypto"]))
         if missing:
-            raise RuntimeError(f"Missing bidirectional MACsec traffic on multiplexed edges: {sorted(missing)}")
-        for net in ids:
-            verify_edge_esp(net, samples, *args)
+            raise RuntimeError(f"Missing bidirectional encrypted traffic on multiplexed edges: {sorted(missing)}")
+        missing = ids - cross_crypto(samples[args[0]], samples[args[1]])
+        if missing:
+            raise RuntimeError(f"Missing cross-host edge crypto evidence for {sorted(missing)}")
         for host in args:
             before, after = samples[host]
             missing = ids - advancing_links(before["vxlan"], after["vxlan"])
             if missing:
                 raise RuntimeError(f"Missing bidirectional multiplexed VNI counters on {host}: {sorted(missing)}")
-    elif action == "verify-esp":
+    elif action == "verify-cross-crypto":
         encrypted_transport(*args)
-    elif action in ("verify-macsec", "verify-ingress-macsec", "verify-egress-macsec", "verify-vxlan"):
+    elif action in ("verify-crypto", "verify-ingress-crypto", "verify-egress-crypto", "verify-vxlan"):
         encrypted_sessions(action.removeprefix("verify-"), int(args[0]), *args[1:])
     elif action in ("traffic", "warmup"):
         traffic(*args, warmup=action == "warmup")

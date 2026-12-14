@@ -28,45 +28,33 @@ def tasks():
     return result
 
 
-def direct_pairs(lib, fd, key_size, value_size, capacity):
-    # OutKey and Rule in Nullnet shared/policy.rs (native C layout).
-    if key_size != 8 or value_size != 64:
-        raise RuntimeError("Unsupported POLICY_OUT map layout")
+def direct_pairs():
+    lib = ctypes.CDLL("libbpf.so.1", use_errno=True)
     encrypted = collections.defaultdict(set)
-    prev = None
-    for _ in range(capacity + 1):
-        key = ctypes.create_string_buffer(key_size)
-        if lib.bpf_map_get_next_key(fd, prev, key):
-            if ctypes.get_errno() != 2:
-                raise OSError(ctypes.get_errno(), "enumerating ingress redirects")
-            break
-        value = ctypes.create_string_buffer(value_size)
-        if lib.bpf_map_lookup_elem(fd, key, value) == 0:
-            _, net, own, peer, local, remote, transport, _, _, output, _, _, enabled = struct.unpack_from("=Q12I", value)
-            _, destination = struct.unpack_from("=II", key)
-            if enabled and local == remote and transport and output and destination == peer:
-                side = "c" if own > peer else "s"
-                try:
-                    device = socket.if_indextoname(transport)
-                except OSError:
-                    device = None
-                if device == f"macsec-{net}{side}":
-                    encrypted[net].add((own, peer))
-        elif ctypes.get_errno() != 2:
-            raise OSError(ctypes.get_errno(), "reading ingress redirect")
-        prev = key
-    else:
-        raise RuntimeError("POLICY_OUT changed during the ingress snapshot")
-    return {net for net, pairs in encrypted.items()
+    for _, fd in mesh.leaf_maps(lib, {"POLICY_OUT"}):
+        mesh.check_map_layout(lib, fd, 1, 8, 56)
+        for keys, values, count in mesh.map_batches(lib, fd, ctypes.c_uint64, 56):
+            for i in range(count):
+                gen, net, own, peer, local, remote, transport, _, output, enabled = struct.unpack_from("=Q9I", values, i * 56)
+                _, destination = struct.unpack_from("=II", keys, i * 8)
+                if enabled and local == remote and transport and output and destination == peer:
+                    side = "c" if own > peer else "s"
+                    try:
+                        device = socket.if_indextoname(transport)
+                    except OSError:
+                        continue
+                    if re.fullmatch(r"nnp_m[0-9a-f]+" + side, device):
+                        encrypted[net, gen].add((own, peer))
+    return {net for (net, _), pairs in encrypted.items()
             if any(a != b and (b, a) in pairs for a, b in pairs)}
 
 
-def bpf_objects(direct=None):
+def bpf_objects():
     lib = ctypes.CDLL(ctypes.util.find_library("bpf") or "libbpf.so.1", use_errno=True)
     inventory = collections.Counter()
     map_names = {"PEERS", "CT", "ALLOW_PORTS", "ENDPOINT_CONFIG", "POLICY_IN", "POLICY_OUT",
                  "POLICY_DEADLINE", "POLICY_FLOWS", "EVENT_COUNTS", "EVENT_OWNED",
-                 "EVENT_LEASE", "EVENT_SOCKETS"}
+                 "EVENT_LEASE", "EVENT_SOCKETS", "TX", "RX", "TX_BINDINGS", "RX_BINDINGS", "STAGES", "SCRATCH"} | mesh.POLICY_DIRECTORIES
     for kind in ("prog", "map"):
         previous = 0
         while True:
@@ -89,13 +77,9 @@ def bpf_objects(direct=None):
                     raise OSError(ctypes.get_errno(), "reading BPF metadata")
                 offset = 24 if kind == "map" else 64
                 name = buf.raw[offset:offset+16].split(b"\0")[0].decode()
-                if name in map_names or name.startswith("nullnet_"):
+                if name in map_names or name.startswith(("nullnet_", "edge_", "policy_")):
                     inventory[f"{kind} {name}"] += 1
-                if direct is not None:
-                    if kind == "map" and name == "POLICY_OUT":
-                        direct.update(direct_pairs(lib, fd, *struct.unpack_from("=III", buf.raw, 8)))
-                    continue
-                if kind == "map" and name in {"ENDPOINT_CONFIG", "POLICY_IN", "POLICY_OUT"}:
+                if kind == "map" and name in {"ENDPOINT_CONFIG", "POLICY_IN", "POLICY_OUT", "TX", "RX", "TX_BINDINGS", "RX_BINDINGS", "POLICY_TX", "POLICY_RX"}:
                     key = ctypes.create_string_buffer(struct.unpack_from("=I", buf.raw, 8)[0])
                     if lib.bpf_map_get_next_key(fd, None, key) == 0:
                         raise RuntimeError(f"Retired edge remains in BPF map {name}")
@@ -353,8 +337,7 @@ def main():
     elif action == "replace-task":
         return replace_task(*args)
     elif action == "direct":
-        direct = set()
-        bpf_objects(direct)
+        direct = direct_pairs()
         return sorted(direct)
     elif action == "watermark":
         rows = json.loads(mesh.api()(f"sessions/{mesh.stack}/history?limit=1"))["sessions"]

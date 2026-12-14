@@ -185,7 +185,7 @@ impl Benchmark<'_> {
         );
         let action = if warm { "warm" } else { "load" };
         let near_observer = if phase == "cold" {
-            "macsec-task"
+            "crypto-task"
         } else {
             "benchmark-task"
         };
@@ -281,7 +281,7 @@ impl Benchmark<'_> {
         row["phase"] = phase.as_str().into();
         if phase == "cold" {
             row["confirmed_cps"] = if row["normal"] == true
-                && row["macsec_networks_sampled"].as_u64().unwrap_or(0) > 0
+                && row["encrypted_networks_sampled"].as_u64().unwrap_or(0) > 0
             {
                 row["cps"].clone()
             } else {

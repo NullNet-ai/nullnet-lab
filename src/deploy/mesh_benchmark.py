@@ -189,12 +189,12 @@ def route_ids(prefix):
         dst = row.get("dst", "")
         if dst.startswith("10.") and "/" not in dst:
             net = (int(ipaddress.IPv4Address(dst)) - base) // 8
-            if row.get("dev") in ("nnp_app", f"nnp_{net}c", f"nnp_{net}s", f"macsec-{net}c", f"macsec-{net}s"):
+            if row.get("dev") in ("nnp_app", f"nnp_{net}c", f"nnp_{net}s", f"br_{net}_c", f"br_{net}_s"):
                 found.add(net)
     return found
 
 
-def watch(side, service, pool, remote, duration, start, monitor_memory=False, sample_macsec=False):
+def watch(side, service, pool, remote, duration, start, monitor_memory=False, sample_crypto=False):
     prefix = []
     if side == "task":
         containers = mesh.cmd("docker", "ps", "-q", "--filter",
@@ -208,15 +208,15 @@ def watch(side, service, pool, remote, duration, start, monitor_memory=False, sa
         previous = route_ids(prefix)
         opened, closed = {}, {}
         encrypted = None
-        if sample_macsec:
-            baseline = mesh.macsec_snapshot()
+        if sample_crypto:
+            baseline = mesh.crypto_snapshot()
         while True:
             elapsed = time.monotonic() - start
             if monitor_memory:
                 available_memory(RUNNING_MEMORY_MIB)
             current = route_ids(prefix)
-            if sample_macsec and encrypted is None and elapsed >= 15:
-                encrypted = sorted(mesh.macsec_pairs(mesh.advancing_links(baseline, mesh.macsec_snapshot())))
+            if sample_crypto and encrypted is None and elapsed >= 15:
+                encrypted = sorted(mesh.endpoint_pairs(mesh.advancing_links(baseline, mesh.crypto_snapshot())))
             for net in current - previous:
                 opened[net] = round(elapsed, 3)
                 closed.pop(net, None)
@@ -435,7 +435,7 @@ def summarize(service, pool, rate, duration, path):
             "overflow_only": stable and overflow_only_seconds >= measured - 0.001, "modes": modes, "by_mode": by_mode,
             "queue_delta": deltas, "peak_queue": max(s[2]+s[3] for s in samples),
             "missed": load_data["missed"], "drained": drained, "complete": complete,
-            "macsec_networks_sampled": len(set(task.get("encrypted") or []) & cycles.keys()),
+            "encrypted_networks_sampled": len(set(task.get("encrypted") or []) & cycles.keys()),
             "stable": stable, "normal": stable and len(ids) == len(ok) and modes == ["normal"] and all(s[4] == 0 for s in samples if 0 <= s[0] <= duration), "errors": load_data["errors"]}
 
 
@@ -469,7 +469,7 @@ def combine(paths, rate, duration, warm):
         if warm:
             row["warm"] = {"rps": sum(windows)/len(windows), "min_window_rps": min(windows)}
         else:
-            row.update(macsec_networks_sampled=paths["Same-host"].get("macsec_networks_sampled", 0),
+            row.update(encrypted_networks_sampled=paths["Same-host"].get("encrypted_networks_sampled", 0),
                        cps=min(windows), stable=all(p["stable"] for p in paths.values()),
                        overflow_only=all(p["overflow_only"] for p in paths.values()),
                        normal=all(p["normal"] for p in paths.values()),
@@ -529,13 +529,7 @@ def clean_kernel():
     def quiet():
         if route_ids([]):
             return False
-        states = mesh.cmd("ip", "xfrm", "state", "list", "nokeys")
-        if any(int(spi, 16) >> 23 == 0x4e000000 >> 23
-               for spi in mesh.re.findall(r"proto esp spi (0x[0-9a-fA-F]+)", states)):
-            return False
-        policies = mesh.cmd("ip", "xfrm", "policy", "list")
-        if any(int(mark, 16) >> 22 == 0x4e800000 >> 22
-               for mark in mesh.re.findall(r"mark (0x[0-9a-fA-F]+)", policies)):
+        if not mesh.crypto_quiet():
             return False
         links = json.loads(mesh.cmd("ip", "-j", "link", "show"))
         if any(mesh.re.fullmatch(r"(?:macsec-\d+[cs]|br_\d+_[cs]|veth-\d+-[cs]|nnv_\d+_[cs]|nnp_(?:g[0-9a-f]+|t[0-9a-f]+|m[0-9a-f]+[cs]|w\d+[cs]|(?:plain|esp)\d+))", x["ifname"])
@@ -800,10 +794,10 @@ def main():
     rate, duration, start = int(rate), int(duration), float(start)
     if action in ("warm", "load"):
         return asyncio.run(load(proxy, service, pool, rate, duration, start, warm=action == "warm", fixed=bool(guards)))
-    if action in ("proxy", "task", "benchmark-task", "macsec-task"):
-        monitor_memory = action in ("benchmark-task", "macsec-task")
+    if action in ("proxy", "task", "benchmark-task", "crypto-task"):
+        monitor_memory = action in ("benchmark-task", "crypto-task")
         return watch("task" if monitor_memory else action, service, pool, remote, duration, start,
-                     monitor_memory=monitor_memory, sample_macsec=action == "macsec-task")
+                     monitor_memory=monitor_memory, sample_crypto=action == "crypto-task")
     if action == "observe":
         return observe(remote, proxy, duration, start, *guards)
     if action == "summary":

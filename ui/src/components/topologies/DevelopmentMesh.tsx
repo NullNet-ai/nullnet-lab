@@ -10,7 +10,7 @@ type CheckState = 'passed' | 'failed' | 'running' | 'stopped'
 type BenchmarkRow = {
   paths: Record<string, BenchmarkRow>; phase: string; rate?: number; cps?: number; confirmed_cps?: number | null; complete?: boolean; stable?: boolean; overflow_only?: boolean; assisted?: boolean; normal?: boolean
   warm?: { rps: number; min_window_rps: number }; modes?: string[]; drained: boolean; peak_queue?: number
-  reference_active_per_path?: number; min_active?: number; macsec_networks_sampled?: number
+  reference_active_per_path?: number; min_active?: number; encrypted_networks_sampled?: number
   latency?: { p95_ms: number | null; max_ms: number | null; over_2s?: number; over_1s?: number }
   lifecycle?: { end_s: number; opened: number; retired: number; live: number; mean_pending: number }[]
   skipped?: Record<string, number>; failures?: Record<string, number>
@@ -59,8 +59,8 @@ function BenchmarkResults({ report }: { report: Report }) {
         <strong>{r.phase} · {r.rate} requests/s ({(r.rate ?? 0) / 2}/path)</strong> · {r.drained ? 'Drained' : 'Incomplete teardown'}
         {Object.entries(r.paths ?? {}).map(([name,p]) => <div key={name}>{name} · {p.modes?.join(', ')}
           {p.cps !== undefined && ' · ' + p.cps.toFixed(2) + ' cycles/s'}
-          {r.phase === 'cold' && name === 'Same-host' && p.macsec_networks_sampled !== undefined &&
-            ' · bidirectional MACsec verified on ' + p.macsec_networks_sampled + ' sampled networks'}
+          {r.phase === 'cold' && name === 'Same-host' && p.encrypted_networks_sampled !== undefined &&
+            ' · bidirectional edge encryption verified on ' + p.encrypted_networks_sampled + ' sampled networks'}
           {p.latency && p.latency.max_ms !== null && ' · HTTPS p95 ' + p.latency.p95_ms + ' ms · max ' + p.latency.max_ms + ' ms · ' + (p.latency.over_2s !== undefined ? p.latency.over_2s + ' over 2 s' : p.latency.over_1s + ' over 1 s')}
           {p.warm && ' · ' + p.warm.min_window_rps.toFixed(2) + ' requests/s (slowest window)'}
           {r.phase === 'cold multiplexed' && p.min_active !== undefined &&

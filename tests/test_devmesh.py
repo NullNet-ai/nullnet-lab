@@ -209,10 +209,10 @@ class DevelopmentMeshTests(unittest.TestCase):
         before = {"42/c": [1, 17, 88], "42/s": [2, 29, 99]}
         for key, column in [("42/c", 1), ("42/c", 2), ("42/s", 1), ("42/s", 2)]:
             after = {"42/c": [1, 18, 89], "42/s": [2, 30, 100]}
-            self.assertEqual(mesh.macsec_pairs(mesh.advancing_links(before, after)), {"42"})
+            self.assertEqual(mesh.endpoint_pairs(mesh.advancing_links(before, after)), {"42"})
             after[key][column] = before[key][column]
-            self.assertFalse(mesh.macsec_pairs(mesh.advancing_links(before, after)))
-        self.assertFalse(mesh.macsec_pairs({"42/c", "43/s"}))
+            self.assertFalse(mesh.endpoint_pairs(mesh.advancing_links(before, after)))
+        self.assertFalse(mesh.endpoint_pairs({"42/c", "43/s"}))
 
     def test_recreated_link_counts_only_packets_on_new_interface(self):
         before = {"42": [10, 100, 200]}
@@ -220,37 +220,70 @@ class DevelopmentMeshTests(unittest.TestCase):
         self.assertFalse(mesh.advancing_links(before, {"42": [11, 0, 1]}))
         self.assertFalse(mesh.advancing_links(before, before))
 
-    def test_esp_requires_same_association_on_sender_and_receiver_in_both_directions(self):
-        mgr, worker = "192.0.2.1", "192.0.2.2"
-        outbound = f"src {mgr} dst {worker} 1"
-        inbound = f"src {worker} dst {mgr} 2"
-        with tempfile.TemporaryDirectory() as directory:
-            mesh.root = Path(directory)
-            samples = {host: [{"esp": {outbound: 3, inbound: 4}}, {"esp": {outbound: 4, inbound: 5}}]
-                       for host in (mgr, worker)}
-            path = mesh.root / "counter-samples.json"
-            path.write_text(json.dumps(samples))
-            mesh.encrypted_transport(mgr, worker)
-            samples[worker][1]["esp"][inbound] = 4
-            samples[worker][1]["esp"][inbound + "9"] = 8
-            path.write_text(json.dumps(samples))
-            with self.assertRaises(RuntimeError):
-                mesh.encrypted_transport(mgr, worker)
+    def test_snapshot_reads_uncached_shards_and_keeps_generations_separate(self):
+        from contextlib import nullcontext
+        import struct
+        wire = (9 << 24) | (7 << 3) | 1
+        maps = [{"name": name, "id": fd, "type": kind} for name, fd, kind in (
+            ("TX", 1, "hash"), ("RX", 2, "hash"), ("POLICY_TX", 3, "hash_of_maps"),
+            ("POLICY_RX", 4, "hash_of_maps"), ("POLICY_TX", 10, "hash"))]
 
-    def test_multiplexed_esp_is_specific_to_vni_scope_and_direction(self):
-        hosts = ("192.0.2.1", "192.0.2.2")
-        for scope, addresses in [("inner_esp", ("100.64.0.7", "100.96.0.7")), ("esp", hosts)]:
-            keys = [f"src {addresses[0]} dst {addresses[1]} 0x4e40000e",
-                    f"src {addresses[1]} dst {addresses[0]} 0x4e40000f"]
-            samples = {h: [{"esp": {}, "inner_esp": {}}, {"esp": {}, "inner_esp": {}}] for h in hosts}
-            for before, after in samples.values():
-                after[scope].update(dict.fromkeys(keys, 5))
-            mesh.verify_edge_esp(7, samples, *hosts)
-            with self.assertRaises(RuntimeError):
-                mesh.verify_edge_esp(8, samples, *hosts)
-            samples[hosts[1]][0][scope][keys[0]] = 5
-            with self.assertRaises(RuntimeError):
-                mesh.verify_edge_esp(7, samples, *hosts)
+        def batches(lib, fd, key_type, size, flags=0):
+            if fd in (3, 4):
+                ids = [10, 11] if fd == 3 else [12, 13]
+                yield [0, 1], struct.pack("=II", *ids), 2
+            elif fd in (1, 2, 10, 12):
+                self.assertEqual(flags, 4)
+                value = bytearray(size)
+                struct.pack_into("=Q", value, 40, fd)
+                key = {1: 5, 2: 4, 10: wire, 12: wire + 2}[fd]
+                yield [key], value, 1
+            elif fd == 13:
+                yield [wire - (1 << 24) + 2], bytes(size), 1
+
+        with patch.object(mesh, "client_maps", return_value=maps), patch.object(mesh.ctypes, "CDLL"), \
+             patch.object(mesh, "map_fd", side_effect=lambda _, fd: nullcontext(None if fd == 11 else fd)), \
+             patch.object(mesh, "check_map_layout"), patch.object(mesh, "map_batches", side_effect=batches):
+            self.assertEqual(mesh.crypto_snapshot(), {"2/c": [0, 1, 2], "7/c": [9, 10, 12]})
+
+    def test_forwarding_check_requires_reciprocal_rules_in_one_generation(self):
+        import ctypes
+        import struct
+        def row(own, peer, gen, transport):
+            key = (ctypes.c_uint64 * 1).from_buffer_copy(struct.pack("=II", 20, peer))
+            rule = struct.pack("=Q9I", gen, 7, own, peer, 42, 42, transport, 0, 20, 1)
+            return key, rule.ljust(56, b"\0"), 1
+        for generation, expected in ((4, {7}), (5, set())):
+            with patch.object(mesh.ctypes, "CDLL"), patch.object(mesh, "leaf_maps", return_value=[("POLICY_OUT", 9)]), \
+                 patch.object(mesh, "check_map_layout"), patch.object(mesh, "map_batches", return_value=[
+                     row(101, 103, 4, 30), row(103, 101, generation, 31)]), \
+                 patch.object(socket, "if_indextoname", side_effect={30: "nnp_m1s", 31: "nnp_m1c"}.__getitem__):
+                self.assertEqual(restart.direct_pairs(), expected)
+
+    def test_cleanup_rejects_an_empty_published_forwarding_shard(self):
+        from contextlib import nullcontext
+        import ctypes
+        import errno
+        maps = [{"name": "POLICY_OUT", "type": "hash_of_maps", "id": 3, "bytes_key": 4}]
+        with patch.object(mesh, "client_maps", return_value=maps), patch.object(mesh.ctypes, "CDLL") as lib, \
+             patch.object(mesh, "map_fd", return_value=nullcontext(3)):
+            get_key = lib.return_value.bpf_map_get_next_key
+            get_key.return_value = 0
+            self.assertFalse(mesh.crypto_quiet())
+            get_key.return_value = -1
+            with patch.object(ctypes, "get_errno", return_value=errno.ENOENT):
+                self.assertTrue(mesh.crypto_quiet())
+            maps.append({"name": "POLICY_OUT", "type": "hash", "id": 4, "bytes_key": 8})
+            with patch.object(ctypes, "get_errno", return_value=errno.ENOENT):
+                self.assertFalse(mesh.crypto_quiet())
+
+    def test_cross_crypto_matches_edge_generation_and_opposite_endpoint(self):
+        def samples(key, generation, tx, rx):
+            return [{"crypto": {}}, {"crypto": {key: [generation, tx, rx]}}]
+        left = samples("7/c", 11, 4, 3)
+        self.assertEqual(mesh.cross_crypto(left, samples("7/s", 11, 3, 4)), {"7"})
+        for other in [("7/c", 11, 3, 4), ("8/s", 11, 3, 4), ("7/s", 12, 3, 4), ("7/s", 11, 0, 4)]:
+            self.assertFalse(mesh.cross_crypto(left, samples(*other)))
 
     def test_verifier_requires_actual_child_status_and_trace(self):
         leaf = {"service": mesh.domain("audit"), "trace": "r", "dependencies": {}}
@@ -442,7 +475,7 @@ class BenchmarkTests(unittest.TestCase):
             path.write_text(json.dumps([load, side, side, telemetry]))
             row = bench.summarize("api", pool, 1, 120, path)
         self.assertEqual((row["seconds"], row["cycles"], row["window_cycles"]), (60, 5, 3))
-        self.assertEqual(row["macsec_networks_sampled"], 2)
+        self.assertEqual(row["encrypted_networks_sampled"], 2)
         self.assertEqual(row["windows"], [0.05, 0.05, 0.05])
 
     def test_normal_control_needs_one_network_and_timely_https_per_client(self):
