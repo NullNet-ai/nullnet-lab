@@ -51,7 +51,6 @@ pub(crate) struct TopologyView {
     deploy_log: String,
     deploy_error: Option<String>,
     deployed_at: Option<i64>,
-    net_type: Option<String>,
     ingress_tcp_ports: Option<String>,
     ingress_udp_ports: Option<String>,
     egress_tcp_ports: Option<String>,
@@ -70,7 +69,6 @@ impl From<db::models::Topology> for TopologyView {
             deploy_log: e.deploy_log,
             deploy_error: e.deploy_error,
             deployed_at: e.deployed_at,
-            net_type: e.net_type,
             ingress_tcp_ports: e.ingress_tcp_ports,
             ingress_udp_ports: e.ingress_udp_ports,
             egress_tcp_ports: e.egress_tcp_ports,
@@ -131,13 +129,12 @@ pub(crate) async fn create_topology(
 /// Partial update — every field optional, `None`/omitted means "leave
 /// unchanged". Covers both Phase 7 mutability bullets that are really just
 /// "edit a field on this Topology": renaming it, and overriding
-/// `env_template`'s otherwise-hardcoded `NET_TYPE`/port-allowlist defaults.
+/// `env_template`'s otherwise-hardcoded port-allowlist defaults.
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct UpdateTopologyRequest {
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
-    net_type: Option<String>,
     #[serde(default)]
     ingress_tcp_ports: Option<String>,
     #[serde(default)]
@@ -164,11 +161,6 @@ pub(crate) async fn update_topology(
         return (StatusCode::BAD_REQUEST, "name must not be blank").into_response();
     }
 
-    if let Some(kind) = &body.net_type
-        && !(kind.eq_ignore_ascii_case("VXLAN") || kind.eq_ignore_ascii_case("VLAN"))
-    {
-        return (StatusCode::BAD_REQUEST, "NET_TYPE must be VXLAN or VLAN").into_response();
-    }
     for ports in [
         &body.ingress_tcp_ports,
         &body.ingress_udp_ports,
@@ -193,7 +185,6 @@ pub(crate) async fn update_topology(
     }
     let update = db::models::TopologyUpdate {
         name: body.name.as_deref(),
-        net_type: body.net_type.as_deref(),
         ingress_tcp_ports: body.ingress_tcp_ports.as_deref(),
         ingress_udp_ports: body.ingress_udp_ports.as_deref(),
         egress_tcp_ports: body.egress_tcp_ports.as_deref(),

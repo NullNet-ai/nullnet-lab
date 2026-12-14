@@ -143,9 +143,8 @@ pub(crate) struct Topology {
     /// re-fetch it — nullnet-lab never generates this itself.
     pub(crate) ca_cert_pem_enc: Option<String>,
     /// Per-Topology overrides for `deploy::env_template`'s otherwise-hardcoded
-    /// `NET_TYPE`/port-allowlist defaults — `None` means "use the default",
+    /// port-allowlist defaults — `None` means "use the default",
     /// not "deploy with nothing set".
-    pub(crate) net_type: Option<String>,
     pub(crate) ingress_tcp_ports: Option<String>,
     pub(crate) ingress_udp_ports: Option<String>,
     pub(crate) egress_tcp_ports: Option<String>,
@@ -172,7 +171,6 @@ pub(crate) struct NewTopology<'a> {
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 pub(crate) struct TopologyUpdate<'a> {
     pub(crate) name: Option<&'a str>,
-    pub(crate) net_type: Option<&'a str>,
     pub(crate) ingress_tcp_ports: Option<&'a str>,
     pub(crate) ingress_udp_ports: Option<&'a str>,
     pub(crate) egress_tcp_ports: Option<&'a str>,

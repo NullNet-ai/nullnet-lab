@@ -94,7 +94,7 @@ testable before moving to the next.
 - [x] Enforce exactly one `runs_server` + one `runs_proxy` per Topology at assignment/role-edit time, not only inside `deploy::run`.
 - [x] Roles belong to the Topology, not the node: created role-less, `assign_topology` resets `runs_server`/`runs_proxy` on move, role editing only appears on Topology-scoped surfaces.
 - [x] `deploy::teardown_node`: best-effort SSH cleanup wired into node reassignment and Topology delete. Not yet live-verified against the real Proxmox box.
-- [x] Topology rename + per-Topology `NET_TYPE`/port-allowlist config overrides (`PATCH /api/topologies/{id}`).
+- [x] Topology rename + per-Topology port-allowlist config overrides (`PATCH /api/topologies/{id}`).
 - [x] Topology delete (`DELETE /api/topologies/{id}`), refusing while a deploy is in flight.
 - [x] Build reselection independent of triggering a new build (`PATCH /api/topologies/{id}/build`) — unblocks "deploy a different build".
 - [x] Wired all of the above into the *current* UI as plain controls; Phase 8 replaces the look of this, not the endpoints underneath it.

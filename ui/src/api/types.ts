@@ -96,7 +96,6 @@ export type Topology = {
   deployed_at: number | null
   /** `null` means "use `deploy::env_template`'s default" — see
    * `UpdateTopologyRequest`. */
-  net_type: string | null
   ingress_tcp_ports: string | null
   ingress_udp_ports: string | null
   egress_tcp_ports: string | null
@@ -112,7 +111,6 @@ export type CreateTopologyRequest = {
  * means "leave unchanged". */
 export type UpdateTopologyRequest = {
   name?: string
-  net_type?: string
   ingress_tcp_ports?: string
   ingress_udp_ports?: string
   egress_tcp_ports?: string

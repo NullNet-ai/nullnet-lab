@@ -7,7 +7,6 @@ import type { Topology, UpdateTopologyRequest } from '../../api/types'
  * they'd get without setting anything. Kept in sync with `env_template.rs`
  * by hand — there's no live endpoint that reports these back. */
 const DEFAULTS = {
-  net_type: 'VXLAN',
   ingress_tcp_ports: '22,2377,7946,50051,8080,80,443',
   ingress_udp_ports: '7946,4789,68',
   egress_tcp_ports: '80,443,2377,7946',
@@ -17,7 +16,6 @@ const DEFAULTS = {
 type Field = keyof typeof DEFAULTS
 
 const FIELDS: { key: Field; label: string }[] = [
-  { key: 'net_type', label: 'NET_TYPE' },
   { key: 'ingress_tcp_ports', label: 'ingress TCP' },
   { key: 'ingress_udp_ports', label: 'ingress UDP' },
   { key: 'egress_tcp_ports', label: 'egress TCP' },
@@ -33,7 +31,6 @@ const FIELDS: { key: Field; label: string }[] = [
 export function TopologyConfigForm({ topology, onChanged }: { topology: Topology; onChanged: () => void }) {
   const [open, setOpen] = useState(false)
   const [values, setValues] = useState({
-    net_type: topology.net_type ?? '',
     ingress_tcp_ports: topology.ingress_tcp_ports ?? '',
     ingress_udp_ports: topology.ingress_udp_ports ?? '',
     egress_tcp_ports: topology.egress_tcp_ports ?? '',
