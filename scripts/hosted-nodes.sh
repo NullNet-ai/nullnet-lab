@@ -45,7 +45,7 @@ users:
     ssh_authorized_keys:
       - $(cat "$state/identity.pub")
 package_update: true
-packages: [docker.io, docker-cli, docker-compose, curl, iproute2, iptables, libnftables1, conntrack, ipset, openvswitch-switch, kmod, procps, udev, iputils-ping, python3]
+packages: [docker.io, docker-cli, docker-compose, curl, iproute2, bpftool, iptables, libnftables1, conntrack, ipset, openvswitch-switch, kmod, procps, udev, iputils-ping, python3]
 runcmd:
   - systemctl enable --now docker
   - docker pull python:3.13-alpine
