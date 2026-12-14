@@ -22,10 +22,10 @@ def nft(command):
         lib.nft_ctx_free(ctx)
 
 
-def begin(token, server):
+def begin(token, server, watchdog_seconds):
     table = "nnlab_" + token
     unit = "nnlab-profile-" + token
-    mesh.cmd("systemd-run", "--quiet", "--collect", "--on-active=6m", "--unit=" + unit,
+    mesh.cmd("systemd-run", "--quiet", "--collect", f"--on-active={int(watchdog_seconds)}s", "--unit=" + unit,
              sys.executable, str(Path(__file__).resolve()), mesh.stack, "finish", token, server)
     ids = [container for _, container, _ in mesh.local_tasks()]
     ips = set()
@@ -81,5 +81,5 @@ def finish(token, server):
 
 if __name__ == "__main__":
     mesh.root = Path(__file__).resolve().parent
-    mesh.stack, action, token, server = sys.argv[1:]
-    {"begin": begin, "finish": finish}[action](token, server)
+    mesh.stack, action, *args = sys.argv[1:]
+    {"begin": begin, "finish": finish}[action](*args)

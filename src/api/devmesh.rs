@@ -437,7 +437,7 @@ async fn launch(
         id.clone(),
         Report {
             stop: stop.clone(),
-            run_id: run_id.clone(),
+            run_id: run_id.clone().or_else(|| Some(Uuid::new_v4().to_string())),
             git_ref: ci.as_ref().map(|(_, r)| r.clone()),
             commit_sha: None,
             fixed,
@@ -809,11 +809,16 @@ async fn execute(
     }
     async fn profile(host: &Host, action: &str, token: &str) -> anyhow::Result<()> {
         let role = if host.server { "server" } else { "client" };
+        let watchdog = if action == "begin" {
+            format!(" {}", TRAFFIC_CHECK_SECONDS + RESTORE_SECONDS)
+        } else {
+            String::new()
+        };
         ssh::exec(
             &host.ip.to_string(),
             host.key.path(),
             &format!(
-                "python3 {}/mesh_profile.py {} {action} {token} {role}",
+                "python3 {}/mesh_profile.py {} {action} {token} {role}{watchdog}",
                 host.dir, host.stack
             ),
         )
