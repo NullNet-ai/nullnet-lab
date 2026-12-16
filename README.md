@@ -23,7 +23,7 @@ The hosted runner builds the selected commit and starts two Debian KVM guests on
 | `NULLNET_WORKSPACE_DIR` | `workspace/nullnet` | Disposable builder checkout. The builder force-checks out the selected revision and cleans ignored and untracked files on a cache miss. Give it a dedicated directory. |
 | `NULLNET_ARTIFACTS_DIR` | `artifacts` | Release bundles shared by builds of the same commit, compiler and host triple |
 
-Existing lab setup and provisioning APIs can still manage VMs. The CI path only needs SSH to its two assigned nodes. It preserves the Nullnet database and TLS state on redeployment. The lab sets `IPINFO_DISABLED=true` on its Nullnet server.
+Existing lab setup and provisioning APIs can still manage VMs. The CI path only needs SSH to its two assigned nodes. Each traffic check or benchmark run resets the Nullnet server database during deployment and reinstalls the workload configuration. The controller keeps its own database and build cache. The lab sets `IPINFO_DISABLED=true` on its Nullnet server.
 
 ## Verification
 
@@ -31,7 +31,7 @@ Run `cargo fmt -- --check`, `cargo clippy --locked -- -D warnings` and `cargo te
 
 ## Two-node development mesh
 
-The controller installs the development mesh when it first deploys to an empty preset. The installer uses the two assigned nodes, reuses an existing Swarm manager and worker, or initializes a fresh pair with the non-proxy node as manager. A worker already in another Swarm is left in place. Both nodes need Docker and access to the `python:3.13-alpine` image. The server needs its lab bootstrap login to work without MFA. The preset imports its own namespaced stack through the Nullnet API.
+The controller installs the development mesh after each preset deployment. The installer uses the two assigned nodes, reuses an existing Swarm manager and worker, or initializes a fresh pair with the non-proxy node as manager. A worker already in another Swarm is left in place. Both nodes need Docker and access to the Python workload image pinned by digest in `src/deploy/devmesh.py`. The server needs its lab bootstrap login to work without MFA. The preset imports its own namespaced stack through the Nullnet API.
 
 The manager hosts web, catalog, inventory and audit. The worker hosts api, orders, search and ledger. Catalog has two replicas on the manager. Cache has one replica on each node. Billing has three replicas with a maximum of two per node, so Swarm can place the pair on either node. This gives fourteen tasks across ten services. Web and api keep fixed placements for comparable same-host and cross-host benchmarks. Each service has its own Docker network, TLS certificate and backend port. Eight services use hostname routing and proxy-terminated HTTPS on port 443. Orders uses a dedicated TCP relay on port 20449 and ledger uses a UDP relay on port 20452. Both traffic-check nodes probe all ten. The raw relays exchange a JSON request and reply, framed by a newline for TCP and a datagram for UDP. The four benchmarks use only web and api. The direct baseline negotiates TLS with those same tasks over Docker. The SSH preset includes the probe ports in its outbound rules. This preserves existing outbound rules and allows the non-proxy node to connect to those listeners.
 

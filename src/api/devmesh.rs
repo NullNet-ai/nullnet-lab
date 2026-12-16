@@ -474,12 +474,11 @@ async fn launch(
                 jobs.line(&id, format!("Deploying {sha}"));
                 crate::preset::ensure_probe_ports(&db, &id).await?;
                 db.topologies().start_deploy(&id).await?;
-                crate::deploy::run_selected(&db, &id, false, Some(&build.id)).await?;
+                crate::deploy::run_selected(&db, &id, true, Some(&build.id)).await?;
                 stop.check()?;
-                if read_inventory(&db, &id).await?.services.is_empty() {
-                    jobs.line(&id, "Installing the CI workload");
-                    execute(db.clone(), &jobs, &id, "install", Instant::now(), &stop, None).await?;
-                }
+                // Swarm tasks can outlive the server database and its service configuration.
+                jobs.line(&id, "Installing the CI workload");
+                execute(db.clone(), &jobs, &id, "install", Instant::now(), &stop, None).await?;
             }
             stop.check()?;
             let deadline =

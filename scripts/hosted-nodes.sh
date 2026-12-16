@@ -10,6 +10,7 @@ if [[ ${1:-} == stop ]]; then
   fi
   exit 0
 fi
+workload_image=$(cd "$(dirname "$0")/../src/deploy" && python3 -B -c 'import devmesh; print(devmesh.IMAGE)')
 mkdir -m700 "$state"
 test -c /dev/kvm || { echo 'The Linux runner needs /dev/kvm' >&2; exit 1; }
 sudo systemctl start libvirtd
@@ -48,7 +49,7 @@ package_update: true
 packages: [docker.io, docker-cli, docker-compose, curl, iproute2, bpftool, iptables, libnftables1, conntrack, ipset, openvswitch-switch, kmod, procps, udev, iputils-ping, python3]
 runcmd:
   - systemctl enable --now docker
-  - docker pull python:3.13-alpine
+  - docker pull $workload_image
 CONFIG
   echo "instance-id: nnlab-$n" > "$state/meta-data"
   echo "local-hostname: nnlab-$n" >> "$state/meta-data"
@@ -108,5 +109,5 @@ for n in 1 2; do
     sleep 2
   done
   echo "SSH ready on nnlab-$n. Waiting for cloud-init and Docker."
-  timeout 15m "${remote[@]}" 'cloud-init status --wait && systemctl is-active docker && docker image inspect python:3.13-alpine >/dev/null'
+  timeout 15m "${remote[@]}" "cloud-init status --wait && systemctl is-active docker && docker image inspect '$workload_image' >/dev/null"
 done

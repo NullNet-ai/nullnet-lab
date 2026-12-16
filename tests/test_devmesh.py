@@ -185,6 +185,8 @@ class DevelopmentMeshTests(unittest.TestCase):
             mesh.nodes = {"192.0.2.10": {"ID": "mgr"}, "192.0.2.11": {"ID": "wrk"}}
             services = mesh.compose(*mesh.nodes)["services"]
         self.assertEqual(len(services), 10)
+        self.assertRegex(mesh.IMAGE, r"@sha256:[0-9a-f]{64}$")
+        self.assertEqual({spec["image"] for spec in services.values()}, {mesh.IMAGE})
         self.assertEqual(len(mesh.MANAGER), 5)
         self.assertEqual(set(mesh.PORT.values()), {row["port"] for row in policy})
         self.assertEqual([r["protocol"] for r in policy].count("http"), 8)

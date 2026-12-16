@@ -49,7 +49,7 @@ for i, name in enumerate(ENTRIES):
     remote = ENTRIES[(i + 5) % 10]
     PEERS[name] = list(dict.fromkeys([*MESH[name], local_next, remote]))
 SINK = "198.18.255.241"
-IMAGE = "python:3.13-alpine"
+IMAGE = "python:3.13.18-alpine3.25@sha256:45931069a444ca8586114b55e61868fea391bef37b12e01c456863a313b55e84"
 PROTOCOL = {n: {"orders": "tcp", "ledger": "udp"}.get(n, "http") for n in MESH}
 INGRESS = {n: {"orders": 20449, "ledger": 20452}.get(n, 443) for n in MESH}
 
@@ -878,7 +878,9 @@ def main(action, args):
         tasks = json.loads(cmd("docker", "inspect", "--type", "task", *running)) if running else []
         count = sum(REPLICATED.get(name, 1) for name in MESH)
         print(json.dumps(len(ids) == len(MESH) and len(tasks) == count and all(
-            t["Status"]["State"] == "running" and any(c["ConfigName"] == expected
+            t["Status"]["State"] == "running"
+            and t["Spec"]["ContainerSpec"]["Image"].endswith("@" + IMAGE.split("@")[1])
+            and any(c["ConfigName"] == expected
             for c in t["Spec"]["ContainerSpec"].get("Configs", [])) for t in tasks)))
     elif action == "ingress-cert":
         print((root / "ingress-crt.pem").read_text())
