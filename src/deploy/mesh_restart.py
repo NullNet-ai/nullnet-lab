@@ -14,6 +14,7 @@ import sys
 import time
 
 import devmesh as mesh
+from mesh_profile import nft
 
 
 def tasks():
@@ -134,7 +135,9 @@ def task_networks(members):
 def inventory():
     members = tasks()
     fw = []
-    for line in mesh.cmd("iptables-save").splitlines():
+    firewall = mesh.cmd("iptables-save").splitlines()
+    check_idle_nat(firewall)
+    for line in firewall:
         if line.startswith("*"):
             table = line[1:]
         elif line.startswith(("-A ", ":")):
@@ -201,20 +204,45 @@ def active_edges(service, remote, proxy):
     raise RuntimeError(f"Missing simultaneous ingress, backend or cross-host egress for {service}")
 
 
-def gateway_rules(net):
-    bridge = f"br_{net}_s"
-    subnet = str(ipaddress.IPv4Network((0x0a000000 + 8 * net, 29)))
-    return [f"-A FORWARD -i {bridge} -j ACCEPT",
-            f"-A FORWARD -o {bridge} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-            f"-A POSTROUTING -s {subnet} -j MASQUERADE"]
+def native_nat(firewall):
+    for direction in ("src", "dst"):
+        rule = f"-A FORWARD -m devgroup --{direction}-group 0x4e000000/0xffc00000 -j ACCEPT"
+        if rule not in firewall:
+            raise RuntimeError(f"Missing shared forwarding rule: {rule}")
+    objects = nft("list table ip nullnet_nat", read_json=True)
+    elements = {}
+    for kind, name in (("map", "backend"), ("map", "fallback"), ("map", "outbound"), ("set", "gateways")):
+        entry = next((o[kind] for o in objects if o.get(kind, {}).get("name") == name), None)
+        if entry is None:
+            raise RuntimeError(f"Missing nullnet_nat {kind} {name}")
+        elements[name] = entry.get("elem", [])
+    source = {"payload": {"protocol": "ip", "field": "saddr"}}
+    match = {"match": {"op": "==", "left": {"&": [source, "255.255.255.248"]}, "right": "@gateways"}}
+    if not any(r.get("chain") == "post" and r["expr"] == [match, {"masquerade": None}]
+               for r in (o["rule"] for o in objects if "rule" in o)):
+        raise RuntimeError("Missing nullnet_nat gateway /29 masquerade rule")
+    return elements
+
+
+def check_idle_nat(firewall):
+    for name, entries in native_nat(firewall).items():
+        if entries:
+            raise RuntimeError(f"Retired nullnet_nat {name} entries ({len(entries)}): {entries[:3]}")
 
 
 def check_gateway(net, live):
     bridge = f"br_{net}_s"
-    installed = set(mesh.cmd("iptables-save").splitlines())
-    wrong = [rule for rule in gateway_rules(net) if (rule in installed) != live]
-    if Path("/sys/class/net", bridge).exists() != live:
+    subnet = str(ipaddress.IPv4Address(0x0a000000 + 8 * net))
+    gateways = native_nat(mesh.cmd("iptables-save").splitlines())["gateways"]
+    links = json.loads(mesh.cmd("ip", "-j", "-N", "link", "show"))
+    link = next((d for d in links if d["ifname"] == bridge), None)
+    wrong = []
+    if (subnet in gateways) != live:
+        wrong.append(f"gateways {subnet}/29")
+    if (link is not None) != live:
         wrong.append(bridge)
+    elif live and int(link["group"]) != (0x4e000000 | (net << 1)):
+        raise RuntimeError(f"Incorrect gateway link group for {bridge}: {link['group']}")
     if wrong:
         reason = "missing before restart" if live else "survived retirement"
         raise RuntimeError(f"Egress network {net}: {reason}: " + ", ".join(wrong))

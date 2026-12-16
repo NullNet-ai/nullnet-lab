@@ -82,13 +82,57 @@ class DevelopmentMeshTests(unittest.TestCase):
             mesh.wait_for_listeners()
             wait.assert_called_once()
 
-    def test_gateway_cleanup_catches_each_rule_independently(self):
-        rules = restart.gateway_rules(561)
-        self.assertIn("-A POSTROUTING -s 10.0.17.136/29 -j MASQUERADE", rules)
-        for rule in rules:
-            with self.subTest(rule=rule), patch.object(mesh, "cmd", return_value=rule), patch.object(Path, "exists", return_value=False):
-                with self.assertRaisesRegex(RuntimeError, "survived retirement"):
-                    restart.check_gateway(561, False)
+    def test_native_gateway_requires_shared_forwarding_and_masquerading(self):
+        rules = [f"-A FORWARD -m devgroup --{d}-group 0x4e000000/0xffc00000 -j ACCEPT"
+                 for d in ("src", "dst")]
+        objects = [{"map": {"name": name}} for name in ("backend", "fallback", "outbound")]
+        objects.append({"set": {"name": "gateways"}})
+        with patch.object(restart, "nft", return_value=objects):
+            for rule in rules:
+                with self.assertRaisesRegex(RuntimeError, "Missing shared forwarding"):
+                    restart.native_nat([rule])
+            with self.assertRaisesRegex(RuntimeError, "masquerade"):
+                restart.native_nat(rules)
+            objects.append({"rule": {"chain": "post", "expr": [
+                {"match": {"op": "==", "left": {"&": [
+                    {"payload": {"protocol": "ip", "field": "saddr"}}, "255.255.255.248"]},
+                    "right": "@gateways"}}, {"masquerade": None}]}})
+            restart.check_idle_nat(rules)
+            objects[3]["set"]["elem"] = ["10.0.17.136"]
+            with self.assertRaisesRegex(RuntimeError, "Retired nullnet_nat gateways"):
+                restart.check_idle_nat(rules)
+            del objects[3]
+            with self.assertRaisesRegex(RuntimeError, "Missing nullnet_nat set gateways"):
+                restart.native_nat(rules)
+
+    def test_idle_rejects_each_native_translation(self):
+        for name in ("backend", "fallback", "outbound", "gateways"):
+            with self.subTest(name=name), patch.object(restart, "native_nat", return_value={name: ["stale"]}):
+                with self.assertRaisesRegex(RuntimeError, f"Retired nullnet_nat {name}"):
+                    restart.check_idle_nat([])
+
+    def test_gateway_tracks_only_the_selected_subnet_and_bridge(self):
+        link = {"ifname": "br_561_s", "group": str(0x4e000000 + 1122)}
+        gateways = ["10.0.17.144"]
+        with patch.object(restart, "native_nat", return_value={"gateways": gateways}), patch.object(mesh, "cmd") as cmd:
+            cmd.return_value = json.dumps([link])
+            with self.assertRaisesRegex(RuntimeError, "missing before restart"):
+                restart.check_gateway(561, True)
+            gateways.append("10.0.17.136")
+            restart.check_gateway(561, True)
+            cmd.return_value = "[]"
+            with self.assertRaisesRegex(RuntimeError, "survived retirement"):
+                restart.check_gateway(561, False)
+            gateways.pop()
+            restart.check_gateway(561, False)
+            cmd.return_value = json.dumps([link])
+            with self.assertRaisesRegex(RuntimeError, "survived retirement"):
+                restart.check_gateway(561, False)
+            link["group"] = "0"
+            cmd.return_value = json.dumps([link])
+            gateways.append("10.0.17.136")
+            with self.assertRaisesRegex(RuntimeError, "Incorrect gateway link group"):
+                restart.check_gateway(561, True)
 
     def test_restart_tracks_both_colocated_gateways(self):
         common = {"blocked": False, "service": mesh.domain("catalog")}

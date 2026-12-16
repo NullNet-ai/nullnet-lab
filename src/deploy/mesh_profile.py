@@ -9,15 +9,22 @@ import devmesh as mesh
 from mesh_benchmark import service_limits
 
 
-def nft(command):
+def nft(command, *, read_json=False):
     lib = ctypes.CDLL("libnftables.so.1")
     lib.nft_ctx_new.restype = ctypes.c_void_p
     ctx = ctypes.c_void_p(lib.nft_ctx_new(0))
     if not ctx:
         raise RuntimeError("Unable to open nftables")
     try:
+        if read_json:
+            lib.nft_ctx_output_set_flags(ctx, 1 << 4)  # NFT_CTX_OUTPUT_JSON
+            if lib.nft_ctx_buffer_output(ctx) != 0:
+                raise RuntimeError("Unable to buffer nftables output")
         if lib.nft_run_cmd_from_buffer(ctx, command.encode()) != 0:
-            raise RuntimeError("Unable to configure mesh connection timeouts")
+            raise RuntimeError(f"Unable to run nftables command: {command.splitlines()[0]}")
+        if read_json:
+            lib.nft_ctx_get_output_buffer.restype = ctypes.c_char_p
+            return json.loads(lib.nft_ctx_get_output_buffer(ctx))["nftables"]
     finally:
         lib.nft_ctx_free(ctx)
 
