@@ -478,7 +478,7 @@ class BenchmarkTests(unittest.TestCase):
         mesh.stack = "test"
         samples = [[s, "multiplexing", 0, 0, 1, 0] for s in range(121)]
         samples.append([300, "normal", 0, 0, 0, 0])
-        observed = {"since": 100, "samples": samples, "idle": True, "transitions": ["multiplexing"], "normal_in_window": False}
+        observed = {"since": 100, "samples": samples, "pending": {"20": [0]*3, "30": [0]*2}, "idle": True, "transitions": ["multiplexing"], "normal_in_window": False}
         response = {"sessions": [
             {"peer_ip": str(pool[i+1]), "net_id": 42, "started_at": 101, "ended_at": 399, "blocked": False}
             for i in range(120)], "next_before_id": None}
@@ -513,7 +513,7 @@ class BenchmarkTests(unittest.TestCase):
         side = {"encrypted": ["1", "3", "99"], "opened": dict.fromkeys(ids, 1), "closed": dict(zip(ids, [59, 61, 85, 120, 121]))}
         load = {"ok": list(range(5)), "errors": [], "missed": 0}
         samples = [[s, "normal", 0, 0, 0, 1] for s in range(122)]
-        telemetry = {"since": 0, "samples": samples, "transitions": [], "normal_in_window": True, "idle": True}
+        telemetry = {"since": 0, "samples": samples, "pending": {"20": [0]*3, "30": [0]*2}, "transitions": [], "normal_in_window": True, "idle": True}
         rows = [{"peer_ip": str(pool[i+1]), "net_id": net, "started_at": 1, "ended_at": 121,
                  "blocked": False} for i, net in enumerate(ids)]
         with tempfile.TemporaryDirectory() as directory, patch.object(mesh, "api", return_value=lambda _: json.dumps({"sessions": rows, "next_before_id": None})):
@@ -527,7 +527,7 @@ class BenchmarkTests(unittest.TestCase):
     def test_normal_control_needs_one_network_and_timely_https_per_client(self):
         pool = ipaddress.ip_network("127.64.0.0/16")
         samples = [[s, "normal", 0, 0, 0, 1] for s in range(121)]
-        health = {"since": 0, "samples": samples, "transitions": [], "normal_in_window": True, "idle": True}
+        health = {"since": 0, "samples": samples, "pending": {"20": [0]*3, "30": [0]*2}, "transitions": [], "normal_in_window": True, "idle": True}
         rows = [{"peer_ip": str(pool[i+1]), "net_id": i, "started_at": i, "ended_at": i+60,
                  "blocked": False} for i in range(120)]
         side = {"opened": {str(i): i + 0.1 for i in range(120)},
@@ -546,18 +546,50 @@ class BenchmarkTests(unittest.TestCase):
             load["latency"] = bench.cold_latency([0.1] * 119 + [2.01])
             self.assertFalse(summarize()["normal"])
 
+    def test_pending_uses_elapsed_work_and_clips_partial_windows(self):
+        # The window straddles the boundary. Half its 2s of work falls in each second.
+        w = dict(age_ms=500, duration_ms=1000, arrivals=500, completions=400,
+                 mean_wait_us=800, mean_setup_us=4000)
+        self.assertAlmostEqual(bench.mean_pending([w], [w], 82, 80, 81), 1)
+        self.assertAlmostEqual(bench.mean_pending([w], [w], 82, 81, 82), 1)
+        self.assertIsNone(bench.mean_pending([], [w], 82, 80, 81))
+        self.assertIsNone(bench.mean_pending([w], [w], 82, 60, 80))
+
+    def test_observer_distinguishes_sampling_bursts_from_sustained_growth(self):
+        def observe(growing):
+            def request(_):
+                t = next(clock)
+                intervals = [dict(age_ms=(t-i)*1000, duration_ms=1000, arrivals=800, completions=800)
+                             for i in range(t, t-40, -1)]
+                waits = [dict(w, waiters=0, mean_wait_us=250) for w in intervals]
+                setups = [dict(w, in_flight=48 if not growing and t in (82, 87, 92, 97) else 0,
+                               mean_setup_us=15000 if growing and t - w["age_ms"]/1000 > 80 else 5000)
+                          for w in intervals]
+                return json.dumps([dict(ip="host", ingress_control=dict(state="normal", recent_states=[]),
+                                        ingress_groups=dict(multiplexed=0, dedicated=0),
+                                        pressure_windows=waits, setup_pressure_windows=setups)])
+
+            clock = iter(range(60, 135))
+            with patch.object(mesh, "api", return_value=request), patch.object(bench.time, "sleep"), \
+                    patch.object(bench.time, "monotonic", side_effect=range(59, 135)):
+                return bench.observe("host", "host", 120, 0, "cold")
+
+        row = observe(False)
+        self.assertEqual(row["pending"], {"20": [4.2]*3, "30": [4.2]*2})
+        self.assertEqual(max(s[3] for s in row["samples"]), 48)
+        with self.assertRaisesRegex(bench.FixedTrialFailed, "4.2 to 12.2"):
+            observe(True)
+
     def test_sustained_lifecycle_rejects_growth_even_with_a_final_drain(self):
         starts = list(range(120))
         samples = [[t, "normal", 0, 0] for t in range(121)]
         for ends, bounded in [(list(range(60, 180)), True),
                               ([60 + t + t // 8 for t in starts], False)]:
-            windows = bench.lifecycle_windows(starts, ends, samples, 120)
+            windows = bench.lifecycle_windows(starts, ends, samples, 120, [0]*3)
             self.assertEqual(len(windows), 3)
             self.assertEqual(windows[0]["opened"], 20)
             self.assertEqual(bench.bounded_lifecycle(windows, 3, 1), bounded)
-        for t in range(80, 120):
-            samples[t][2] = 4
-        windows = bench.lifecycle_windows(starts, list(range(60, 180)), samples, 120)
+        windows = bench.lifecycle_windows(starts, list(range(60, 180)), samples, 120, [0, 4, 4])
         self.assertTrue(bench.bounded_lifecycle(windows, 3, 1))
         windows[-1]["mean_pending"] += 0.01
         self.assertFalse(bench.bounded_lifecycle(windows, 3, 1))

@@ -235,9 +235,28 @@ def pending_limit(baseline, retirements_keep_pace):
     return baseline + allowance
 
 
+def mean_pending(waits, setups, elapsed, begin, end):
+    """Estimate concurrency from operation time in the server's pressure history."""
+    work_us = 0
+    for windows, count, latency in ((waits, "arrivals", "mean_wait_us"),
+                                    (setups, "completions", "mean_setup_us")):
+        covered = False
+        for w in windows:
+            stop = elapsed * 1000 - w["age_ms"]
+            length = w["duration_ms"]
+            overlap = min(stop, end * 1000) - max(stop - length, begin * 1000)
+            if overlap > 0:
+                covered = True
+                work_us += w[count] * w[latency] * overlap / length
+        if not covered:
+            return None
+    return work_us / ((end - begin) * 1_000_000)
+
+
 def observe(host, proxy, duration, start, guard=None):
     request = mesh.api()
     samples = []
+    pending = {"20": [], "30": []}
     transitions = set()
     normal_in_window = False
     since = int(time.time() + start - time.monotonic()) - 8
@@ -264,20 +283,21 @@ def observe(host, proxy, duration, start, guard=None):
         if guard == "multiplexed" and COLD_LEAD <= elapsed < duration and (
                 groups["dedicated"] or not groups["multiplexed"]):
             raise FixedTrialFailed(f"{host}: missing multiplexed-only ingress during overlap at +{elapsed:.1f}s")
-        if guard in ("cold", "multiplexed") and len(samples) >= 2 and samples[-2][0] < COLD_LEAD + 40 <= samples[-1][0]:
-            means = []
-            for begin in (COLD_LEAD, COLD_LEAD + 20):
-                pending = [s[2] + s[3] for s in samples if begin <= s[0] < begin + 20]
-                if pending:
-                    means.append(round(sum(pending) / len(pending), 2))
-            # Endpoint counts arrive with the final summary. Stop early only above either allowance.
-            if len(means) == 2 and means[1] > pending_limit(means[0], True):
-                raise FixedTrialFailed(f"{host}: mean pending work rose from {means[0]} to {means[1]} in the second overlap window")
+        # Read each interval once, while it fits in the server's 60-window history.
+        for width in (20, 30):
+            means = pending[str(width)]
+            end = COLD_LEAD + width * (len(means) + 1)
+            if end <= min(elapsed, duration):
+                means.append(mean_pending(waits, setups, elapsed, end - width, end))
+        if guard in ("cold", "multiplexed") and len(pending["20"]) == 2 and None not in pending["20"]:
+            first, second = (round(m, 2) for m in pending["20"])
+            if second > pending_limit(first, True):
+                raise FixedTrialFailed(f"{host}: mean pending work rose from {first} to {second} in the second overlap window")
         idle = not sum(groups.values())
         if elapsed >= duration + DRAIN or (elapsed > duration + 12 and idle):
             break
         time.sleep(1)
-    return {"samples": samples, "since": since, "idle": idle, "transitions": sorted(transitions), "normal_in_window": normal_in_window}
+    return {"samples": samples, "pending": pending, "since": since, "idle": idle, "transitions": sorted(transitions), "normal_in_window": normal_in_window}
 
 
 def minimum_active(ids, proxy, task, begin, end):
@@ -302,7 +322,7 @@ def minimum_active(ids, proxy, task, begin, end):
     return minimum
 
 
-def lifecycle_windows(starts, ends, samples, duration):
+def lifecycle_windows(starts, ends, samples, duration, pending):
     windows = []
     for begin in range(COLD_LEAD, duration - 19, 20):
         end = begin + 20
@@ -315,7 +335,7 @@ def lifecycle_windows(starts, ends, samples, duration):
             return bisect.bisect_right(starts, t) - bisect.bisect_right(ends, t)
         windows.append({"end_s": end, "opened": opened, "retired": retired, "live": active(end),
                         "mean_live": round(sum(active(s[0]) for s in times) / len(times), 2),
-                        "mean_pending": round(sum(s[2] + s[3] for s in times) / len(times), 2)})
+                        "mean_pending": round(pending[(begin - COLD_LEAD) // 20], 2)})
     return windows
 
 
@@ -397,12 +417,17 @@ def summarize(service, pool, rate, duration, path):
         bucket = by_mode.setdefault(left[1], {"seconds": 0, "cycles": 0})
         bucket["seconds"] += hi - lo
         bucket["cycles"] += bisect.bisect_right(ends, hi) - bisect.bisect_right(ends, lo)
+    pending = telemetry["pending"]
+    for width in (20, 30):
+        means = pending[str(width)]
+        if len(means) != measured // width or None in means:
+            raise RuntimeError(f"{service}: missing pressure history during overlap")
     def pressure(begin):
         values = [s for s in samples if begin <= s[0] < begin + 30]
         if len(values) < 10:
             return None
         # Networks still awaiting retirement and work still awaiting setup.
-        return [sum(s[2] + s[3] for s in values) / len(values),
+        return [pending["30"][(begin - start_window) // 30],
                 sum(bisect.bisect_right(starts, s[0]) - bisect.bisect_right(ends, s[0])
                     for s in values) / len(values)]
     first, last = pressure(start_window), pressure(duration-30)
@@ -416,7 +441,7 @@ def summarize(service, pool, rate, duration, path):
                and telemetry["idle"])
     complete = (len(ok) == rate*duration and len(rows) == len(ok)
                 and len(cycles) == len(all_ids) and drained)
-    lifecycle = lifecycle_windows(starts, ends, samples, duration)
+    lifecycle = lifecycle_windows(starts, ends, samples, duration, pending["20"])
     bounded = bounded_lifecycle(lifecycle, measured // 20, rate)
     latency = load_data.get("latency")
     on_time = bool(latency and latency["count"] == rate * duration and latency["over_2s"] == 0)
