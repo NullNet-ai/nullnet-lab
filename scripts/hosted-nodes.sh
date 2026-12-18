@@ -34,7 +34,16 @@ curl --retry 3 -fsSL "$base/SHA512SUMS" -o "$state/sums"
 sudo install -m644 "$state/$image" "$image_dir/base.qcow2"
 mem=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
 guest_mb=$(( (mem - 2048) / 2 ))
-if (( guest_mb > 4096 )); then guest_mb=4096; fi
+packages='[docker.io, docker-cli, docker-compose, curl, iproute2, bpftool, iptables, libnftables1, conntrack, ipset, openvswitch-switch, kmod, procps, udev, iputils-ping, python3]'
+disk=12G
+max_mb=4096
+if [[ ${1:-} == installer ]]; then
+  # The wizard must provision its own build and runtime dependencies.
+  packages='[docker.io, docker-cli, git, ca-certificates, openssh-client]'
+  disk=24G
+  max_mb=6144
+fi
+if (( guest_mb > max_mb )); then guest_mb=$max_mb; fi
 (( guest_mb >= 2048 )) || { echo "Insufficient RAM for two workload guests" >&2; exit 1; }
 for n in 1 2; do
   cat > "$state/user-data" <<CONFIG
@@ -46,7 +55,7 @@ users:
     ssh_authorized_keys:
       - $(cat "$state/identity.pub")
 package_update: true
-packages: [docker.io, docker-cli, docker-compose, curl, iproute2, bpftool, iptables, libnftables1, conntrack, ipset, openvswitch-switch, kmod, procps, udev, iputils-ping, python3]
+packages: $packages
 runcmd:
   - systemctl enable --now docker
   - docker pull $workload_image
@@ -67,7 +76,7 @@ ethernets:
       addresses: [192.168.194.1]
 CONFIG
   sudo cloud-localds --network-config="$state/network-config" "$image_dir/seed-$n.iso" "$state/user-data" "$state/meta-data"
-  sudo qemu-img create -q -f qcow2 -F qcow2 -b "$image_dir/base.qcow2" "$image_dir/node-$n.qcow2" 12G
+  sudo qemu-img create -q -f qcow2 -F qcow2 -b "$image_dir/base.qcow2" "$image_dir/node-$n.qcow2" "$disk"
   sudo virt-install --connect qemu:///system --name "nnlab-$n" --virt-type kvm --os-variant generic --import --transient \
     --memory "$guest_mb" --vcpus 2 --cpu host-passthrough --graphics none --noautoconsole \
     --serial "file,path=/var/log/libvirt/qemu/nnlab-$n-serial.log" \

@@ -16,6 +16,17 @@ In the Nullnet repository, choose **Nullnet traffic checks** or **Nullnet ingres
 
 The hosted runner builds the selected commit and starts two Debian KVM guests on a private network. Both guests use the same SSH deployment and preset as the dashboard. The traffic workflow reports each check separately. Benchmarks report confirmed aggregate rates and sustained windows for cold dedicated, cold multiplexed and warm ingress. Both workflows upload `lab-result.json`. A runner with access to a persistent controller can also use `python3 scripts/run-ci.py run REF --url URL`.
 
+### Installer E2E
+
+In Nullnet Actions, run **Nullnet installer E2E** on a branch or tag, or supply a full
+commit SHA reachable from GitHub. It uses the same lab checkout token. Two fresh VMs
+start a Swarm service before the manager runs the real `setup.sh` with control port
+`52109`. The test drops the worker SSH session during client startup, checks recovery,
+then reruns setup and compares configuration, CA, service invocations and Swarm tasks.
+It builds inside the guests without the controller or prebuilt bundles.
+
+### Controller settings
+
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | `nullnet-lab.db` | Controller database |
