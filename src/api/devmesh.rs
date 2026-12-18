@@ -664,11 +664,9 @@ async fn execute(
             host.write("mesh_direct.py", include_str!("../deploy/mesh_direct.py"))
                 .await?;
         }
-        if action == "run" {
+        if matches!(action, "run" | "benchmark") {
             host.write("mesh_profile.py", include_str!("../deploy/mesh_profile.py"))
                 .await?;
-        }
-        if matches!(action, "run" | "benchmark") {
             host.write("mesh_restart.py", include_str!("../deploy/mesh_restart.py"))
                 .await?;
         }
