@@ -19,11 +19,72 @@ import devmesh as mesh
 import mesh_benchmark as bench
 import mesh_direct as direct
 import mesh_restart as restart
+import mesh_sources as sources
 
 
 class DevelopmentMeshTests(unittest.TestCase):
     def setUp(self):
         mesh.stack = "nnlab-example"
+
+    def test_mixed_policy_covers_every_selector_pair_on_both_paths(self):
+        with patch.object(mesh, "root", Path("/mesh"), create=True):
+            rows = tomllib.loads(sources.policy("run", "192.0.2.1", "192.0.2.2"))["services"]
+        services = {row["name"]: row for row in rows}
+        self.assertEqual(set(services), {mesh.domain(n) for n in mesh.MESH})
+        self.assertEqual(len({s["port"] for s in rows}), 10)
+        kinds = {"docker_container", "process_path"}
+        selectors = {frozenset(kinds & s.keys()) for s in rows}
+        self.assertEqual(len(selectors), 3)
+        paths = set()
+        for row in rows:
+            self.assertEqual(set(row["backends"]), set(services) - {row["name"]})
+            for peer in row["backends"]:
+                target = services[peer]
+                for src in [row["host_ip"]] if "host_ip" in row else ["192.0.2.1", "192.0.2.2"]:
+                    if "host_ip" in target:
+                        paths.add((frozenset(kinds & row.keys()), frozenset(kinds & target.keys()), src == target["host_ip"]))
+        self.assertEqual(paths, {(a, b, same) for a in selectors for b in selectors for same in (True, False)})
+        for default, allowed, denied, _ in sources.SIDES:
+            group = [services[mesh.domain(n)] for n in (default, allowed, denied)]
+            self.assertEqual(len({row["docker_container"] for row in group}), 1)
+            self.assertEqual(len({row.get("process_path") for row in group}), 3)
+            self.assertEqual(["egress_filter" in row for row in group], [False, False, True])
+
+    def test_mixed_worker_and_replica_evidence(self):
+        nodes = ["192.0.2.1", "192.0.2.2"]
+        reports = []
+        replicas = {"billing": ["b1", "b2", "b3"], "cache": nodes}
+        for side, node in zip(sources.SIDES, nodes):
+            for name in side:
+                replicas[name] = [node if name in sources.HOST else side[0]]
+        for i, side in enumerate(sources.SIDES):
+            rows = []
+            for name in (*side, "cache", "billing"):
+                tasks = replicas[name]
+                if name == "billing":
+                    tasks = tasks[:1] if i == 0 else tasks[1:]
+                if name == "cache":
+                    tasks = [nodes[i]]
+                for task in tasks:
+                    replies = {mesh.domain(n): ids[len(rows) % len(ids)] for n, ids in replicas.items() if n != name}
+                    rows.append((name, task, False, replies))
+                    if name in sources.EXTRA:
+                        rows.append((name, task, True, replies))
+            reports.append((rows, dict(replicas)))
+        sources.validate(reports, *nodes)
+        paths = sources.expected_paths(reports, *nodes, nodes[1], "traffic")
+        self.assertEqual(len(paths), 137)
+        self.assertEqual(len(sources.expected_paths(reports, *nodes, nodes[1], "egress")), 11)
+        for task in ("b2", "b3"):
+            self.assertIn(("backend", mesh.domain("billing"), mesh.domain("web"), nodes[1] + "/" + task), paths)
+        reports[1][0].pop()
+        with self.assertRaisesRegex(RuntimeError, "billing replicas"):
+            sources.validate(reports, *nodes)
+
+    def test_mixed_rejects_successful_egress_for_blocked_sibling(self):
+        with self.assertRaisesRegex(RuntimeError, "Forbidden egress"):
+            sources.session_path({"direction": "egress", "service": mesh.domain("inventory"),
+                                  "peer_ip": mesh.SINK, "detail": {}})
 
     def test_slow_client_does_not_block_other_fixture_tls_handshakes(self):
         with patch.dict(os.environ, SERVICE="audit", TASK_ID="test-task", DEPENDENCIES="{}", PEERS="{}"), \

@@ -584,15 +584,16 @@ def check_tree(body, name, trace, fault):
     return status
 
 
-def ingress(entry, proxy, client, trace, path, fault=False, observed=None, timeout=90):
-    port, name = INGRESS[entry], domain(entry)
-    if PROTOCOL[entry] != "http":
+def ingress(entry, proxy, client, trace, path, fault=False, observed=None, timeout=90, https_only=False):
+    protocol = "http" if https_only else PROTOCOL[entry]
+    port, name = (443 if https_only else INGRESS[entry]), domain(entry)
+    if protocol != "http":
         payload = json.dumps({"path": "/" + path, "trace": trace, "fault": "audit" if fault else ""}).encode()
-    if PROTOCOL[entry] == "tcp":
+    if protocol == "tcp":
         with socket.create_connection((proxy, port), timeout, (client, 0)) as sock, sock.makefile("rb") as stream:
             sock.sendall(payload + b"\n")
             code, body = json.loads(stream.readline(65536))
-    elif PROTOCOL[entry] == "udp":
+    elif protocol == "udp":
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.bind((client, 0))
             sock.connect((proxy, port))

@@ -67,6 +67,8 @@ def begin(token, server, watchdog_seconds):
 
 
 def finish(token, server):
+    from mesh_sources import restore
+    restore(token)
     table = "nnlab_" + token
     flags = mesh.root / (table + ".installed")
     if flags.exists():

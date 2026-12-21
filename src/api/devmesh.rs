@@ -3,6 +3,7 @@ mod direct;
 mod graph;
 mod ingress;
 mod restart;
+mod sources;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
@@ -664,6 +665,12 @@ async fn execute(
             host.write("mesh_direct.py", include_str!("../deploy/mesh_direct.py"))
                 .await?;
         }
+        if action == "run" {
+            host.write("mesh_sources.py", include_str!("../deploy/mesh_sources.py"))
+                .await?;
+            host.write("mesh_probe.py", include_str!("../deploy/mesh_probe.py"))
+                .await?;
+        }
         if matches!(action, "run" | "benchmark") {
             host.write("mesh_profile.py", include_str!("../deploy/mesh_profile.py"))
                 .await?;
@@ -1180,7 +1187,8 @@ async fn traffic_checks(
             return Err(error);
         }
     }
-    restarts.and(ingress).and(traffic)
+    let mixed = sources::run(server, proxy, manager, worker, jobs, id, token).await;
+    restarts.and(ingress).and(traffic).and(mixed)
 }
 
 #[cfg(test)]

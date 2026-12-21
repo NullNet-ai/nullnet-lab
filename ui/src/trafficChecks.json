@@ -21,5 +21,8 @@
   ["closed_ingress", "Ingress teardown", "Session history"],
   ["closed_backend", "Backend teardown", "Session history"],
   ["closed_egress", "Egress teardown", "Session history"],
-  ["task_replacement", "Swarm task replacement", "Namespace release · replacement HTTPS"]
+  ["task_replacement", "Swarm task replacement", "Namespace release · replacement HTTPS"],
+  ["mixed", "Mixed backend and ingress", "Host processes, container defaults and siblings · both nodes · every replica"],
+  ["mixed_egress", "Mixed egress isolation", "Local and remote proxy · allowed and blocked siblings"],
+  ["mixed_restore", "Swarm restoration", "Original placement, listeners and idle state"]
 ]
