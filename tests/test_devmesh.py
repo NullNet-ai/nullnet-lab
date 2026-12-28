@@ -20,6 +20,7 @@ import mesh_benchmark as bench
 import mesh_direct as direct
 import mesh_restart as restart
 import mesh_sources as sources
+import mesh_probe as probe
 
 
 class DevelopmentMeshTests(unittest.TestCase):
@@ -49,6 +50,62 @@ class DevelopmentMeshTests(unittest.TestCase):
             self.assertEqual(len({row["docker_container"] for row in group}), 1)
             self.assertEqual(len({row.get("process_path") for row in group}), 3)
             self.assertEqual(["egress_filter" in row for row in group], [False, False, True])
+
+    def test_isolation_rotates_every_owner_and_blocks_every_pair(self):
+        nodes = ["192.0.2.1", "192.0.2.2"]
+        outcomes = {name: set() for name in mesh.MESH}
+        for phase in sources.ROUNDS:
+            with patch.object(mesh, "root", Path("/mesh"), create=True):
+                config = tomllib.loads(sources.policy("run", *nodes, phase))
+            services = {row["name"]: row for row in config["services"]}
+            for name in mesh.MESH:
+                service = services[mesh.domain(name)]
+                allowed = bool(service["backends"])
+                outcomes[name].add(allowed)
+                if allowed:
+                    self.assertEqual(set(service["backends"]), set(services) - {service["name"]})
+                    self.assertNotIn("ingress_filter", service)
+                    self.assertNotIn("egress_filter", service)
+                else:
+                    for key, field, ips in [("ingress", "src_ip", nodes), ("egress", "dst_ip", [mesh.SINK])]:
+                        rule, = service[key + "_filter"]["block"]["groups"][0]
+                        self.assertEqual(rule, dict(field=field, condition="contains", values=[x + "/32" for x in ips]))
+                self.assertEqual(allowed, name not in sources.ROUNDS[phase])
+            for side in sources.SIDES:
+                self.assertEqual(len(sources.ALLOWED[phase].intersection(side[:3])), 1)
+                self.assertEqual(len(sources.ALLOWED[phase].intersection([side[3], "cache"])), 1)
+        self.assertTrue(all(result == {True, False} for result in outcomes.values()))
+
+    def test_isolation_rejects_even_a_short_lived_tcp_connection(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            with self.assertRaisesRegex(RuntimeError, "Forbidden connection"):
+                probe.deny(*listener.getsockname())
+        with patch.object(socket, "create_connection", side_effect=ConnectionRefusedError):
+            probe.deny(mesh.SINK, 18080)
+        with patch.object(socket, "create_connection", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                probe.deny(mesh.SINK, 18080)
+
+    def test_empty_ingress_denial_keeps_http_status(self):
+        with patch.object(mesh, "cmd", return_value="403"), patch.object(mesh, "root", Path("/mesh"), create=True):
+            self.assertEqual(mesh.https_response("app", 443, "proxy", "client", "trace", "health"), ("", "403"))
+
+    def test_isolation_counts_updated_denials_and_rejects_new_sessions(self):
+        nodes = ["192.0.2.1", "192.0.2.2"]
+        rows = [dict(id=1, direction="ingress", service=mesh.domain(n), peer_ip=ip, blocked=True, last_seen=100)
+                for n in sources.ROUNDS["workers"] for ip in nodes]
+        with patch.object(mesh, "api"), patch.object(mesh, "session_rows", return_value=rows), \
+                patch.object(mesh, "wait_for", side_effect=lambda check, *a, **kw: self.assertTrue(check())):
+            sources.verify_isolation("workers", *nodes, 100, 50)
+            rows[0]["last_seen"] = 99
+            with self.assertRaises(AssertionError):
+                sources.verify_isolation("workers", *nodes, 100, 50)
+            for direction in ("backend", "egress", "ingress"):
+                rows[0].update(blocked=False, id=51, direction=direction)
+                with self.assertRaisesRegex(RuntimeError, f"Forbidden {direction}"):
+                    sources.verify_isolation("workers", *nodes, 100, 50)
 
     def test_mixed_worker_and_replica_evidence(self):
         nodes = ["192.0.2.1", "192.0.2.2"]

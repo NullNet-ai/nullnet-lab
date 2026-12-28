@@ -24,5 +24,6 @@
   ["task_replacement", "Swarm task replacement", "Namespace release · replacement HTTPS"],
   ["mixed", "Mixed backend and ingress", "Host processes, container defaults and siblings · both nodes · every replica"],
   ["mixed_egress", "Mixed egress isolation", "Local and remote proxy · allowed and blocked siblings"],
+  ["mixed_isolation", "Mixed policy isolation", "Reverse allowed and denied services · backend, HTTPS ingress and egress on both nodes"],
   ["mixed_restore", "Swarm restoration", "Original placement, listeners and idle state"]
 ]

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
 from pathlib import Path
+import re
 import select
 import signal
 import shutil
@@ -17,6 +18,13 @@ SIDES = (("web", "catalog", "inventory", "audit"), ("api", "orders", "search", "
 SHARED = {n: side[0] for side in SIDES for n in side[1:3]}
 HOST = {"audit", "ledger", "cache"}
 DENIED = {"inventory", "search"}
+# Only one service in each shared container can initiate connections per round.
+ALLOWED = {
+    "siblings": {"inventory", "search", "cache", "billing"},
+    "workers": {"catalog", "orders", "audit", "ledger", "billing"},
+    "defaults": {"web", "api", "cache"},
+}
+ROUNDS = {phase: set(mesh.MESH) - names for phase, names in ALLOWED.items()}
 EXTRA = {"catalog", "orders"}
 PORT = {name: port + 100 for name, port in mesh.PORT.items()}
 
@@ -29,19 +37,24 @@ def executable(name, token):
     return "python3"
 
 
-def policy(token, manager, worker):
+def policy(token, manager, worker, phase=None):
+    denied = set() if phase is None else ROUNDS[phase]
     pins = {n: ip for side, ip in zip(SIDES, (manager, worker)) for n in side}
     lines = []
     for name in mesh.MESH:
+        peers = [] if name in denied else [mesh.domain(n) for n in mesh.MESH if n != name]
         lines.extend(["[[services]]", f'name = "{mesh.domain(name)}"', f"port = {PORT[name]}",
-                      "timeout = 8", "backends = " + json.dumps([mesh.domain(n) for n in mesh.MESH if n != name])])
+                      "timeout = 8", "backends = " + json.dumps(peers)])
         if name in pins:
             lines.append(f'host_ip = "{pins[name]}"')
         if name not in HOST:
             lines.append(f'docker_container = "{mesh.stack}_{SHARED.get(name, name)}"')
         if name in HOST or name in SHARED:
             lines.append(f'process_path = "{executable(name, token)}"')
-        if name in DENIED:
+        if name in denied:
+            lines.append('ingress_filter = { block = { groups = [[{ field = "src_ip", condition = "contains", '
+                         'values = ["' + manager + '/32", "' + worker + '/32"] }]] } }')
+        if name in (DENIED if phase is None else denied):
             lines.append('egress_filter = { block = { groups = [[{ field = "dst_ip", condition = "contains", '
                          'values = ["' + mesh.SINK + '/32"] }]] } }')
     return "\n".join(lines)
@@ -51,11 +64,12 @@ def marker(token, suffix):
     return mesh.root / f"sources-{token}.{suffix}"
 
 
-def install(token, manager, worker):
+def install(token, manager, worker, phase=None):
     request = mesh.api()
     url = "service-config/" + mesh.stack
-    marker(token, "toml").write_bytes(request(url + "/export"))
-    request(url + "/import", policy(token, manager, worker).encode(), "application/toml")
+    if phase is None:
+        marker(token, "toml").write_bytes(request(url + "/export"))
+    request(url + "/import", policy(token, manager, worker, phase).encode(), "application/toml")
 
 
 def restore(token):
@@ -63,8 +77,11 @@ def restore(token):
     if saved.exists():
         mesh.api()("service-config/" + mesh.stack + "/import", saved.read_bytes(), "application/toml")
         saved.unlink()
-    for suffix in ("go", "done", "json", "listening", "report", "egress"):
+    for suffix in ("go", "done", "json", "listening", "report", "finish"):
         marker(token, suffix).unlink(missing_ok=True)
+    for phase in ("outbound", *ROUNDS):
+        for suffix in ("start", "result", "done"):
+            marker(token, f"{phase}.{suffix}").unlink(missing_ok=True)
 
 
 def ready(token):
@@ -133,16 +150,64 @@ def serve(token, local, remote, role):
             rows = list(pool.map(result, workers))
         marker(token, "json").write_text(json.dumps(rows))
         marker(token, "done").touch()
-        mesh.wait_for(marker(token, "egress").exists, 90, "egress start", interval=.2)
-        for _, _, _, proc in workers:
-            proc.stdin.write("egress\n")
-            proc.stdin.flush()
-        failures = []
-        for name, task, _, proc in workers:
-            status = read(proc, name, 15)
-            if status != "ok":
-                failures.append(f"{name}/{task}: {status}")
-        print(json.dumps(failures))
+
+        for phase in ("outbound", *ROUNDS):
+            start = marker(token, phase + ".start")
+            stop = marker(token, "finish")
+            mesh.wait_for(lambda: start.exists() or stop.exists(), 90, phase, interval=.2)
+            if stop.exists():
+                return
+            for name, _, _, proc in workers:
+                command = "egress" if phase == "outbound" else json.dumps(name in ROUNDS[phase])
+                proc.stdin.write(command + "\n")
+                proc.stdin.flush()
+            errors = []
+            for name, task, extra, proc in workers:
+                status = read(proc, name, 30)
+                if status != "ok":
+                    errors.append(f"{phase} {name}/{task}{' (extra)' if extra else ''}: {status}")
+            result = marker(token, phase + ".result")
+            result.write_text(json.dumps(errors))
+            result.rename(marker(token, phase + ".done"))
+        mesh.wait_for(marker(token, "finish").exists, 90, "isolation complete", interval=.2)
+
+
+def wait_policy(phase):
+    # Registration counts stay constant across imports. Check both local namespaces.
+    default, container, _ = next(t for t in mesh.local_tasks() if t[0] in SHARED.values())
+    side = next(side for side in SIDES if side[0] == default)
+    pid = mesh.cmd("docker", "inspect", "-f", "{{.State.Pid}}", container)
+
+    def matches(prefix, names):
+        owner, = ALLOWED[phase].intersection(names)
+        rules = mesh.cmd(*prefix, "iptables", "-w", "-t", "mangle", "-S", "NN_CLASSIFY")
+        ports = {int(port) for port in re.findall(r"--dport (\d+)", rules)}
+        return ports.intersection(PORT.values()) == set(PORT.values()) - {PORT[owner]}
+
+    mesh.wait_for(lambda: matches([], [side[3], "cache"]) and
+                  matches(["nsenter", "-t", pid, "-n"], side[:3]),
+                  20, f"{phase} source trigger refresh", interval=.5)
+
+
+def check_phase(token, phase, local, proxy):
+    if phase in ROUNDS:
+        wait_policy(phase)
+    marker(token, phase + ".start").touch()
+    report = marker(token, phase + ".done")
+    mesh.wait_for(report.is_file, 45, phase, interval=.2)
+    errors = json.loads(report.read_text())
+    if phase != "outbound":
+        def check(name):
+            trace = f"{token}-{phase}-{local}-{name}"
+            if name in ROUNDS[phase]:
+                _, code = mesh.https_response(mesh.domain(name), 443, proxy, local, trace, "health")
+                if code != "403":
+                    return f"{local} -> {name} expected HTTP 403, got {code}"
+            else:
+                mesh.ingress(name, proxy, local, trace, "health", timeout=15, https_only=True)
+        with ThreadPoolExecutor(4) as pool:
+            errors.extend(error for error in pool.map(check, mesh.MESH) if error)
+    print(json.dumps(errors))
 
 
 def listening(token):
@@ -229,9 +294,32 @@ def session_path(row):
     return kind, name, peer, source
 
 
+def verify_isolation(phase, manager, worker, since, first_row):
+    denied = {mesh.domain(n) for n in ROUNDS[phase]}
+    missing = {(name, node) for name in denied for node in (manager, worker)}
+    request = mesh.api()
+
+    def confirmed():
+        # Repeated ingress denials update last_seen on the existing burst row.
+        for row in mesh.session_rows(request, since):
+            if row["service"] not in denied:
+                continue
+            if not row["blocked"] and row["id"] > first_row:
+                raise RuntimeError(f"Forbidden {row['direction']} session for {row['service']} to {row['peer_ip']}")
+            if row["blocked"] and row["direction"] == "ingress" and row["last_seen"] >= since:
+                missing.discard((row["service"], row["peer_ip"]))
+        return not missing
+
+    mesh.wait_for(confirmed, 10, f"{phase} ingress denial records", interval=1)
+
+
 def verify(token, manager, worker, proxy, since, first_row, phase):
     reports = json.loads(marker(token, "report").read_text())
     validate(reports, manager, worker)
+    if phase in ROUNDS:
+        verify_isolation(phase, manager, worker, int(since), int(first_row))
+        print(f"Verified {phase} isolation across 15 workers and both ingress clients")
+        return
     expected = expected_paths(reports, manager, worker, proxy, phase)
     total = len(expected)
     request = mesh.api()
@@ -276,4 +364,4 @@ if __name__ == "__main__":
     mesh.root = Path(__file__).resolve().parent
     mesh.stack, action, *args = sys.argv[1:]
     {"listening": listening, "install": install, "serve": serve, "ready": ready, "collect": collect, "restore": restore,
-     "verify": verify, "retired": retired}[action](*args)
+     "phase": check_phase, "verify": verify, "retired": retired}[action](*args)

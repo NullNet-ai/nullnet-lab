@@ -1,8 +1,10 @@
 """One persistent mesh endpoint. Only the controller pipe can initiate requests."""
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import http.server
 import json
 import signal
+import socket
 import sys
 import threading
 import uuid
@@ -23,7 +25,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def probe(peer, port):
+def probe(peer, port, address):
     challenge = uuid.uuid4().hex
     conn = http.client.HTTPConnection(address, port, timeout=12)
     try:
@@ -38,23 +40,46 @@ def probe(peer, port):
 
 
 def egress(sink, token, blocked):
-    conn = http.client.HTTPConnection(sink, 18080, timeout=4 if blocked else 10)
+    if blocked:
+        deny(sink, 18080)
+        return
+    conn = http.client.HTTPConnection(sink, 18080, timeout=10)
     try:
-        try:
-            conn.request("GET", "/")
-            response = conn.getresponse()
-        except (TimeoutError, ConnectionResetError, ConnectionRefusedError, http.client.RemoteDisconnected):
-            if blocked:
-                return
-            raise
-        if blocked or response.status != 200 or response.read() != token.encode():
+        conn.request("GET", "/")
+        response = conn.getresponse()
+        if response.status != 200 or response.read() != token.encode():
             raise RuntimeError("unexpected egress response")
     finally:
         conn.close()
 
 
+def deny(host, port):
+    try:
+        with socket.create_connection((host, port), timeout=4):
+            raise RuntimeError(f"Forbidden connection reached {host}:{port}")
+    except (TimeoutError, ConnectionResetError, ConnectionRefusedError):
+        return
+
+
+def isolation(peers, sink, token, blocked):
+    # Use the same IP and ports for the allowed and denied probes.
+    def check(item):
+        peer, port = item
+        try:
+            if blocked:
+                deny(sink, port)
+            else:
+                probe(peer, port, sink)
+        except Exception as error:
+            raise RuntimeError(f"{peer}: {error}") from error
+
+    with ThreadPoolExecutor(len(peers)) as pool:
+        list(pool.map(check, peers.items()))
+    egress(sink, token, blocked)
+
+
 if __name__ == "__main__":
-    signal.alarm(180)
+    signal.alarm(360)
     name, instance, port, address = sys.argv[1:]
     if int(port):
         listener = http.server.ThreadingHTTPServer(("0.0.0.0", int(port)), Handler)
@@ -64,13 +89,16 @@ if __name__ == "__main__":
     results = {}
     for peer, target in peers.items():
         try:
-            results[peer] = probe(peer, target)
+            results[peer] = probe(peer, target, address)
         except Exception as error:
             raise RuntimeError(f"{name}/{instance} -> {peer}:{target} failed") from error
     print(json.dumps(results), flush=True)
-    if sys.stdin.readline():
+    for command in sys.stdin:
         try:
-            egress(sink, token, blocked)
+            if command.strip() == "egress":
+                egress(sink, token, blocked)
+            else:
+                isolation(peers, sink, token, json.loads(command))
             print("ok", flush=True)
         except Exception as error:
             print(f"{type(error).__name__} {error}", flush=True)

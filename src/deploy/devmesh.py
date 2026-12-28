@@ -584,6 +584,15 @@ def check_tree(body, name, trace, fault):
     return status
 
 
+def https_response(name, port, proxy, client, trace, path, fault=False, timeout=15):
+    result = cmd("curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", str(timeout),
+                 "--connect-timeout", "5", "--interface", client, "--cacert", root / "public-ca.pem", "--resolve", f"{name}:{port}:{proxy}",
+                 "-H", "X-Lab-Trace: " + trace, "-H", "X-Lab-Fault: " + ("audit" if fault else ""),
+                 "-w", "\n%{http_code}", f"https://{name}:{port}/{path}", timeout=timeout + 5)
+    body, _, code = result.rpartition("\n")  # cmd strips the leading newline on an empty 403.
+    return body, code
+
+
 def ingress(entry, proxy, client, trace, path, fault=False, observed=None, timeout=90, https_only=False):
     protocol = "http" if https_only else PROTOCOL[entry]
     port, name = (443 if https_only else INGRESS[entry]), domain(entry)
@@ -601,11 +610,7 @@ def ingress(entry, proxy, client, trace, path, fault=False, observed=None, timeo
             sock.send(payload)
             code, body = json.loads(sock.recv(65535))
     else:
-        result = cmd("curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", str(timeout),
-                     "--connect-timeout", "5", "--interface", client, "--cacert", root / "public-ca.pem", "--resolve", f"{name}:{port}:{proxy}",
-                     "-H", "X-Lab-Trace: " + trace, "-H", "X-Lab-Fault: " + ("audit" if fault else ""),
-                     "-w", "\n%{http_code}", f"https://{name}:{port}/{path}", timeout=timeout + 5)
-        raw, code = result.rsplit("\n", 1)
+        raw, code = https_response(name, port, proxy, client, trace, path, fault, timeout)
         body = json.loads(raw)
         if body.get("tls") is not False:
             raise ValueError(f"{entry}: TLS terminated at the wrong endpoint")

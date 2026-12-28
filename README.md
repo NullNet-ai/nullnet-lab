@@ -54,7 +54,11 @@ The replica selection check matches task IDs in verified ingress and backend res
 
 The final traffic phase temporarily reuses the ten names with process selectors. It requires a Nullnet build with process attribution and free TCP ports 18200–18209. Web and api are container defaults. Catalog and inventory share web, and orders and search share api. Catalog and orders each run a second, outbound-only worker using the same executable. Audit and ledger run as pinned host processes. Cache runs on both hosts and billing keeps all three Swarm tasks.
 
-Each of the 15 workers calls the other nine services, including siblings inside its own container. Both nodes probe all ten HTTPS routes. The checks match response identities and traces, require all 13 endpoints to serve ingress and backend traffic, and check fresh Nullnet sessions by source node and task. Inventory and search must be denied egress while their siblings reach the responder. The lab restores the exported Swarm configuration and checks registration, listeners, network drain and process routing rules. The benchmark topology stays unchanged.
+Each of the 15 workers calls the other nine services, including siblings inside its own container. Both nodes probe all ten HTTPS routes. The checks match response identities and traces, require all 13 endpoints to serve ingress and backend traffic, and check fresh Nullnet sessions by source node and task. Inventory and search must be denied egress while their siblings reach the responder.
+
+**Mixed policy isolation** rotates permissions three times on the same workers. Each service takes a turn as the only allowed source in its shared container. Workers retry all nine backend ports and the egress responder under both policies. Any forbidden TCP connection fails the check. Both nodes also require HTTPS 403 and a matching denial record for blocked services, and verify response identity and trace for allowed services.
+
+The lab restores the exported Swarm configuration and checks registration, listeners, network drain and process routing rules. The benchmark topology stays unchanged.
 
 For same-host sessions, the lab checks outgoing and authenticated incoming sequence numbers on both eBPF endpoints for the session network ID. The results show separate results for backend, egress and local proxy-to-task ingress. A failed encryption check fails the workload.
 

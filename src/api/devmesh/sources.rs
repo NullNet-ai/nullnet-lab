@@ -48,23 +48,61 @@ pub(super) async fn run(
         jobs.line(id, server.sources(&format!("{verify} traffic")).await?);
         jobs.check(id, "mixed", "passed");
         jobs.check(id, "mixed_egress", "running");
-        let go = format!("sources-{token}.egress");
-        tokio::try_join!(manager.write(&go, "go"), worker.write(&go, "go"))?;
-        Ok::<_, anyhow::Error>(verify)
+        let mut failures = Vec::new();
+        let mut isolation_passed = true;
+        for phase in ["outbound", "siblings", "workers", "defaults"] {
+            let check = if phase == "outbound" {
+                "mixed_egress"
+            } else {
+                "mixed_isolation"
+            };
+            let verify_phase = if phase == "outbound" {
+                format!("{verify} egress")
+            } else {
+                if phase == "siblings" {
+                    jobs.check(id, check, "running");
+                }
+                server
+                    .sources(&format!("install {token} {nodes} {phase}"))
+                    .await?;
+                server.sources(&format!("ready {token}")).await?;
+                let [since, row]: [u64; 2] =
+                    serde_json::from_str(&server.restart_check("watermark").await?)?;
+                format!("verify {token} {nodes} {} {since} {row} {phase}", proxy.ip)
+            };
+            let command = |host: &Host| format!("phase {token} {phase} {} {}", host.ip, proxy.ip);
+            let (a, b) = (command(manager), command(worker));
+            let (a, b) = tokio::try_join!(manager.sources(&a), worker.sources(&b))?;
+            let mut errors: Vec<String> = serde_json::from_str(&a)?;
+            errors.extend(serde_json::from_str::<Vec<String>>(&b)?);
+            match server.sources(&verify_phase).await {
+                Ok(line) if errors.is_empty() => jobs.line(id, line),
+                Ok(_) => (),
+                Err(error) => errors.push(format!("{error:#}")),
+            }
+            if !errors.is_empty() {
+                if phase != "outbound" {
+                    isolation_passed = false;
+                }
+                jobs.fail(id, check, errors.join("\n"));
+                failures.extend(errors);
+            } else if phase == "outbound" {
+                jobs.check(id, check, "passed");
+            }
+        }
+        if isolation_passed {
+            jobs.check(id, "mixed_isolation", "passed");
+        }
+        let finish = format!("sources-{token}.finish");
+        tokio::try_join!(
+            manager.write(&finish, "done"),
+            worker.write(&finish, "done")
+        )?;
+        Ok::<_, anyhow::Error>(failures)
     };
     // On early exit the outer run guard stops outstanding units and restores the snapshot.
-    let (a, b, verify) = tokio::try_join!(manager.sources(&left), worker.sources(&right), checks)?;
-    let mut failures: Vec<String> = serde_json::from_str(&a)?;
-    failures.extend(serde_json::from_str::<Vec<String>>(&b)?);
-    match server.sources(&format!("{verify} egress")).await {
-        Ok(line) => jobs.line(id, line),
-        Err(error) => failures.push(format!("{error:#}")),
-    }
-    if failures.is_empty() {
-        jobs.check(id, "mixed_egress", "passed");
-    } else {
-        jobs.fail(id, "mixed_egress", failures.join("\n"));
-    }
+    let (_, _, failures) =
+        tokio::try_join!(manager.sources(&left), worker.sources(&right), checks)?;
 
     jobs.check(id, "mixed_restore", "running");
     let restore = format!("restore {token}");
@@ -80,7 +118,7 @@ pub(super) async fn run(
     jobs.check(id, "mixed_restore", "passed");
     ensure!(
         failures.is_empty(),
-        "Mixed egress failed: {}",
+        "Mixed policy checks failed: {}",
         failures.join(", ")
     );
     Ok(())
