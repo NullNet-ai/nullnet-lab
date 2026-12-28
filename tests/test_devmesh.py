@@ -27,6 +27,27 @@ class DevelopmentMeshTests(unittest.TestCase):
     def setUp(self):
         mesh.stack = "nnlab-example"
 
+    def test_billing_waits_for_local_backend_triggers(self):
+        ports = set(sources.PORT.values()) - {sources.PORT["billing"]}
+        def rules(values):
+            return "\n".join(f"add nullnet_watched_ports {n}" for n in values)
+        with patch.object(mesh, "cmd", return_value=rules(ports - {sources.PORT["web"]})) as cmd:
+            self.assertFalse(sources.billing_ready())
+            cmd.return_value = rules(ports | {12345})
+            self.assertTrue(sources.billing_ready())
+            self.assertTrue(sources.billing_ready("siblings"))
+            self.assertFalse(sources.billing_ready("defaults"))
+            cmd.return_value = rules({12345})
+            self.assertTrue(sources.billing_ready("defaults"))
+            self.assertFalse(sources.billing_ready("workers"))
+
+    def test_missing_billing_triggers_prevent_starting_probes(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(mesh, "root", Path(directory), create=True), \
+                patch.object(mesh, "cmd", return_value=""), patch.object(mesh.time, "monotonic", side_effect=[0, 21]):
+            with self.assertRaisesRegex(mesh.WaitTimeout, "billing backend trigger"):
+                sources.collect("token", "local", "proxy")
+            self.assertFalse(sources.marker("token", "go").exists())
+
     def test_mixed_policy_covers_every_selector_pair_on_both_paths(self):
         with patch.object(mesh, "root", Path("/mesh"), create=True):
             rows = tomllib.loads(sources.policy("run", "192.0.2.1", "192.0.2.2"))["services"]

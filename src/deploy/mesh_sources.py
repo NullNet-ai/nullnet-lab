@@ -178,6 +178,14 @@ def serve(token, local, remote, role):
                 raise RuntimeError(status)
 
 
+def billing_ready(phase=None):
+    # Billing is the only whole-container source. Registration can precede its local triggers.
+    expected = set(PORT.values()) - {PORT["billing"]} if phase is None or "billing" in ALLOWED[phase] else set()
+    rules = mesh.cmd("ipset", "save", "nullnet_watched_ports")
+    ports = {int(port) for port in re.findall(r"^add nullnet_watched_ports (\d+)$", rules, re.M)}
+    return ports.intersection(PORT.values()) == expected
+
+
 def wait_policy(phase):
     # Registration counts stay constant across imports. Check both local namespaces.
     default, container, _ = next(t for t in mesh.local_tasks() if t[0] in SHARED.values())
@@ -191,7 +199,7 @@ def wait_policy(phase):
         return ports.intersection(PORT.values()) == set(PORT.values()) - {PORT[owner]}
 
     mesh.wait_for(lambda: matches([], [side[3], "cache"]) and
-                  matches(["nsenter", "-t", pid, "-n"], side[:3]),
+                  matches(["nsenter", "-t", pid, "-n"], side[:3]) and billing_ready(phase),
                   20, f"{phase} source trigger refresh", interval=.5)
 
 
@@ -221,6 +229,7 @@ def listening(token):
 
 
 def collect(token, local, proxy):
+    mesh.wait_for(billing_ready, 20, "billing backend trigger ports", interval=.2)
     marker(token, "go").touch()
     mesh.wait_for(marker(token, "done").exists, 70, "mixed backend results", interval=.2)
     rows = json.loads(marker(token, "json").read_text())
