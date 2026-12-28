@@ -297,6 +297,8 @@ def sink(run, *ingress_target):
                         payload, control, _, peer = udp.recvmsg(512, 128)
                         if not payload.startswith((run + ":").encode()):
                             continue
+                        if payload.startswith((run + ":deny:").encode()):
+                            (root / f"{run}.udp-leak").touch()
                         for level, kind, info in control:
                             if level == socket.IPPROTO_IP and kind == 8:
                                 dev = socket.if_indextoname(struct.unpack_from("=I", info)[0])
@@ -975,6 +977,7 @@ def main(action, args):
         for pattern in (f"nnlab-sink-{token}*.service", f"nnlab-check-return-{token}.service", f"nnlab-check-delay-{token}.service"):
             for line in cmd("systemctl", "list-units", "--plain", "--no-legend", pattern).splitlines():
                 cmd("systemctl", "stop", line.split()[0])
+        (root / f"{token}-sources.udp-leak").unlink(missing_ok=True)
     elif action == "start-sink":
         unit = "nnlab-sink-" + args[0]
         cmd("systemd-run", "--quiet", "--collect", "--unit=" + unit, "--property=RuntimeMaxSec=900", "--property=KillMode=mixed",
@@ -986,6 +989,10 @@ def main(action, args):
             raise
     elif action == "stop-sink":
         cmd("systemctl", "stop", "nnlab-sink-" + args[0])
+        leak = root / f"{args[0]}.udp-leak"
+        if leak.exists():
+            leak.unlink()
+            raise RuntimeError("Forbidden UDP packet reached the egress responder")
     elif action == "restart-traffic":
         service, proxy, client, run = args
         ingress(service, proxy, client, run, "peers")

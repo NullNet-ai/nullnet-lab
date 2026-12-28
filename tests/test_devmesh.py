@@ -80,13 +80,94 @@ class DevelopmentMeshTests(unittest.TestCase):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen()
-            with self.assertRaisesRegex(RuntimeError, "Forbidden connection"):
-                probe.deny(*listener.getsockname())
-        with patch.object(socket, "create_connection", side_effect=ConnectionRefusedError):
-            probe.deny(mesh.SINK, 18080)
-        with patch.object(socket, "create_connection", side_effect=PermissionError):
-            with self.assertRaises(PermissionError):
-                probe.deny(mesh.SINK, 18080)
+            with self.assertRaisesRegex(RuntimeError, "Forbidden TCP connection"):
+                probe.deny(*listener.getsockname(), "token")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 0))
+            with patch.object(socket, "create_connection", side_effect=ConnectionRefusedError):
+                probe.deny(*receiver.getsockname(), "token")
+            with patch.object(socket, "create_connection", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    probe.deny(*receiver.getsockname(), "token")
+
+    def test_udp_checks_connected_and_unconnected_fresh_sockets(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(3)
+            packets = []
+
+            def receive():
+                for _ in range(2):
+                    payload, client = receiver.recvfrom(1024)
+                    packets.append(payload)
+                    receiver.sendto(payload + b":api:replica", client)
+
+            thread = threading.Thread(target=receive)
+            thread.start()
+            with patch.object(probe, "udp_send", wraps=probe.udp_send) as send:
+                replies = list(probe.udp_probe(*receiver.getsockname(), "api"))
+                self.assertEqual([call.args[-1] for call in send.call_args_list], [False, True])
+                self.assertIsNot(send.call_args_list[0].args[0], send.call_args_list[1].args[0])
+            thread.join()
+            self.assertEqual(replies, ["api:replica"] * 2)
+            self.assertEqual(len(set(packets)), 2)
+
+    def test_udp_receiver_records_a_leak_even_when_the_reply_is_lost(self):
+        class Receiver:
+            def setsockopt(self, *args):
+                pass
+
+            def recvmsg(self, size, control):
+                return b"token:deny:trace", [(socket.IPPROTO_IP, probe.IP_PKTINFO, bytes(12))], 0, ("127.0.0.1", 1234)
+
+            def sendmsg(self, payload, control, flags, client):
+                raise OSError("reply lost")
+
+        leaks = threading.Event()
+        with self.assertRaisesRegex(OSError, "reply lost"):
+            probe.udp_listener(Receiver(), "api", "task", "token", leaks)
+        self.assertTrue(leaks.is_set())
+
+    def test_udp_egress_leak_fails_and_is_cleaned_on_stop_or_abort(self):
+        token = "a" * 32
+        with tempfile.TemporaryDirectory() as directory, patch.object(mesh, "cmd", return_value=""), \
+                patch.object(mesh, "root", Path(directory), create=True):
+            marker = mesh.root / f"{token}-sources.udp-leak"
+            marker.touch()
+            with self.assertRaisesRegex(RuntimeError, "Forbidden UDP packet"):
+                mesh.main("stop-sink", [token + "-sources"])
+            self.assertFalse(marker.exists())
+            marker.touch()
+            mesh.main("stop-fixtures", [token])
+            self.assertFalse(marker.exists())
+
+    def test_udp_backend_must_match_tcp_replica(self):
+        body = json.dumps(dict(service="api", task="worker-b", trace="known"))
+        with patch.object(probe, "udp_probe", return_value=["api:worker-a", "api:worker-b"]), \
+                patch.object(probe.uuid, "uuid4") as challenge, patch.object(probe.http.client, "HTTPConnection") as conn:
+            challenge.return_value.hex = "known"
+            response = conn.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = body
+            with self.assertRaisesRegex(RuntimeError, "disagrees with TCP"):
+                probe.probe("api", 18200, "127.0.0.1", "token")
+
+    def test_udp_denial_fails_on_any_reply(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(3)
+
+            def reflect():
+                for _ in range(2):
+                    payload, client = receiver.recvfrom(1024)
+                    receiver.sendto(payload, client)
+
+            thread = threading.Thread(target=reflect)
+            thread.start()
+            with patch.object(socket, "create_connection", side_effect=ConnectionRefusedError):
+                with self.assertRaisesRegex(RuntimeError, "Forbidden UDP reply"):
+                    probe.deny(*receiver.getsockname(), "token")
+            thread.join()
 
     def test_empty_ingress_denial_keeps_http_status(self):
         with patch.object(mesh, "cmd", return_value="403"), patch.object(mesh, "root", Path("/mesh"), create=True):

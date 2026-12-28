@@ -131,7 +131,7 @@ def serve(token, local, remote, role):
                     shutil.copy(sys.executable, path)
                     cleanup.callback(Path(path).unlink)
                 for extra in range(1 + (name in EXTRA)):
-                    args = [*prefix, path, "-u", "-c", code, mesh.domain(name), instance, str(0 if extra else PORT[name]), remote]
+                    args = [*prefix, path, "-u", "-c", code, mesh.domain(name), instance, str(0 if extra else PORT[name]), remote, token + "-sources"]
                     proc = subprocess.Popen(args, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
                     cleanup.callback(close, proc)
                     if read(proc, name, 10) != "ready":
@@ -141,7 +141,7 @@ def serve(token, local, remote, role):
         mesh.wait_for(marker(token, "go").exists, 60, "mixed traffic start", interval=.2)
         for name, _, _, proc in workers:
             peers = {mesh.domain(n): PORT[n] for n in mesh.MESH if n != name}
-            proc.stdin.write(json.dumps([peers, mesh.SINK, token + "-sources", name in DENIED]) + "\n")
+            proc.stdin.write(json.dumps([peers, mesh.SINK, name in DENIED]) + "\n")
             proc.stdin.flush()
         def result(item):
             name, instance, extra, proc = item
@@ -170,6 +170,12 @@ def serve(token, local, remote, role):
             result.write_text(json.dumps(errors))
             result.rename(marker(token, phase + ".done"))
         mesh.wait_for(marker(token, "finish").exists, 90, "isolation complete", interval=.2)
+        for name, _, _, proc in workers:
+            proc.stdin.write("finish\n")
+            proc.stdin.flush()
+            status = read(proc, name, 5)
+            if status != "ok":
+                raise RuntimeError(status)
 
 
 def wait_policy(phase):

@@ -30,7 +30,7 @@ use crate::{
     },
 };
 
-const TRAFFIC_CHECK_SECONDS: u64 = 600;
+const TRAFFIC_CHECK_SECONDS: u64 = 720;
 const RESTORE_SECONDS: u64 = 15;
 
 #[derive(Clone, Default, Serialize)]
